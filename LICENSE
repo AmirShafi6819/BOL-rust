@@ -1,0 +1,16 @@
+# BOL-rust — License Status
+
+**PRIVATE — ALL RIGHTS RESERVED (PROVISIONAL)**
+
+This repository is currently private. Final open-source or distribution licensing
+has NOT yet been selected and requires explicit approval from the repository owner
+before any public release or external distribution.
+
+Do not copy code or license terms from external reference projects without
+reviewing license compatibility and obtaining owner approval.
+
+Clean-room policy:
+- Proprietary Minecraft binaries, assets, textures, audio, and game data must
+  never be committed to this repository.
+- External open-source references used for protocol or format research must be
+  cited in `docs/research/evidence-ledger.md` with their license noted.

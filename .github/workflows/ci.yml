@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**", "arch/**", "perf/**", "test/**"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify Cargo workspace exists
+        id: ws
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Cargo
+        if: steps.ws.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        if: steps.ws.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: steps.ws.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        if: steps.ws.outputs.exists == 'true'
+        run: cargo test --workspace

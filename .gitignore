@@ -1,0 +1,53 @@
+# Target & build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo / local tooling
+.cargo/config.local.toml
+Cargo.lock.bak
+
+# Runtime data, user-supplied assets, worlds, caches (NEVER commit proprietary assets)
+/assets/proprietary/
+/runtime/
+/worlds/
+/captures/
+*.mcpack
+*.mcworld
+*.mcaddon
+*.mctemplate
+*.apk
+*.appx
+*.msix
+*.exe
+*.dll
+*.so
+*.dylib
+*.pcap
+*.pcapng
+
+# Secrets, tokens, credentials (NEVER commit)
+.env
+.env.*
+*.pem
+*.key
+*.token
+*credentials*
+*secret*
+!docs/engineering/security-model.md
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Temporary & benchmark scratch
+/tmp/
+/scratch/
+criterion_tmp/
+*.profdata
+*.perf
+perf.data*
