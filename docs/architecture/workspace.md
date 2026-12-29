@@ -8,7 +8,7 @@ below reflects the current registry (`tools/layers.json`); `IMPL-012`
 registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 `bol-render` (`L4`) -> `bol-assets` (`L0`); `IMPL-014` added `bol-client`
 (`L5`, allowed deps `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`,
-`bol-core`).
+`bol-core`); `IMPL-017` added external `flate2` (pure-Rust `rust_backend`, already in the lockfile via `bol-protocol`) to `bol-assets` for bounded PNG inflate with no layer change.
 
 | Layer | Crate | Allowed workspace dependencies |
 | :--- | :--- | :--- |
