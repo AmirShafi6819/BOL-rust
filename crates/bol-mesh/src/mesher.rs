@@ -121,10 +121,7 @@ impl BlockRenderInfo {
                 self.face_tint_overrides.sides
             }
         };
-        face_override.unwrap_or(FaceTintSpec {
-            tint_rgb: self.tint_rgb,
-            tinted: self.tinted,
-        })
+        face_override.unwrap_or(FaceTintSpec { tint_rgb: self.tint_rgb, tinted: self.tinted })
     }
 }
 
@@ -615,10 +612,7 @@ mod tests {
                 tinted: false,
                 emissive_light: 0,
                 face_tint_overrides: FaceTintOverrides {
-                    top: Some(FaceTintSpec {
-                        tint_rgb: [124, 189, 107],
-                        tinted: true,
-                    }),
+                    top: Some(FaceTintSpec { tint_rgb: [124, 189, 107], tinted: true }),
                     bottom: None,
                     sides: None,
                 },

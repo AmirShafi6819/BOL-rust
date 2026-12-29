@@ -130,7 +130,6 @@ pub fn build_demo_storage() -> PalettedStorage {
 /// `West`, and `East`. All other blocks use one tile on every face. Air,
 /// unknown runtime IDs, and persistent (NBT) entries are treated as
 /// [`BlockRenderInfo::AIR`].
-#[must_use]
 /// Clean-room biome tint palette (`IMPL-024`). Packs cannot express tints in
 /// `terrain_texture.json`, so these are documented clean-room choices (real
 /// biome-driven tinting needs bol-world biome data); the shader multiplies
@@ -144,6 +143,11 @@ pub const LEAVES_TINT_RGB: [u8; 3] = [96, 160, 84];
 /// color.
 pub const WATER_TINT_RGB: [u8; 3] = [44, 110, 200];
 
+/// Resolves a demo palette entry to its render descriptor.
+///
+/// `IMPL-024`: grass blocks tint only their top face (see the per-face
+/// override below) while leaves and water tint every face.
+#[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     let (block_id, layer) = match entry {
         PaletteEntry::Runtime(id) => match u16::try_from(*id) {
@@ -182,10 +186,7 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     };
     let face_tint_overrides = if block_id == "minecraft:grass_block" {
         FaceTintOverrides {
-            top: Some(FaceTintSpec {
-                tint_rgb: GRASS_TINT_RGB,
-                tinted: true,
-            }),
+            top: Some(FaceTintSpec { tint_rgb: GRASS_TINT_RGB, tinted: true }),
             bottom: None,
             sides: None,
         }
@@ -585,10 +586,7 @@ mod tests {
                 tinted: false,
                 emissive_light: 0,
                 face_tint_overrides: FaceTintOverrides {
-                    top: Some(FaceTintSpec {
-                        tint_rgb: GRASS_TINT_RGB,
-                        tinted: true,
-                    }),
+                    top: Some(FaceTintSpec { tint_rgb: GRASS_TINT_RGB, tinted: true }),
                     bottom: None,
                     sides: None,
                 },
