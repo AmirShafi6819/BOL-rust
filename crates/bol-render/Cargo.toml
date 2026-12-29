@@ -1,0 +1,22 @@
+[package]
+name = "bol-render"
+description = "Bedrock on Linux renderer: wgpu adapter selection and the GL-first/Vulkan-fallback device policy (ADR-0004)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# bol-core is not yet used (no shared types needed for adapter selection); add
+# it back when bol-render starts consuming bol-core types (e.g. for surface
+# config tied to TargetVersion).
+wgpu = "31"
+# wgpu 31's Instance methods (enumerate_adapters, request_adapter, request_device)
+# are async. pollster is a minimal block_on-only executor (no reactor, no I/O
+# driver) used to bridge those into bol-render's synchronous API, so this does
+# not pull in an async runtime in the ADR-0002 sense.
+pollster = "1"
+
+[lints]
+workspace = true

@@ -51,6 +51,10 @@
     "bol-cli": {
       "layer": 3,
       "allowed_deps": ["bol-core", "bol-raknet"]
+    },
+    "bol-render": {
+      "layer": 3,
+      "allowed_deps": ["bol-core"]
     }
   }
 }
