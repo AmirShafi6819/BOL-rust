@@ -74,11 +74,7 @@ impl BlockRenderInfo {
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
-        face_tint_overrides: FaceTintOverrides {
-            top: None,
-            bottom: None,
-            sides: None,
-        },
+        face_tint_overrides: FaceTintOverrides { top: None, bottom: None, sides: None },
     };
 
     /// Creates a descriptor that uses `texture_layer` on all six faces.
@@ -96,11 +92,7 @@ impl BlockRenderInfo {
             tint_rgb,
             tinted,
             emissive_light,
-            face_tint_overrides: FaceTintOverrides {
-                top: None,
-                bottom: None,
-                sides: None,
-            },
+            face_tint_overrides: FaceTintOverrides { top: None, bottom: None, sides: None },
         }
     }
 
