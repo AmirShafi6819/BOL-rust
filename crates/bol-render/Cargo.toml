@@ -16,6 +16,11 @@ wgpu = "31"
 # input for chunk geometry (ADR-0004 rendering blueprint); bol-render only
 # reads them and uploads GPU buffers, it does not duplicate meshing logic.
 bol-mesh = { path = "../bol-mesh" }
+# bol-assets (L0) provides the clean-room procedural fallback tiles
+# (`generate_fallback_tile`, `missing_texture_tile`, `FALLBACK_TILE_SIZE = 16`)
+# used to build the terrain atlas IMPL-013 wires into the chunk shader. L4 is
+# allowed to depend on L0 per tools/layers.json.
+bol-assets = { path = "../bol-assets" }
 # Small, dependency-light, widely used in the wgpu ecosystem for exactly this
 # (camera/view/projection matrices); avoids hand-rolling 4x4 matrix math.
 glam = "0.30"

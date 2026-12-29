@@ -140,6 +140,31 @@ pub fn upload_rgba8(
     })
 }
 
+/// Uploads a packed terrain atlas image (as produced by
+/// [`crate::atlas::pack_atlas_rgba8`]) as a `Rgba8Unorm` texture with a
+/// nearest-filtered, clamp-to-edge sampler -- the exact sampling behavior the
+/// chunk shader's tile/quadrant decode assumes (nearest never bleeds across
+/// the half-texel-inset tile seams; see [`crate::atlas::tile_uv`]).
+///
+/// Kept as a distinct, documented upload path from [`upload_rgba8`] so future
+/// atlas-specific behavior (mip chains, sRGB variants) lands in one place
+/// instead of being spread across call sites.
+///
+/// # Errors
+///
+/// Returns [`TextureUploadError`] if `rgba`'s length does not match
+/// `width * height * 4`, or if either dimension is zero.
+pub fn upload_atlas_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<GpuTexture, TextureUploadError> {
+    upload_rgba8(device, queue, label, width, height, rgba)
+}
+
 /// Creates an offscreen color render target usable for scene rendering,
 /// readback (`COPY_SRC`), and sampling (for the presentation blit). Used so
 /// rendering never depends on the swapchain surface supporting `COPY_SRC`
@@ -264,6 +289,56 @@ mod tests {
         assert_eq!(tex.height, 2);
         assert_eq!(tex.format, wgpu::TextureFormat::Rgba8Unorm);
         assert!(tex.sampler.is_some());
+    }
+
+    #[test]
+    fn upload_atlas_rgba8_produces_a_bindable_nearest_sampled_texture() {
+        let Some((device, queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        // A 2x2-grid (2 tiles per row) atlas of 16px tiles = 32x32 pixels.
+        let atlas =
+            crate::atlas::build_fallback_atlas(&["minecraft:stone", "minecraft:grass_block"])
+                .expect("two fallback tiles must pack");
+        let tex = upload_atlas_rgba8(
+            &device,
+            &queue,
+            "test terrain atlas",
+            atlas.width,
+            atlas.height,
+            &atlas.rgba,
+        )
+        .expect("a valid packed atlas must upload");
+        // Two 16px tiles -> full 2x2 square grid.
+        assert_eq!((tex.width, tex.height), (32, 32));
+        assert_eq!(tex.format, wgpu::TextureFormat::Rgba8Unorm);
+        let sampler = tex.sampler.expect("atlas texture must have a sampler");
+        // The bind group the chunk pipeline would create must be constructible
+        // from the uploaded atlas texture.
+        let pipeline =
+            crate::pipeline::ChunkPipeline::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb)
+                .expect("pipeline must build");
+        let _bind_group = pipeline.create_texture_bind_group(&device, &tex.view, &sampler);
+    }
+
+    #[test]
+    fn upload_atlas_rgba8_propagates_size_and_zero_dimension_errors() {
+        let Some((device, queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        assert_eq!(
+            upload_atlas_rgba8(&device, &queue, "bad atlas", 4, 4, &[0; 10]),
+            Err(TextureUploadError::SizeMismatch {
+                got: 10,
+                expected: 64
+            })
+        );
+        assert_eq!(
+            upload_atlas_rgba8(&device, &queue, "zero atlas", 0, 4, &[]),
+            Err(TextureUploadError::ZeroSized)
+        );
     }
 
     #[test]

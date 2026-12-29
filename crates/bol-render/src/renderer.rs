@@ -22,6 +22,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::AdapterSummary;
+use crate::atlas::PackedAtlas;
 use crate::camera::{Camera, CameraUniform};
 use crate::device::request_device;
 use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
@@ -57,6 +58,22 @@ pub enum RendererError {
     /// The built-in placeholder texture failed to upload (only possible on
     /// an internal invariant violation: a 1x1 RGBA8 buffer is always valid).
     Texture(TextureUploadError),
+    /// A terrain atlas upload declared a tile grid that does not match its
+    /// pixel dimensions: `pack_atlas_rgba8` emits a full square grid
+    /// (`width == height == tiles_per_row * tile_size`), the shader's UV
+    /// decode relies on that, and the whole grid must stay within the
+    /// shader-safe 4096px bound (f32 UV precision). The upload is rejected
+    /// before touching the GPU rather than rendering a garbled atlas.
+    AtlasLayoutMismatch {
+        /// Tile grid columns the atlas declared.
+        tiles_per_row: u32,
+        /// Tile edge length in pixels the atlas declared.
+        tile_size: u32,
+        /// Atlas pixel width provided.
+        width: u32,
+        /// Atlas pixel height provided.
+        height: u32,
+    },
     /// Acquiring the next surface texture did not yield a usable texture.
     AcquireFrame(&'static str),
     /// Waiting for the GPU / mapping a readback buffer failed.
@@ -78,6 +95,18 @@ impl std::fmt::Display for RendererError {
                 write!(f, "no texture format supports the offscreen scene target")
             }
             Self::Texture(e) => write!(f, "placeholder texture upload failed: {e}"),
+            Self::AtlasLayoutMismatch {
+                tiles_per_row,
+                tile_size,
+                width,
+                height,
+            } => write!(
+                f,
+                "terrain atlas layout mismatch: a {tiles_per_row}x{tiles_per_row} grid of \
+                 {tile_size}px tiles needs a {}x{}px image, got {width}x{height} (max 4096x4096)",
+                tiles_per_row.saturating_mul(tile_size),
+                tiles_per_row.saturating_mul(tile_size)
+            ),
             Self::AcquireFrame(reason) => {
                 write!(f, "could not acquire a surface texture: {reason}")
             }
@@ -164,8 +193,17 @@ pub struct Renderer {
     camera: Camera,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
-    // Kept alive alongside the bind group that references it.
-    _placeholder_texture: GpuTexture,
+    // Uniform consumed by the chunk shader's atlas UV decode
+    // (`AtlasParams`: tiles per row, tile edge length in px, + 2 f32 padding
+    // for uniform-address-space alignment). Kept in sync with the bound atlas
+    // texture by `upload_terrain_atlas`.
+    atlas_params_buffer: wgpu::Buffer,
+    /// Grid geometry of the currently bound terrain texture.
+    atlas_tiles_per_row: u32,
+    atlas_tile_size: u32,
+    // Kept alive alongside the bind group that references it: either the
+    // built-in 1x1 white placeholder or the last uploaded terrain atlas.
+    _terrain_texture: GpuTexture,
     texture_bind_group: wgpu::BindGroup,
     meshes: Vec<GpuMesh>,
 }
@@ -285,7 +323,21 @@ impl Renderer {
             contents: bytemuck::bytes_of(&camera_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let camera_bind_group = pipeline.create_camera_bind_group(&device, &camera_buffer);
+        // Terrain atlas grid params consumed by the chunk shader's UV decode.
+        // Starts matching the 1x1 white placeholder texture (one 1px tile);
+        // `upload_terrain_atlas` rewrites it together with the texture bind
+        // group. Four f32s: tiles_per_row, tile_size, + padding to the 16
+        // bytes the WGSL uniform address space requires for the struct.
+        let atlas_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bol-render atlas params buffer"),
+            contents: bytemuck::bytes_of(&[1.0f32, 1.0f32, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let camera_bind_group = pipeline.create_camera_bind_group(
+            &device,
+            &camera_buffer,
+            &atlas_params_buffer,
+        );
 
         let placeholder_texture = upload_rgba8(
             &device,
@@ -324,7 +376,10 @@ impl Renderer {
             camera,
             camera_buffer,
             camera_bind_group,
-            _placeholder_texture: placeholder_texture,
+            atlas_params_buffer,
+            atlas_tiles_per_row: 1,
+            atlas_tile_size: 1,
+            _terrain_texture: placeholder_texture,
             texture_bind_group,
             meshes: Vec::new(),
         })
@@ -403,6 +458,90 @@ impl Renderer {
             }
         }
         self.meshes.len()
+    }
+
+    /// Grid geometry of the terrain texture currently bound for chunk
+    /// rendering: `(tiles_per_row, tile_size_px)`. `(1, 1)` is the built-in
+    /// white placeholder installed by [`Renderer::new`]; a real atlas upload
+    /// replaces both values (e.g. `(2, 16)` for a 2x2-grid atlas of
+    /// [`bol_assets::fallback::FALLBACK_TILE_SIZE`] tiles).
+    #[must_use]
+    pub fn terrain_atlas_info(&self) -> (u32, u32) {
+        (self.atlas_tiles_per_row, self.atlas_tile_size)
+    }
+
+    /// Uploads `atlas` (typically built by [`crate::atlas::pack_atlas_rgba8`]
+    /// or [`crate::atlas::build_fallback_atlas`]) as the terrain atlas texture
+    /// bound for all subsequent chunk draws, replacing the built-in 1x1 white
+    /// placeholder.
+    ///
+    /// The chunk shader decodes each vertex' `texture_layer_id` onto the
+    /// atlas' `tiles_per_row`-column grid of `tile_size`-pixel tiles, so the
+    /// declared grid must match the packed image's pixel dimensions exactly;
+    /// a mismatch is rejected with [`RendererError::AtlasLayoutMismatch`]
+    /// (grid vs pixels) or [`RendererError::Texture`] (byte length) instead of
+    /// rendering a garbled atlas.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::AtlasLayoutMismatch`] if `atlas`'s grid is
+    /// degenerate or does not match its pixel dimensions, and
+    /// [`RendererError::Texture`] if the GPU upload itself fails.
+    pub fn upload_terrain_atlas(&mut self, atlas: &PackedAtlas) -> Result<(), RendererError> {
+        const MAX_ATLAS_PIXELS: u32 = 4096;
+
+        let (width, height) = atlas.pixel_size();
+        let expected_width = atlas.tiles_per_row.checked_mul(atlas.tile_size);
+        // `pack_atlas_rgba8`/`build_fallback_atlas` always emit a full square
+        // grid (`width == height == tiles_per_row * tile_size`); the shader's
+        // UV decode divides both axes by `tiles_per_row` and relies on it.
+        let layout_ok = atlas.tiles_per_row >= 1
+            && atlas.tile_size >= 1
+            && expected_width == Some(width)
+            && height == width
+            && width <= MAX_ATLAS_PIXELS
+            && height <= MAX_ATLAS_PIXELS;
+        if !layout_ok {
+            return Err(RendererError::AtlasLayoutMismatch {
+                tiles_per_row: atlas.tiles_per_row,
+                tile_size: atlas.tile_size,
+                width,
+                height,
+            });
+        }
+
+        let texture = upload_rgba8(
+            &self.device,
+            &self.queue,
+            "bol-render terrain atlas",
+            width,
+            height,
+            &atlas.rgba,
+        )
+        .map_err(RendererError::Texture)?;
+        let sampler = texture
+            .sampler
+            .as_ref()
+            .expect("color texture always has a sampler");
+        self.texture_bind_group = self
+            .pipeline
+            .create_texture_bind_group(&self.device, &texture.view, sampler);
+
+        // Keep the shader's grid params in lockstep with the bound texture.
+        self.queue.write_buffer(
+            &self.atlas_params_buffer,
+            0,
+            bytemuck::bytes_of(&[
+                f32::from(atlas.tiles_per_row),
+                f32::from(atlas.tile_size),
+                0.0f32,
+                0.0f32,
+            ]),
+        );
+        self.atlas_tiles_per_row = atlas.tiles_per_row;
+        self.atlas_tile_size = atlas.tile_size;
+        self._terrain_texture = texture;
+        Ok(())
     }
 
     /// Handles a surface size change: reconfigures the surface, recreates the
@@ -638,6 +777,19 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atlas_layout_mismatch_reports_declared_vs_provided_grid() {
+        let err = RendererError::AtlasLayoutMismatch {
+            tiles_per_row: 2,
+            tile_size: 16,
+            width: 31,
+            height: 32,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("2x2 grid"), "unexpected message: {msg}");
+        assert!(msg.contains("got 31x32"), "unexpected message: {msg}");
+    }
 
     #[test]
     fn padded_bytes_per_row_aligns_rgba8_rows_to_256_bytes() {

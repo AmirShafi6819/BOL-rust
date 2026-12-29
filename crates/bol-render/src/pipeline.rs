@@ -10,13 +10,14 @@ use crate::shader::{BLIT_SHADER_SOURCE, CHUNK_SHADER_SOURCE, ShaderCompileError,
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// The chunk terrain pipeline plus the bind group layouts callers need to
-/// build matching bind groups (camera uniform in group 0, texture+sampler in
-/// group 1).
+/// build matching bind groups (camera uniform + atlas grid params in group 0,
+/// texture+sampler in group 1).
 #[derive(Debug)]
 pub struct ChunkPipeline {
     /// The compiled, depth-tested render pipeline.
     pub pipeline: wgpu::RenderPipeline,
-    /// Group 0: a single `view_proj` uniform buffer binding.
+    /// Group 0: the `view_proj` uniform buffer (binding 0) and the terrain
+    /// atlas grid params uniform buffer (binding 1).
     pub camera_bind_group_layout: wgpu::BindGroupLayout,
     /// Group 1: a texture + sampler binding pair (the block/terrain atlas).
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -102,16 +103,31 @@ impl ChunkPipeline {
         let camera_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("bol-render camera bind group layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    // Terrain atlas grid params (tiles per row, tile edge
+                    // length in px) consumed by the chunk shader's UV decode
+                    // (IMPL-013); see `atlas::tile_uv` for the Rust mirror.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
             });
 
         let texture_bind_group_layout = texture_bind_group_layout(device);
@@ -168,20 +184,30 @@ impl ChunkPipeline {
         })
     }
 
-    /// Builds a group-0 bind group binding `camera_buffer` as the uniform.
+    /// Builds a group-0 bind group binding `camera_buffer` as the view/proj
+    /// uniform (binding 0) and `atlas_params_buffer` as the terrain atlas
+    /// grid params uniform (binding 1: `[tiles_per_row, tile_size, 0, 0]` as
+    /// four `f32`s, matching the chunk shader's `AtlasParams` struct).
     #[must_use]
     pub fn create_camera_bind_group(
         &self,
         device: &wgpu::Device,
         camera_buffer: &wgpu::Buffer,
+        atlas_params_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bol-render camera bind group"),
             layout: &self.camera_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: atlas_params_buffer.as_entire_binding(),
+                },
+            ],
         })
     }
 
@@ -335,7 +361,14 @@ mod tests {
             contents: bytemuck::bytes_of(&crate::camera::CameraUniform::identity()),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let _camera_bind_group = pipeline.create_camera_bind_group(&device, &camera_buffer);
+        // 16-byte uniform matching the chunk shader's `AtlasParams` struct.
+        let atlas_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test atlas params buffer"),
+            contents: bytemuck::bytes_of(&[1.0f32, 1.0f32, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let _camera_bind_group =
+            pipeline.create_camera_bind_group(&device, &camera_buffer, &atlas_params_buffer);
 
         let texture = crate::texture::upload_rgba8(
             &device,

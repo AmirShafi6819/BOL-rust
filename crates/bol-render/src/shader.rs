@@ -43,8 +43,15 @@ pub fn compile_wgsl(
 /// The chunk-terrain shader: unpacks [`bol_mesh::PackedChunkVertex`]'s 3x
 /// `u32` words (see `crates/bol-mesh/src/vertex.rs` for the authoritative bit
 /// layout this must match), applies the camera `view_proj` transform,
-/// per-vertex AO darkening, biome tint, and block/sky light, then samples the
-/// bound texture.
+/// per-vertex AO darkening, biome tint, and block/sky light, then decodes the
+/// quad's `uv_corner` (2 bits) and `texture_layer_id` (16 bits) into atlas UVs
+/// and samples the bound terrain atlas at the tile each vertex selects.
+///
+/// The atlas grid geometry (columns per row, tile edge length in pixels)
+/// comes in through a small uniform (`AtlasParams`, group 0 binding 1) that
+/// [`crate::renderer::Renderer::upload_terrain_atlas`] keeps in sync with the
+/// bound atlas texture. The grid math mirrors [`crate::atlas::tile_uv`]; the
+/// two must stay in lockstep.
 ///
 /// Bit layout (must stay in lockstep with `bol-mesh`'s `PackedChunkVertex::pack`):
 /// - `word0`: `x:5 | y:5 | z:5 | normal:3 | ao:2 | uv:2 | block_light:4 | sky_light:4`
@@ -56,6 +63,18 @@ struct CameraUniform {
 };
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
+
+// Atlas grid geometry mirrored from bol-render's `atlas` module
+// (`PackedAtlas::tiles_per_row` / `tile_size`); trailing fields only pad the
+// struct to the 16-byte alignment the uniform address space requires.
+struct AtlasParams {
+    tiles_per_row: f32,
+    tile_size: f32,
+    pad_a: f32,
+    pad_b: f32,
+};
+@group(0) @binding(1)
+var<uniform> atlas_params: AtlasParams;
 
 @group(1) @binding(0)
 var atlas_texture: texture_2d<f32>;
@@ -72,6 +91,7 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) tint: vec3<f32>,
     @location(1) light: f32,
+    @location(2) atlas_uv: vec2<f32>,
 };
 
 fn ao_factor(ao_level: u32) -> f32 {
@@ -84,12 +104,29 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let y = f32((model.word0 >> 5u) & 0x1Fu);
     let z = f32((model.word0 >> 10u) & 0x1Fu);
     let ao = (model.word0 >> 18u) & 0x03u;
+    let uv_corner = (model.word0 >> 20u) & 0x03u;
     let block_light = f32((model.word0 >> 22u) & 0x0Fu);
     let sky_light = f32((model.word0 >> 26u) & 0x0Fu);
+
+    let texture_layer_id = model.word1 & 0xFFFFu;
 
     let r = f32(model.word2 & 0xFFu) / 255.0;
     let g = f32((model.word2 >> 8u) & 0xFFu) / 255.0;
     let b = f32((model.word2 >> 16u) & 0xFFu) / 255.0;
+
+    // Decode the 2-bit quad corner into tile-local UV. The mesher emits
+    // corners 0..3 = bottom-left, bottom-right, top-right, top-left (in
+    // texture space, v = 0 is the top row of the atlas image). The half-texel
+    // inset keeps nearest filtering from bleeding across the atlas seam.
+    let half_texel = 0.5 / atlas_params.tile_size;
+    let um = f32(uv_corner & 1u);
+    let vm = f32(uv_corner >> 1u);
+    let local_u = half_texel + um * (1.0 - 2.0 * half_texel);
+    let local_v = half_texel + vm * (1.0 - 2.0 * half_texel);
+
+    // Map the tile index row-major onto the tiles_per_row-column grid.
+    let tile_x = f32(texture_layer_id % u32(atlas_params.tiles_per_row));
+    let tile_y = f32(texture_layer_id / u32(atlas_params.tiles_per_row));
 
     let world_pos = vec3<f32>(x, y, z);
 
@@ -97,12 +134,16 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     out.clip_position = camera.view_proj * vec4<f32>(world_pos, 1.0);
     out.tint = vec3<f32>(r, g, b);
     out.light = ao_factor(ao) * max(block_light, sky_light) / 15.0;
+    out.atlas_uv = vec2<f32>(
+        (tile_x + local_u) / atlas_params.tiles_per_row,
+        (tile_y + local_v) / atlas_params.tiles_per_row,
+    );
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let sampled = textureSample(atlas_texture, atlas_sampler, vec2<f32>(0.5, 0.5));
+    let sampled = textureSample(atlas_texture, atlas_sampler, in.atlas_uv);
     let lit = sampled.rgb * in.tint * max(in.light, 0.05);
     return vec4<f32>(lit, sampled.a);
 }
@@ -141,6 +182,7 @@ fn fs_main(in: BlitOutput) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bol_mesh::vertex::{Face, FLAG_TRANSLUCENT, PackedChunkVertex};
 
     #[test]
     fn valid_blit_shader_compiles_without_error() {
@@ -160,6 +202,34 @@ mod tests {
         };
         let result = compile_wgsl(&device, "chunk shader test", CHUNK_SHADER_SOURCE);
         assert!(result.is_ok(), "chunk shader must compile: {result:?}");
+    }
+
+    #[test]
+    fn chunk_shader_uv_and_layer_decode_bits_match_packed_vertex_layout() {
+        // The shader unpacks uv_corner at word0 bits 20-21 and
+        // texture_layer_id from word1's low 16 bits. Lock those offsets to
+        // bol-mesh's authoritative pack function so a future repacking of
+        // PackedChunkVertex cannot silently desync the shader decode.
+        let vertex = PackedChunkVertex::pack(
+            1,
+            2,
+            3,
+            Face::South,
+            3,
+            2,
+            15,
+            15,
+            77,
+            FLAG_TRANSLUCENT,
+            [255, 255, 255],
+        );
+        assert_eq!((vertex.word0 >> 20) & 0x03, 2, "uv_corner bits moved");
+        assert_eq!(
+            (vertex.word0 >> 22) & 0x0F, 15,
+            "block_light bits moved past uv_corner"
+        );
+        assert_eq!(vertex.word1 & 0xFFFF, 77, "texture_layer_id bits moved");
+        assert_eq!(vertex.word1 >> 16, FLAG_TRANSLUCENT, "flags bits moved");
     }
 
     #[test]
