@@ -61,7 +61,13 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 
 **Conclusion: only one independently-verified reference (`pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`) was used for UNK-004.** It is a strong reference (in-source protocol/version self-declaration, not just a tag name), but per the user's requirement to flag disagreement or lack of a second source rather than fabricate one, this is recorded honestly as a single-source verification. Not treated as a blocker — moving on to implementation-track tasks per standing instructions.
 
-## Next: IMPL-005 (World & Storage — LevelDB persistence) research starting now.
+## IMPL-005 research findings (continued, 2026-12-29)
+
+- Confirmed `bedrock-crustaceans/leveldb` is real and matches our needs (see `EV-021`): an `examples/mcpe` fixture uses `Options::default().register_compressor(ZlibCompressor::new(level)).compressor(RawDeflateCompressor::new(level))` against a `leveldb-mcpe`-style world, confirming raw-deflate-as-write / zlib-as-read-compat matches `EV-008`'s trailer-byte scheme (0/1/2/4) exactly.
+- **Architecture decision:** the repo offers two hosts — a high-level async `leveldb-tokio::Db` (used by the `mcpe` example) and the underlying sans-I/O `leveldb::Engine` (`handle`/`poll`, driven with a `Files` backend from `leveldb-files`). The optional dependency already added to `bol-world`'s `Cargo.toml` (`leveldb = { git = ..., optional = true }`) correctly points at the **sans-I/O engine crate**, not `leveldb-tokio` — this is the right choice for consistency with ADR-0002's sans-I/O/no-async-runtime-coupling principle for headless Layer-2 crates. No `tokio` dependency exists anywhere in the workspace yet (checked), and none should be added to `bol-world` for this.
+- **Not yet done, and intentionally not rushed:** driving `Engine::handle`/`poll` correctly (threading `Io`/`Work`/`Continue`/`Done` outputs through a synchronous `Files` executor, wiring real `get`/`put` against our existing `encode_chunk_key`/`encode_actor_key`/`encode_digp_key` codecs) is real, failure-prone engineering work. Writing it hastily risks a subtly-wrong driver loop being committed as "done," which the project's anti-shortcut rules explicitly forbid. This is correctly scoped as the next dedicated implementation task, not something to improvise in the remaining time of this session.
+
+## Next: design and implement the sans-I/O `Engine` driver + `Files` wiring for `bol-world`'s LevelDB adapter, with real tests, as its own focused task.
 
 ## Blockers
 
