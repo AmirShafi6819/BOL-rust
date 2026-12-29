@@ -13,17 +13,23 @@
 
 pub mod ack;
 pub mod address;
+pub mod connected;
 pub mod frame;
 pub mod offline;
+pub mod session;
 pub mod split;
+pub mod udp;
 
 pub use ack::{AckPacket, SeqRange};
 pub use address::SystemAddress;
+pub use connected::{ConnectedPacket, DATAGRAM_HEADER_SEND, DEFAULT_INTERNAL_ADDRESS_COUNT};
 pub use frame::{Frame, FrameSet, Reliability, seq_diff_u24};
 pub use offline::{
     DEFAULT_IPV4_PORT, DEFAULT_IPV6_PORT, MTU_PROBE_LADDER, OfflinePacket, RAKNET_MAGIC, ServerMotd,
 };
+pub use session::{ClientSession, SAFE_MTU_LADDER, SessionEvent, SessionState};
 pub use split::{SplitLimits, SplitReassembler};
+pub use udp::{bind_for_target, ping_server, resolve_server};
 
 use bol_codec::CodecError;
 use std::fmt;

@@ -22,6 +22,14 @@ Active engineering hierarchy for **BOL-rust**.
 | `AGT-RES-008` | `5c3f9460-0f5d-4546-bd39-94a3104c90fc` | `RES-008` | Inventory, Crafting & Entities | COMPLETE |
 | `AGT-RES-009` | `95458199-49df-4366-b63e-beb73b640eac` | `RES-009` | UI, Forms, Commands & Localization | COMPLETE |
 
+## Wave 2 — Wire Verification & Security Review Agents (Completed)
+
+| Agent ID | Conversation ID | Task ID | Division | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `AGT-VER-001` | `6a9d4f89-97fa-4c2b-8485-911a6b5eddad` | `VER-001` | Bedrock Protocol Verification | COMPLETE |
+| `AGT-VER-002` | `3ff12e74-84e1-41ee-8724-5abc355f15e2` | `VER-002` | RakNet Connected Wire Verification | COMPLETE |
+| `AGT-REV-002` | `bce013a4-1cfc-4a78-b534-f45514eb7fd8` | `REV-002` | Wave 2 Security & Wire Review | COMPLETE |
+
 ## Independent Review Agents (Completed)
 
 | Agent ID | Conversation ID | Task ID | Division | Status |
