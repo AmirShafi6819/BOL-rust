@@ -197,3 +197,16 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Tests: `bol-assets` 15 unit tests (10 new: PNG filters/RGB+tRNS/gray+tRNS/gray-alpha/palette+tRNS/malformed+critical/ancillary/bit-depth/dims/filter/palette; pack atlas build/resample HD+animated strip/fallback+JSON errors/traversal+symlink escape/fallback slots) PASS; new real-window test `crates/bol-render/tests/pack_atlas.rs` builds synthetic pack PNG via stored-deflate writer, loads pack atlas, uploads and asserts pack cyan renders on stone slot while sand slot keeps clean-room fallback (PASS). `bol-client` `run_smoke` 3 tests PASS (added `--pack-dir` valid empty pack + malformed pack error; usage test covers missing value).
 - Workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-assets 15; bol-render 36 lib + 7 integration = 43; bol-client 22 unit + 3 integration = 25; other crates unchanged), check_layers (15 crates), check_public_tree.
 - Next: docs sync (task registry IMPL-017, parity SYS-08/SYS-09, evidence EV-029, UNK-012 counts, HANDOVER next task), commit, push, PR, merge.
+
+## 2026-12-29 — Wave 14 merged; starting IMPL-018 (translucent back-to-front sort)
+
+- PR #27 merged into `main` at `ff0be40`; `main == origin/main`.
+- Branch `feat/wave15-translucent-sort` created for `IMPL-018`: per-frame camera-distance sort of `MaterialPass::Translucent` placed meshes (farthest first, stable upload-index tie-break), `Renderer::translucent_draw_order() -> &[usize]`, new per-process real-window `crates/bol-render/tests/translucent_sort.rs`, docs sync.
+
+## 2026-12-29 — IMPL-018 implementation complete (pre-commit)
+
+- `bol-render`: `render_impl` pre-sorts the `MaterialPass::Translucent` bucket each frame farthest-first by squared camera distance to each subchunk AABB center `origin + [8,8,8]` (`subchunk_distance_sq`), tie-break upload index; opaque/cutout keep upload order; per-bucket frustum culling/counts unchanged; new `Renderer::translucent_draw_order() -> &[usize]` (drawn translucent indices in draw order, culled omitted, cleared on upload).
+- New per-process real-window test `crates/bol-render/tests/translucent_sort.rs`: overlapping half-alpha green/red quads in plane z=8 uploaded near-first + culled blue at z=160; camera (-6,8,24) aiming (2,8,8) -> order `[1,0]`, green-dominant pixel; camera moved to (14,8,24) same target, no re-upload -> order `[0,1]`, red-dominant pixel.
+- Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 36 lib + 8 integration = 44; bol-client 25; bol-assets 15); check_layers (15); check_public_tree; hardware GL `bol-client --frames 5` smoke unchanged (27 buckets, drew 18/27, 9 culled).
+- Docs synced: task-registry `IMPL-018` + `IMPL-006` remaining, parity `SYS-08`, evidence `EV-030`, UNK-012 counts, `HANDOVER.md` (next: `IMPL-019` neighbor-aware 3x1x3 demo grid meshing).
+- Next: commit, push, PR, checks, merge; then start `IMPL-019` on a fresh branch.
