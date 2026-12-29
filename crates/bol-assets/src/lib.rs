@@ -1,25 +1,24 @@
 //! Clean-room Bedrock Edition (`1.21.50` / `1.21.51`) asset metadata parsers,
-//! path-traversal-safe resource-pack layering, built-in procedural `16x16`
-//! fallback textures (`ADR-0007`), and a pure-Rust PNG decoder plus pack
-//! terrain-atlas composition for user-supplied resource packs (`IMPL-017`).
+//! path-traversal-safe resource-pack layering, and built-in procedural `16x16`
+//! fallback textures (`ADR-0007`).
 //!
 //! No proprietary Minecraft assets, fonts, or sounds are bundled in this crate.
 
-pub mod atlas;
 pub mod fallback;
 pub mod manifest;
+pub mod pack_atlas;
 pub mod pack_stack;
 pub mod png;
 pub mod terrain;
 
-pub use atlas::{
-    PackTerrainAtlas, PACK_ATLAS_SIZE, PACK_ATLAS_TILE_COUNT, PACK_ATLAS_TILES_PER_ROW,
-    TileSource, TerrainTileRequest, build_terrain_atlas_from_dir, build_terrain_atlas_from_map,
-};
 pub use fallback::{FALLBACK_TILE_SIZE, RgbaTile, generate_fallback_tile, missing_texture_tile};
 pub use manifest::{PackHeader, PackManifest, PackModule};
+pub use pack_atlas::{
+    PACK_ATLAS_BLOCK_ALIASES, PACK_ATLAS_HEIGHT, PACK_ATLAS_WIDTH, PackAtlas, PackAtlasFallback,
+    build_pack_atlas_from_dir,
+};
 pub use pack_stack::{PackLayer, PackStack, normalize_relative_asset_path};
-pub use png::{PngImage, decode_png, encode_rgba_png};
+pub use png::{MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImage, decode_png};
 pub use terrain::{FlipbookEntry, TerrainTextureAtlasMap, parse_blocks_sound_map};
 
 use std::fmt;
@@ -36,9 +35,9 @@ pub enum AssetError {
     UnsafePath(String),
     /// Unsupported or invalid pack manifest structure.
     InvalidManifest(&'static str),
-    /// Malformed, unsupported, or over-cap PNG data (`IMPL-017`).
+    /// Malformed, unsupported, or oversized PNG texture.
     Png(String),
-    /// Filesystem failure while reading a pack directory or file.
+    /// Filesystem I/O or pack-root validation error.
     Io(String),
 }
 
@@ -48,7 +47,7 @@ impl fmt::Display for AssetError {
             Self::Json(msg) => write!(f, "asset JSON error: {msg}"),
             Self::UnsafePath(p) => write!(f, "unsafe asset path rejected: {p}"),
             Self::InvalidManifest(msg) => write!(f, "invalid pack manifest: {msg}"),
-            Self::Png(msg) => write!(f, "PNG error: {msg}"),
+            Self::Png(msg) => write!(f, "PNG texture error: {msg}"),
             Self::Io(msg) => write!(f, "asset I/O error: {msg}"),
         }
     }

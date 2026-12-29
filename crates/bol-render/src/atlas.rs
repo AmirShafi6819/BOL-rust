@@ -9,9 +9,7 @@
 //! transparent gaps). Unused slots contain the missing-texture tile so an out-of-catalog
 //! layer never renders invisible.
 
-use bol_assets::{
-    RgbaTile, TerrainTileRequest, generate_fallback_tile, missing_texture_tile,
-};
+use bol_assets::{RgbaTile, generate_fallback_tile, missing_texture_tile};
 
 /// Edge length of one atlas tile in texels. Must match the chunk shader's
 /// `ATLAS_TILE_SIZE = 16u` and [`bol_assets::FALLBACK_TILE_SIZE`].
@@ -62,55 +60,6 @@ pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 10] = [
     ("minecraft:bedrock", TILE_BEDROCK),
     ("minecraft:oak_leaves", TILE_OAK_LEAVES),
 ];
-
-/// Clean-room `terrain_texture.json` alias candidates per catalog block,
-/// tried in order when composing a pack-supplied atlas (`IMPL-017`).
-///
-/// Bedrock's real `terrain_texture.json` uses per-block aliases such as
-/// `planks_oak`/`leaves_oak`; these are documented clean-room guesses and a
-/// wrong guess degrades to the block's fallback tile rather than failing.
-const TERRAIN_TEXTURE_ALIASES: [(&str, &[&str]); 10] = [
-    ("minecraft:stone", &["minecraft:stone"]),
-    ("minecraft:cobblestone", &["minecraft:cobblestone"]),
-    ("minecraft:dirt", &["minecraft:dirt"]),
-    (
-        "minecraft:grass_block",
-        &[
-            // `carried` is the untinted inventory grass top; the biome-tinted
-            // `grass_block_top` is preferred next, then the side texture.
-            "minecraft:grass_block_carried",
-            "minecraft:grass_block_top",
-            "minecraft:grass_block_side",
-        ],
-    ),
-    ("minecraft:oak_planks", &["minecraft:planks_oak"]),
-    ("minecraft:pale_oak_planks", &["minecraft:planks_pale_oak"]),
-    ("minecraft:water", &["minecraft:water"]),
-    ("minecraft:sand", &["minecraft:sand"]),
-    ("minecraft:bedrock", &["minecraft:bedrock"]),
-    (
-        "minecraft:oak_leaves",
-        &["minecraft:leaves_oak", "minecraft:leaves"],
-    ),
-];
-
-/// Builds the atlas tile requests [`bol_assets::atlas::build_terrain_atlas_from_dir`]
-/// / `build_terrain_atlas_from_map` need to compose a pack atlas: one request
-/// per [`FALLBACK_TILE_BLOCKS`] entry, pairing each block's tile slot with its
-/// [`TERRAIN_TEXTURE_ALIASES`] candidates.
-#[must_use]
-pub fn terrain_tile_requests() -> Vec<TerrainTileRequest> {
-    FALLBACK_TILE_BLOCKS
-        .iter()
-        .map(|(block_id, index)| {
-            let aliases = TERRAIN_TEXTURE_ALIASES
-                .iter()
-                .find_map(|(id, aliases)| (*id == *block_id).then_some(*aliases))
-                .unwrap_or(&[]);
-            TerrainTileRequest::new(block_id, *index, aliases)
-        })
-        .collect()
-}
 
 /// Resolves a block identifier (e.g. `"minecraft:stone"`) to its fallback
 /// atlas tile index, returning [`MISSING_TILE_INDEX`] for unknown IDs.
@@ -235,20 +184,6 @@ mod tests {
             assert_eq!(tile_index_for_block(block_id), index);
             assert_ne!(index, MISSING_TILE_INDEX);
             assert!(index < (ATLAS_COLUMNS * ATLAS_ROWS) as u16);
-        }
-    }
-
-    #[test]
-    fn terrain_tile_requests_match_the_catalog() {
-        let requests = terrain_tile_requests();
-        assert_eq!(requests.len(), FALLBACK_TILE_BLOCKS.len());
-        for ((block_id, index), request) in FALLBACK_TILE_BLOCKS.iter().zip(&requests) {
-            assert_eq!(request.block_id, *block_id);
-            assert_eq!(request.tile_index, *index);
-            assert!(
-                !request.aliases.is_empty(),
-                "every catalog block needs at least one alias: {block_id}"
-            );
         }
     }
 }

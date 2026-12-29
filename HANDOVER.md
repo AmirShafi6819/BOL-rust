@@ -1,148 +1,138 @@
-# HANDOVER — Wave 14: Resource-Pack PNG Atlas Loader (`IMPL-017`)
+# HANDOVER — Wave 14: Bounded PNG Decoder + Resource-Pack Terrain Atlas (`IMPL-017`)
 
 **Date:** 2026-12-29
-**Branch / PR:** `arena/a4041360-bol-rust` (this PR)
-**Scope:** adds a pure-Rust PNG decoder and pack terrain-atlas composition to `bol-assets` (only external dep: `flate2`, already in the graph), pack tile requests + docs in `bol-render::atlas`, and a `--pack-dir <DIR>` client flag in `bol-client`. No changes to `PackedChunkVertex`, `uv_corner` mapping, atlas slot contract (4x4, slot 0 = missing checkerboard), the frustum/placement systems, or any pipeline state.
+**Branch / PR:** `feat/wave14-pack-atlas` (code commit `c4ceb4b` + this docs commit; PR #27)
+**Scope:** adds a bounded pure-Rust PNG decoder and resource-pack atlas builder to `bol-assets`, wires an optional `--pack-dir` user pack into `bol-client`, and proves a pack PNG tile renders on a real window. No protocol/world/mesh changes, no proprietary assets.
 
 ## 1. What was implemented
 
-- **PNG codec (`crates/bol-assets/src/png.rs`, pure Rust, no `unsafe`, never panics on malformed input):**
-  - `decode_png(&[u8]) -> Result<PngImage>`: validates the 8-byte signature, every chunk's length bounds, and the CRC-32 of every chunk; requires `IHDR` first and unique, `PLTE`/`tRNS` before `IDAT`, consecutive `IDAT` chunks, final `IEND`; supports bit depth `8`, color types `0` (gray), `2` (RGB), `3` (indexed + optional `tRNS` alpha), `4` (gray+alpha), `6` (RGBA), non-interlaced, row filters `0..=4` (Sub/Up/Average/Paeth); inflates the concatenated `IDAT` with `flate2::read::ZlibDecoder` and verifies the exact decompressed size (`height * (1 + bpp * width)`) before unfiltering; converts to tightly packed row-major RGBA8.
-  - Caps: `MAX_PNG_INPUT_BYTES = 16 MiB`, `MAX_PNG_DIMENSION = 2048`, internal 64 MiB decompressed cap. Errors are descriptive `AssetError::Png` / `AssetError::Io`.
-  - `encode_rgba_png(width, height, rgba) -> Result<Vec<u8>>`: minimal color-type-6 PNG writer (filter 0, `flate2::write::ZlibEncoder` with explicit `finish()`) used by tests to synthesize packs — no proprietary assets are ever bundled.
-  - 10 unit tests: round-trip, all supported color types, every filter type, CRC vectors (`"123456789" -> 0xCBF43926`), and rejections for bad signature/truncation/CRC mismatch/bit depth 16/interlace/oversize dimensions/invalid filter/palette-index-out-of-range/indexed-without-PLTE.
-- **Pack atlas composition (`crates/bol-assets/src/atlas.rs`):**
-  - `build_terrain_atlas_from_map(&BTreeMap<String, Vec<u8>>, &[TerrainTileRequest])` (in-memory) and `build_terrain_atlas_from_dir(&Path, &[TerrainTileRequest])` (disk) build the same `4x4` (`64x64`) RGBA8 atlas layout `bol-render` uses: reads `textures/terrain_texture.json` through the existing `TerrainTextureAtlasMap` parser, tries each block's alias candidates in order (first alias with a readable `16x16` PNG wins; per-alias variant path lists respected), decodes the PNG, and blits it into the block's tile slot.
-  - Per-tile fallback: missing alias, missing file, wrong-size PNG, or decode error degrades to `generate_fallback_tile(block_id)` with the reason recorded in `PackTerrainAtlas.warnings` and `TileSource::Fallback`; unused slots and slot `0` stay the missing-texture checkerboard (`TileSource::Missing`). Structural failures abort: missing/invalid `terrain_texture.json` (`AssetError::Io`/`Json`), unreadable pack dir, duplicate/reserved/out-of-range tile slots (`InvalidManifest`).
-  - **Path safety:** relative paths from the JSON are re-validated with `normalize_relative_asset_path` (rejects `..`/absolute) AND canonicalized file paths must stay inside the canonicalized pack root — a symlink escaping the pack directory is a hard `AssetError::UnsafePath`, not a silent skip.
-  - `PackTerrainAtlas { width, height, rgba, tiles, warnings }` + `tiles_from_pack()` / `fallback_tiles()` provenance; `TerrainTileRequest::new(block_id, tile_index, aliases)`.
-  - 7 unit tests incl. temp-dir build and symlink-escape rejection (real `std::os::unix::fs::symlink` to a file outside the root).
-- **Pack tile requests (`crates/bol-render/src/atlas.rs`):**
-  - `terrain_tile_requests() -> Vec<TerrainTileRequest>` pairs every `FALLBACK_TILE_BLOCKS` entry (slot indices unchanged) with documented clean-room alias candidates: `planks_oak`/`planks_pale_oak` (Bedrock-style plank aliases), `grass_block_carried` -> `grass_block_top` -> `grass_block_side` (untinted preference), `leaves_oak` -> `leaves`; wrong guesses degrade to fallback tiles, never errors. Unit test pins request/block/slot agreement with the catalog.
-- **Client (`crates/bol-client/src/{app.rs}`, `tests/run_smoke.rs`):**
-  - `AppConfig.pack_dir: Option<PathBuf>` + `--pack-dir <DIR>` parsing (missing/empty value rejected; `USAGE` updated; `AppConfig` no longer `Copy`). Two new parse tests.
-  - `resumed()`: with the flag, builds the atlas via `bol_assets::atlas::build_terrain_atlas_from_dir(dir, &bol_render::atlas::terrain_tile_requests())`, uploads it with `Renderer::upload_terrain_atlas(64, 64, ...)`, prints per-tile fallback warnings to stderr and a `pack atlas from <dir>: tiles-from-pack=N fallback=M` line. Structural pack failures abort the run as the new `ClientError::Assets(AssetError)`; without the flag nothing changes (clean-room fallback atlas).
-  - New smoke test: `bol-client --pack-dir /nonexistent...` fails with `pack assets failed` on stderr (windowed envs).
+- **Bounded pure-Rust PNG decoder (`crates/bol-assets/src/png.rs`):**
+  - `decode_png(&[u8]) -> Result<PngImage>` with `PngImage { width, height, rgba }` and `pixel(x, y) -> Option<[u8; 4]>`.
+  - Validates PNG signature, chunk lengths/overflow, CRC32 per chunk, IHDR first + 13 bytes, `compression/filter == 0`, non-interlaced, bit depth exactly `8`, color types 0 (gray), 2 (RGB), 3 (indexed), 4 (gray+alpha), 6 (RGBA). Requires `IEND` (empty) and no trailing bytes; unknown critical chunks are errors, unknown ancillary chunks ignored.
+  - Supports concatenated `IDAT`, `flate2::read::ZlibDecoder` inflate (rust_backend), all five row filters (None/Sub/Up/Average/Paeth), `PLTE` + `tRNS` for palette, `tRNS` key transparency for gray and RGB; rejects palette-index OOB, bad filters, bad tRNS lengths/values, compressed-size mismatch, short/long scanline data.
+  - Caps: `MAX_PNG_BYTES = 8 MiB` input, `MAX_PNG_DIMENSION = 2048` per axis; every malformed/unsupported input returns `AssetError::Png(String)` (no panics, no `unsafe`).
+  - `bol-assets/Cargo.toml` adds `flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }` (already in `Cargo.lock` via `bol-protocol`; no new external download beyond workspace cache). `AssetError` adds `Png(String)` and `Io(String)`.
+- **Pack terrain atlas builder (`crates/bol-assets/src/pack_atlas.rs`):**
+  - `build_pack_atlas_from_dir(pack_dir: &Path) -> Result<PackAtlas>`:
+    - Canonicalizes the pack root and requires it to be a directory; reads required `textures/terrain_texture.json` (bounded to `MAX_ASSET_JSON_BYTES`) and parses it with existing `TerrainTextureAtlasMap`. Missing/unreadable JSON or malformed JSON is a hard error (`Io`/`Json`).
+    - `PACK_ATLAS_BLOCK_ALIASES` maps the 10 catalog blocks to atlas slots 1..=10 exactly matching `bol-render::atlas` (`stone`, `cobblestone`, `dirt`, `grass_block` ← `grass_top`/`grass_block_top`/`grass`, `oak_planks` ← `oak_planks`/`planks_oak`/`planks`, `pale_oak_planks`, `water` ← `water`/`water_still`, `sand`, `bedrock`, `oak_leaves` ← `oak_leaves`/`leaves_oak`). First found alias's first texture path is used; `.png` is appended when absent.
+    - Every resolved PNG path is normalized, canonicalized, and must stay under the canonical pack root (`UnsafePath` on `..` escapes or symlink escapes); reads are bounded to `MAX_PNG_BYTES`. Missing files/missing aliases/malformed PNGs fall back per block to the clean-room `generate_fallback_tile(block_id)` and are recorded in `PackAtlas::fallbacks: Vec<PackAtlasFallback { block_id, reason }>`.
+    - Decoded pack images are resampled nearest-neighbor to `16x16`: full image for square textures (HD packs downsample), top square frame (`width x width` rows) for animated vertical strips (e.g. `16x256` water). Atlas is `64x64` RGBA8 (`4x4` tiles); slot 0 and unused slots 11..=15 keep the clean-room missing checkerboard; slot 15 remains unused.
+    - `PackAtlas` exposes `width`, `height`, `rgba`, `pack_blocks`, `fallbacks`, `pack_tile_count()`, `fallback_tile_count()`, `pixel(x, y)`, `tile_pixel(tile_index, tx, ty)`; constants `PACK_ATLAS_TILE_SIZE = 16`, `PACK_ATLAS_COLUMNS/ROWS = 4`, `PACK_ATLAS_WIDTH/HEIGHT = 64`.
+- **Client `--pack-dir` integration (`crates/bol-client/src/{app,lib}.rs`, `Cargo.toml`, `tests/run_smoke.rs`):**
+  - `AppConfig` gains `pub pack_dir: Option<PathBuf>` (`AppConfig` no longer `Copy`, still `Clone`); `--pack-dir DIR` parsed with errors for missing/empty value; `USAGE` updated. `ClientError::Assets(String)` renders as `asset pack error: ...`.
+  - In `resumed`, if `pack_dir` is set: `build_pack_atlas_from_dir` → on error fail run with `ClientError::Assets`; on success `Renderer::upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba)`, log `bol-client: pack atlas from "<dir>": N tile(s) from pack, M fallback tile(s)` plus one `pack atlas fallback <block_id>: <reason>` line per fallback, then continue normal 3x1x3 placed demo scene upload. Default (no flag) keeps the clean-room fallback atlas and all prior logs.
+  - `tests/run_smoke.rs` adds `client_pack_dir_option_loads_pack_and_reports_errors` (valid empty pack logs `0 tile(s) from pack, 10 fallback tile(s)` and renders 2 frames; malformed `terrain_texture.json` exits nonzero with `asset pack error:`) and `--pack-dir` missing-value usage assertion.
+- **New real-window integration test (`crates/bol-render/tests/pack_atlas.rs`):** synthesizes a clean-room 16x16 RGBA PNG in test code (stored-deflate zlib + CRC32, no external deps/proprietary assets), writes a temp resource pack mapping `stone` → `textures/blocks/stone`, builds the atlas, uploads it via `upload_terrain_atlas`, renders a `TILE_STONE` quad (center pixel cyan pack color) and a `TILE_SAND` quad (center pixel clean-room sand fallback, not cyan). Temp pack removed on drop.
 
 ## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `crates/bol-assets/Cargo.toml` | `flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }` (same as `bol-protocol`) |
-| `crates/bol-assets/src/png.rs` | New PNG decoder + encoder + 10 tests |
-| `crates/bol-assets/src/atlas.rs` | New pack atlas builder + provenance + 7 tests |
-| `crates/bol-assets/src/lib.rs` | `pub mod atlas/png`, exports, `AssetError::{Png, Io}` variants |
-| `crates/bol-render/src/atlas.rs` | `TERRAIN_TEXTURE_ALIASES` + `terrain_tile_requests()` + catalog test |
-| `crates/bol-render/tests/pack_atlas.rs` | New per-process real-window test (pack tile color renders; fallback re-upload changes it) |
-| `crates/bol-client/Cargo.toml` | `bol-assets` path dependency |
-| `crates/bol-client/src/app.rs` | `pack_dir` config + parsing + `ClientError::Assets` + pack upload path + log; `Copy` dropped from `AppConfig` |
-| `crates/bol-client/tests/run_smoke.rs` | `--pack-dir` rejection smoke test |
-| `Cargo.lock` | `bol-assets` gains `flate2`; `bol-client` gains `bol-assets` (no version changes) |
-| `docs/project/task-registry.md` | `IMPL-017` row; `IMPL-006` remaining refresh |
-| `docs/compatibility/parity-matrix.md` | `SYS-09` pack PNG loader status + test counts |
-| `docs/research/evidence-ledger.md` | `EV-029` verified PNG/pack/path-safety facts |
-| `docs/research/open-unknowns.md` | `UNK-012` test-count refresh |
-| `PROGRESS.md`, `HANDOVER.md` | Status/next-task sync |
+| `crates/bol-assets/Cargo.toml`, `Cargo.lock` | Add `flate2` (rust_backend) to `bol-assets`; `bol-assets` dep added to `bol-client` lock entry |
+| `crates/bol-assets/src/png.rs` | New bounded PNG decoder + 6 unit tests (total `bol-assets` 15) |
+| `crates/bol-assets/src/pack_atlas.rs` | New pack-atlas builder + containment/fallback logic + 4 unit tests |
+| `crates/bol-assets/src/lib.rs` | Export `png`/`pack_atlas` modules, `PngImage`/`decode_png`/`PackAtlas`/`build_pack_atlas_from_dir`, `AssetError::{Png, Io}` |
+| `crates/bol-client/Cargo.toml` | Add `bol-assets` dependency (already in allowed layers) |
+| `crates/bol-client/src/app.rs` | `--pack-dir`, `AppConfig.pack_dir`, `ClientError::Assets`, atlas load/upload/logs, parse tests |
+| `crates/bol-client/src/lib.rs` | Crate docs mention `--pack-dir` pack atlas |
+| `crates/bol-client/tests/run_smoke.rs` | `--pack-dir` valid/malformed/usage smoke tests |
+| `crates/bol-render/tests/pack_atlas.rs` | New per-process real-window pack atlas render test |
+| `docs/project/task-registry.md`, `docs/compatibility/parity-matrix.md`, `docs/research/evidence-ledger.md`, `docs/research/open-unknowns.md`, `docs/architecture/workspace.md`, `PROGRESS.md`, `HANDOVER.md` | Status/evidence/architecture sync (`IMPL-017`, `EV-029`) |
 
 ## 3. Public API changed/added
 
 ```rust
-bol_assets::png::{
-    PngImage { width: u32, height: u32, rgba: Vec<u8> },
-    decode_png(bytes: &[u8]) -> Result<PngImage>,
-    encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>>,
-    MAX_PNG_INPUT_BYTES: usize = 16 MiB, MAX_PNG_DIMENSION: u32 = 2048,
+bol_assets::{
+    AssetError::{Png(String), Io(String)},
+    MAX_PNG_BYTES: usize = 8 MiB,
+    MAX_PNG_DIMENSION: u32 = 2048,
+    PngImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> },
+    PngImage::pixel(&self, x: u32, y: u32) -> Option<[u8; 4]>,
+    decode_png(&[u8]) -> bol_assets::Result<PngImage>,
+    PACK_ATLAS_WIDTH: u32 = 64,
+    PACK_ATLAS_HEIGHT: u32 = 64,
+    PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 10],
+    PackAtlasFallback { pub block_id: String, pub reason: String },
+    PackAtlas {
+        pub width: u32, pub height: u32, pub rgba: Vec<u8>,
+        pub pack_blocks: Vec<String>, pub fallbacks: Vec<PackAtlasFallback>,
+    },
+    PackAtlas::{pack_tile_count, fallback_tile_count, pixel, tile_pixel},
+    build_pack_atlas_from_dir(&std::path::Path) -> bol_assets::Result<PackAtlas>,
 }
-bol_assets::atlas::{
-    TerrainTileRequest::{block_id, tile_index, aliases}, TerrainTileRequest::new(&str, u16, &[&str]),
-    TileSource::{Missing, Fallback { reason }, Pack { path }},
-    PackTerrainAtlas { width, height, rgba, tiles, warnings },
-    PackTerrainAtlas::tiles_from_pack(&self) -> usize, PackTerrainAtlas::fallback_tiles(&self) -> usize,
-    build_terrain_atlas_from_map(&BTreeMap<String, Vec<u8>>, &[TerrainTileRequest]) -> Result<PackTerrainAtlas>,
-    build_terrain_atlas_from_dir(&Path, &[TerrainTileRequest]) -> Result<PackTerrainAtlas>,
-    PACK_ATLAS_TILES_PER_ROW / PACK_ATLAS_SIZE / PACK_ATLAS_TILE_COUNT,
-}
-bol_assets::AssetError::{Png(String), Io(String)}   // new variants (existing ones unchanged)
-bol_render::atlas::terrain_tile_requests() -> Vec<TerrainTileRequest>
-bol_client::app::{
-    AppConfig { pack_dir: Option<PathBuf>, .. },     // AppConfig is no longer Copy
-    ClientError::Assets(bol_assets::AssetError),     // new variant
-}
+bol_client::app::AppConfig { pub pack_dir: Option<std::path::PathBuf>, .. } // no longer Copy
+bol_client::app::ClientError::Assets(String)
 ```
 
-No existing public signature changed except `AppConfig` losing `Copy` (fields/`Clone`/`PartialEq`/`Default` unchanged).
+No `bol-render`, `bol-mesh`, `bol-world`, or protocol APIs changed.
 
 ## 4. How to run
 
 ```bash
-cargo run -p bol-client                          # interactive, clean-room fallback atlas
-cargo run -p bol-client -- --pack-dir /path/to/pack    # terrain tiles from a resource pack
-cargo test -p bol-assets                         # PNG codec + pack atlas suites (22 tests)
-cargo test -p bol-render --test pack_atlas       # real-window pack tile render (needs display)
+cargo run -p bol-client                                  # clean-room fallback atlas (default)
+cargo run -p bol-client -- --pack-dir /path/to/respack   # user-supplied Bedrock resource pack terrain tiles
+cargo run -p bol-client -- --pack-dir /path/to/respack --frames 5
+cargo test -p bol-assets                                 # PNG decoder + pack atlas tests (15)
+cargo test -p bol-render --test pack_atlas               # real-window pack PNG render test (needs display)
 ```
+
+Expected pack startup line for a pack that textures `stone`: `bol-client: pack atlas from "...": N tile(s) from pack, M fallback tile(s)` followed by fallback reason lines.
 
 ## 5. Verification (exact commands)
 
 ```
-cargo fmt --all -- --check                                                     -> PASS (CI)
-CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings       -> PASS (CI)
-DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                         -> PASS (CI)
-  bol-assets: 22 passed (5 pre-existing + 10 png codec + 7 pack atlas)
-  bol-render lib: 37 passed (was 36; terrain_tile_requests catalog test)
-  bol-render integration: 7 per-process binaries (pack_atlas, frustum_culling,
-    material_passes, renderer_atlas, renderer_api, window_one_frame, window_smoke)
-    -> 44 total for bol-render
-  bol-client: 27 passed (24 unit incl. 2 new --pack-dir parse tests + 3 integration
-    incl. the spawned --frames 3 smoke and the --pack-dir rejection test)
-python3 tools/check_layers.py                                                  -> OK (15 crates verified;
-  external `flate2` is not a workspace edge, `bol-assets` stays layer 0)
+cargo fmt --all -- --check                                                     -> PASS
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings       -> PASS
+DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                         -> PASS
+  bol-assets: 15 passed (was 5; 6 PNG tests + 4 pack atlas tests)
+  bol-render lib: 36 passed; integration: 7 binaries passed
+    (frustum_culling, material_passes, pack_atlas, renderer_api,
+     renderer_atlas, window_one_frame, window_smoke); 43 total
+  bol-client: 25 passed (22 unit + 3 integration incl. spawned --frames 3
+    smoke and --pack-dir valid/malformed smoke)
+python3 tools/check_layers.py                                                  -> OK (15 crates verified)
 python3 tools/check_public_tree.py                                             -> OK
 ```
 
-Dev-sandbox gates are `check_layers.py`/`check_public_tree.py` + a rustc parse pass on every touched file (crates.io is unreachable there); fmt/clippy/workspace tests execute on the PR's GitHub CI runners and on GPU hosts for the windowed tests.
-
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
-- New `crates/bol-render/tests/pack_atlas.rs` (real window, one `EventLoop` per process, `with_any_thread` in test code only):
-  - Builds the pack atlas from an in-memory map (`terrain_texture.json` aliasing `minecraft:stone` -> `textures/blocks/pack_stone.png`, a solid `[0,128,255]` PNG from `encode_rgba_png`); asserts `tiles_from_pack() == 1`, `fallback_tiles() == 9`, no warnings, 64x64 dimensions.
-  - Uploads the pack atlas, places a stone-tiled quad, captures the frame: the center pixel is the pack color.
-  - Re-uploads `fallback_atlas_rgba()`: the same quad visibly changes away from the pack color (proves the pack path replaced the atlas and the baseline stays intact).
-- `DISPLAY=:0.0 cargo run -p bol-client -- --frames 3` unchanged without the flag; `--pack-dir /nonexistent/...` aborts with `pack assets failed: asset I/O error: pack directory ... is unreadable` and exit 1 (no frames rendered).
-- Decoder correctness is pinned by CRC known-vectors and hand-built PNGs exercising each color type and filter, so a regression shows as a test failure rather than a silent mis-decode.
+- `crates/bol-render/tests/pack_atlas.rs` (hardware GL `radeonsi`): synthetic pack with `stone` cyan rendered center pixel cyan (`is_cyan`), `TILE_SAND` rendered `[241, 236, 210, 255]` (warm clean-room sand, not cyan); `terrain_atlas_dimensions() == (64, 64)`.
+- `bol-client --pack-dir` smoke on real window: empty valid pack logs `pack atlas from ...: 0 tile(s) from pack, 10 fallback tile(s)` and renders frames; malformed JSON exits nonzero with `asset pack error: asset JSON error: ...`.
+- PNG decoder tests exercise real zlib-compressed PNG bytes generated in-test (all filters, palette, tRNS, malformed CRC/chunks/dimensions), not mocks.
 
 ## 7. Remaining limitations
 
-- **`16x16` tiles only:** pack tiles that are not exactly `16x16` fall back to the clean-room tile (Bedrock HD packs / `64x64` tiles are future scope; the shader's `ATLAS_TILE_SIZE = 16u` contract is unchanged).
-- **Atlas stays `4x4`:** only the 10 catalog block slots resolve; other aliases in `terrain_texture.json` are ignored. Slot 15 remains the missing tile.
-- **No flipbook/animated textures, no mipmaps, no texture filtering changes:** nearest sampling + texel-center quantization unchanged (`flipbook_textures.json` is parsed by `bol-assets` but unused).
-- **Non-indexed `tRNS` transparency ignored** (gray/RGB `tRNS` forms): those tiles come through fully opaque.
-- **No world streaming, no translucent sorting, no neighbor-aware cross-subchunk meshing** (unchanged from `IMPL-016`).
-- **Client still fly-camera only** (no collision/gameplay), no UI/audio/controllers.
+- **Fixed atlas layout and alias table:** only the 10 catalog blocks in the fixed 4x4 slot layout are loaded; no arbitrary terrain_texture alias map, no flipbooks/animated playback (only top frame), no per-face block mapping (`grass_side`/`grass_bottom` not separate; `grass_block` uses `grass_top` or fallback), no tint palettes (`tint_color` ignored). No mipmaps/anisotropic filtering (nearest sampler).
+- **Directory-only pack loading:** no `.mcpack`/zip archive extraction, no pack manifest validation/priority stack integration (`PackStack`/`PackManifest` still unused by client), no multi-pack layering; single canonical directory with a required `textures/terrain_texture.json`.
+- **PNG subset:** non-interlaced 8-bit only; 16-bit, 1/2/4-bit, and Adam7 interlaced PNGs are rejected per tile (fallback tile used, reason recorded).
+- **Fallback behavior:** per-block PNG decode/file errors fall back and only log reasons (not fatal); missing/malformed `terrain_texture.json` or root escape is fatal. `build_pack_atlas_from_dir` reads synchronously on the main thread at startup.
+- **Translucent meshes are still not depth-sorted** (draw in upload order within the translucent bucket), and the `3x1x3` demo grid still meshes each subchunk with `SubChunkNeighbors::default()` (no cross-subchunk face culling).
+- **No world streaming, LOD, or gameplay/collision:** unchanged from Waves 12–13; verified only on hardware GL `radeonsi` on this host.
 
 ## 8. Known risks / constraints
 
-- `AppConfig` is no longer `Copy` (holds `PathBuf`); code copying a config by value must clone instead. `Clone`/`PartialEq`/`Eq`/`Default` remain derived.
-- The pack alias table (`TERRAIN_TEXTURE_ALIASES`) is a documented clean-room guess; Bedrock's real aliases may differ (`planks_oak` vs `oak_planks`, etc.). Wrong guesses are safe (per-tile fallback + warning), never render failures.
-- `build_terrain_atlas_from_dir` canonicalizes the pack root up front; pack roots on network mounts or behind FUSE may be slow but are not treated specially.
-- One `EventLoop` per process (`EV-022`) still governs windowed tests — keep new ones in their own integration binaries with `with_any_thread(true)` in test code only.
-- `EV-024`/`EV-025`/`EV-027`/`EV-028` remain applicable (offscreen capture target, `uv_corner` Gray-code mapping, material-pass states, frustum conventions).
-- Host has 4 cores / ~4.8 GiB: keep `CARGO_BUILD_JOBS=2`; windowed integration tests take ~0.7–4 s each when built.
+- `decode_png` must stay allocation-bounded and panic-free on malformed input: keep `MAX_PNG_BYTES`/`MAX_PNG_DIMENSION` checks before allocations, use checked arithmetic, and never index slices without bounds validation.
+- `build_pack_atlas_from_dir` must always canonicalize + `starts_with(root)` every path derived from pack JSON (including symlink targets) before opening it; keep path escapes as hard `UnsafePath` errors rather than fallbacks.
+- `PACK_ATLAS_BLOCK_ALIASES` slot indices are duplicated knowledge of `bol-render::atlas` (`TILE_STONE = 1` ... `TILE_OAK_LEAVES = 10`) because `bol-assets` (layer 0) must not depend on `bol-render` (layer 4). If a tile constant changes in `bol-render::atlas`, update `PACK_ATLAS_BLOCK_ALIASES` and its tests together.
+- `bol-assets` now depends on external `flate2` (pure-Rust `rust_backend`, no C); do not switch to default `zlib` C backend (breaks layer portability/clean-room build assumptions).
+- `bol-client` production code remains main-thread-only (`with_any_thread` only in test harnesses in per-process windowed test binaries). Keep `CARGO_BUILD_JOBS=2`; `pack_atlas` window test adds ~0.5–1 s when built.
+- Temp pack dirs in tests use `std::env::temp_dir()` with PID + atomic counter and RAII cleanup; keep tests parallel-safe.
 
 ## 9. Exact next implementation task for the successor agent
 
-**Task (`IMPL-018`): Translucent back-to-front sorting + neighbor-aware multi-subchunk meshing in the client demo.**
+**Task (`IMPL-018`): Per-frame translucent back-to-front sorting in `Renderer` + real-window blend-order test.**
 
-- **Why next:** rendering now has material passes, world placement, frustum culling, and pack textures; the two largest remaining visual-fidelity gaps are (a) translucent geometry blending in upload order instead of view depth and (b) the demo grid meshing all nine subchunks independently, so shared faces between adjacent chunks are both drawn (overdraw + z-fighting-free but wasteful) and edge AO/faces lack neighbor context.
-- **Where:** `crates/bol-mesh/src/mesher.rs` (neighbor-aware meshing across `PalettedStorage`s — extend `SubChunkNeighbors` so a client-side composited world can supply adjacent-subchunk face data), `crates/bol-render/src/renderer.rs` (per-frame translucent bucket sort by view-space depth — stable sort of `PlacedMesh` indices by camera distance descending; keep `MaterialPass::ALL` order), `crates/bol-client/src/demo_scene.rs` + `app.rs` (composite the `3x1x3` grid into one `bol-world` region or share neighbor storages), plus docs/tests.
+- **Why next:** parity/handover repeatedly flags translucent meshes drawing in upload order (visually wrong overlapping water/glass); the renderer already has camera position, per-pass buckets, placed origins, and `MaterialPass::Translucent` isolated, so sorting translucent draws by camera distance is the smallest next rendering-correctness win and directly exercises the 3D placement work (`IMPL-015`/`IMPL-016`).
+- **Where:** `crates/bol-render/src/renderer.rs`, new per-process real-window integration test `crates/bol-render/tests/translucent_sort.rs`, docs (`docs/project/task-registry.md`, parity `SYS-08`, evidence ledger next `EV-030`, `UNK-012` counts, `PROGRESS.md`, `HANDOVER.md`).
 - **Concrete scope:**
-  1. Sort the translucent bucket back-to-front per frame using each mesh's `origin` and the current camera position (centroid of `[origin, origin+16]`); stable, allocation-light (sort indices, not meshes); assert draw order changes with camera position in a unit test; real-window test that a far translucent quad blends over a near one regardless of upload order (mirror `material_passes.rs` scenario with two placed translucent chunks).
-  2. Extend `bol-mesh` meshing so a placed scene can be meshed with true neighbors: either accept a `&dyn` per-face neighbor lookup or a `WorldView` of adjacent storages; regenerate the demo world so shared chunk-boundary faces are culled and AO matches; keep `mesh_subchunk`'s existing single-chunk behavior and tests intact.
-  3. Update `run_smoke.rs` expectations only if mesh counts change (document why in the PR).
-  4. Docs: registry `IMPL-018` + `IMPL-006` refresh; parity `SYS-08`/`SYS-10` as applicable; evidence `EV-030`; `UNK-012`; `PROGRESS.md`; `HANDOVER.md` next task (candidates: `64x64`/HD tile support with shader `ATLAS_TILE_SIZE` generalization, mipmapped atlas with per-tile padding, or the `bol-world` Data3D/level.dat integration if not landed by then).
-- **Do not:** change blend states or `MaterialPass::ALL` order (sorting happens *within* the translucent bucket only), bundle proprietary assets, use `unsafe`/async, or add workspace deps without `tools/layers.json` + `docs/architecture/workspace.md`.
+  1. In `Renderer`, before drawing the `MaterialPass::Translucent` bucket each frame (`render` / `render_and_capture` share the draw path), compute each translucent `PlacedMesh`'s camera distance: use squared distance from `self.camera.position` to the world AABB center `origin + [8.0, 8.0, 8.0]` (all bucket meshes are 16³ subchunks; document this assumption). Sort indices by distance descending (farthest first) with deterministic tie-break (stable sort on original upload index using `f32::total_cmp`). Skip culled meshes as today but keep deterministic order among drawn ones.
+  2. Expose introspection for tests/debug: `pub fn translucent_draw_order(&self) -> &[usize]` returning translucent bucket indices in the most recent frame's draw order (reset on mesh upload); optionally add `drawn_translucent_count()` if useful. Existing opaque/cutout draw order and all counts (`drawn_mesh_count`/`culled_mesh_count`) must stay unchanged.
+  3. New `crates/bol-render/tests/translucent_sort.rs` (own binary due one EventLoop/process; use `with_any_thread(true)` test-only, skip headless): custom 64x64 RGBA atlas with half-alpha tiles; two overlapping translucent quads, deliberately uploaded near-first then far-second (`upload_subchunk_meshes_placed` origins so near quad world z=12, far quad world z=4, camera (8,8,24) looking `-Z`). Assert correct back-to-front blend (far red drawn first, near green on top → green channel > red channel; with alpha 0.5 expect G≈128, R≈64 over black) and `translucent_draw_order() == [1, 0]`; then move camera to the opposite side (e.g. (8,8,-20), yaw π) and assert order flips to `[0, 1]` and red channel > green channel on the same upload (proves per-frame camera-relative sorting). Also assert `material_passes` existing pixel expectations still hold (update nothing if translating untouched code path).
+  4. Tests for rendering behavior + docs: parity `SYS-08` mention per-frame back-to-front translucent sort limited to per-subchunk AABB centers (not per-triangle within a bucket/mesh); note limitation remains for intersecting translucent faces inside one mesh. Evidence `EV-030` for verified wgpu alpha-blend order dependence on real GL radeonsi. `UNK-012` new counts (`bol-render` lib unchanged 36, integration 8 binaries / 44 tests; `bol-client` unchanged 25). Run all gates, commit/push/PR/merge.
+- **Do not:** change `BlendState::ALPHA_BLENDING` / depth-write-disabled translucent state, touch `material_passes.rs` expected opaque/cutout values, add new deps, or try to sort per-triangle inside a mesh in this wave.
 
 ## 10. Git state
 
-- Branch `arena/a4041360-bol-rust` (session branch; contains an explicit merge of origin/main at `e616dd0` aligning the superseded duplicate IMPL-016 work, then IMPL-017 commits). PR open for this wave; merge with `gh pr merge <number> --merge` after checks pass.
-- History: PR #24 (Wave 13 frustum culling, concurrent) -> this PR (IMPL-017). Earlier waves: #22 (Wave 12 material passes), #19 (Wave 11 client loop), #18 (Wave 10 atlas), #15/#17 (Waves 8c/9).
-- Session note: this session's earlier PR #26 (an independent IMPL-016 attempt racing PR #24) was closed without merge; its commit `f6a4fcb` remains reachable as a parent of the alignment merge but contributes no diff against main.
+- Branch `feat/wave14-pack-atlas`; PR #27 (`feat(bol-assets): bounded PNG decoder and resource-pack terrain atlas loader`) open against `main`; code commit `c4ceb4b`, docs commit on top (this handover). Verify with `gh pr view 27`, wait for checks, merge with `gh pr merge 27 --merge --delete-branch`, then `git checkout main && git pull --ff-only origin main` and confirm `main == origin/main` before starting the next wave.
+- Other agents may work in the same repo concurrently: always check `git status`/`git log` before committing, stage only your own paths, and never run destructive git commands. If `main` advanced concurrently, rebase/merge as needed before opening/merging the PR.

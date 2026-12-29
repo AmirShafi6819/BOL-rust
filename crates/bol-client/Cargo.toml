@@ -16,10 +16,10 @@ path = "src/main.rs"
 bol-render = { path = "../bol-render" }
 # Demo scene upload uses packed chunk meshes / mesh buffers from the mesher.
 bol-mesh = { path = "../bol-mesh" }
-# Optional user-supplied resource pack (--pack-dir) -> terrain atlas (IMPL-017).
-bol-assets = { path = "../bol-assets" }
 # Demo scene builds a real PalettedStorage subchunk from the world format crate.
 bol-world = { path = "../bol-world" }
+# Optional user-supplied resource-pack terrain atlas (PNG decode + pack loader).
+bol-assets = { path = "../bol-assets" }
 # Vector math for camera-relative movement (same version as bol-render).
 glam = "0.30"
 # ApplicationHandler event loop with raw mouse motion and keyboard events.
