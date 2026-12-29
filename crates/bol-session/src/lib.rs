@@ -22,7 +22,8 @@ use bol_protocol::{
     NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError, RESOURCE_PACK_STACK_ID,
     RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackClientResponse,
     ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SERVER_TO_CLIENT_HANDSHAKE_ID, ServerToClientHandshake, SetLocalPlayerAsInitialized,
+    SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
+    SetLocalPlayerAsInitialized, StartGamePrefix,
 };
 use std::fmt;
 use uuid::Uuid;
@@ -317,6 +318,10 @@ impl GameClientSession {
                 {
                     let _ = ChunkRadiusUpdated::decode(&pkt)?;
                 }
+                START_GAME_ID if self.phase == GameSessionPhase::Spawning => {
+                    let sg = StartGamePrefix::decode(&pkt)?;
+                    self.local_runtime_id = sg.entity_runtime_id;
+                }
                 _ => {}
             }
         }
@@ -468,9 +473,19 @@ mod tests {
             }
         );
 
-        // 7. ChunkRadiusUpdated + PlayStatus(PlayerSpawn) -> SetLocalPlayerAsInitialized -> Playing!
+        // 7. StartGame prefix (dynamic runtime ID 777) + ChunkRadiusUpdated + PlayerSpawn
+        let sg = StartGamePrefix {
+            entity_unique_id: -77,
+            entity_runtime_id: 777,
+            player_game_mode: 0,
+            player_position: [0.0, 64.0, 0.0],
+            pitch: 0.0,
+            yaw: 0.0,
+        }
+        .encode();
         let s5 = server_batch
             .encode_batch(&[
+                &sg,
                 &ChunkRadiusUpdated { chunk_radius: 8 }.encode(),
                 &PlayStatus::PlayerSpawn.encode(),
             ])
@@ -482,7 +497,7 @@ mod tests {
             SetLocalPlayerAsInitialized::decode(&s_rx6[0])
                 .unwrap()
                 .entity_runtime_id,
-            1
+            777
         );
     }
 

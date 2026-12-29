@@ -79,9 +79,12 @@ impl PackedChunkVertex {
         flags: u16,
         tint_rgb: [u8; 3],
     ) -> Self {
-        let word0 = (x as u32 & 0x1F)
-            | ((y as u32 & 0x1F) << 5)
-            | ((z as u32 & 0x1F) << 10)
+        let cx = if x > 16 { 16 } else { x };
+        let cy = if y > 16 { 16 } else { y };
+        let cz = if z > 16 { 16 } else { z };
+        let word0 = (cx as u32)
+            | ((cy as u32) << 5)
+            | ((cz as u32) << 10)
             | ((face as u32 & 0x07) << 15)
             | ((ao_level as u32 & 0x03) << 18)
             | ((uv_corner as u32 & 0x03) << 20)

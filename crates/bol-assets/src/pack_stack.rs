@@ -5,9 +5,19 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 /// Validates and normalizes a relative asset path, rejecting absolute paths,
-/// backslashes, NUL bytes, and parent (`..`) traversal escapes.
+/// backslashes, colons (Windows drive prefixes), percent-encoding, control bytes,
+/// and parent (`..`) traversal escapes.
+///
+/// Filesystem-backed pack loaders MUST additionally verify canonical root
+/// containment (`canonicalize()` + `starts_with` / `openat2` `RESOLVE_BENEATH`)
+/// so symlinks cannot escape the pack directory.
 pub fn normalize_relative_asset_path(raw: &str) -> Result<PathBuf> {
-    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.contains('%')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
         return Err(AssetError::UnsafePath(raw.to_owned()));
     }
     let path = Path::new(raw);

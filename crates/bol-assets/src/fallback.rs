@@ -68,7 +68,6 @@ pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
         "minecraft:water" => [0x2C, 0x6E, 0xC8, 0xCC],
         "minecraft:sand" => [0xDB, 0xCF, 0x9E, 0xFF],
         "minecraft:bedrock" => [0x45, 0x45, 0x45, 0xFF],
-        "minecraft:unknown" => return missing_texture_tile(),
         _ => return missing_texture_tile(),
     };
     let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);

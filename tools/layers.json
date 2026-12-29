@@ -47,6 +47,10 @@
     "bol-mesh": {
       "layer": 3,
       "allowed_deps": ["bol-world"]
+    },
+    "bol-cli": {
+      "layer": 3,
+      "allowed_deps": ["bol-core", "bol-raknet"]
     }
   }
 }

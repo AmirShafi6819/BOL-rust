@@ -44,16 +44,38 @@ pub struct PackManifest {
     pub modules: Vec<PackModule>,
 }
 
+/// Maximum allowed size of a `manifest.json` file (`256 KiB`).
+pub const MAX_MANIFEST_JSON_BYTES: usize = 256 * 1024;
+
+fn is_valid_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
 impl PackManifest {
     /// Parses and validates a Bedrock `manifest.json` string.
     pub fn parse_json(raw: &str) -> Result<Self> {
+        if raw.len() > MAX_MANIFEST_JSON_BYTES {
+            return Err(AssetError::InvalidManifest(
+                "manifest.json exceeds size cap",
+            ));
+        }
         let manifest: Self =
             serde_json::from_str(raw).map_err(|e| AssetError::Json(e.to_string()))?;
         if manifest.format_version == 0 || manifest.format_version > 2 {
             return Err(AssetError::InvalidManifest("unsupported format_version"));
         }
-        if manifest.header.uuid.is_empty() {
-            return Err(AssetError::InvalidManifest("empty header.uuid"));
+        if !is_valid_uuid(&manifest.header.uuid) {
+            return Err(AssetError::InvalidManifest("invalid header.uuid"));
+        }
+        if manifest.modules.iter().any(|m| !is_valid_uuid(&m.uuid)) {
+            return Err(AssetError::InvalidManifest("invalid module.uuid"));
         }
         Ok(manifest)
     }

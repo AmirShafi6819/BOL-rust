@@ -5,6 +5,7 @@
 pub mod batch;
 pub mod compression;
 pub mod encryption;
+pub mod input;
 pub mod packets;
 pub mod post_login;
 
@@ -13,6 +14,10 @@ pub use compression::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, compress_raw_deflate, decompress_raw_deflate,
 };
 pub use encryption::{BedrockCipher, CHECKSUM_LEN, derive_session_key};
+pub use input::{
+    INPUT_FLAGS_BIT_LEN, InputFlags65, PLAYER_AUTH_INPUT_ID, PlayerAuthInput, START_GAME_ID,
+    StartGamePrefix, input_flag,
+};
 pub use packets::{
     CLIENT_TO_SERVER_HANDSHAKE_ID, ClientToServerHandshake, DISCONNECT_ID, Disconnect, LOGIN_ID,
     Login, NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID, PlayStatus,

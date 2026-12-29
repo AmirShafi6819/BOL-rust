@@ -192,10 +192,13 @@ pub fn mesh_subchunk(
     for x in 0..16usize {
         for z in 0..16usize {
             for y in 0..16usize {
-                let Some(entry) = storage.get(x, y, z) else {
+                let idx = bol_world::yzx_index(x, y, z);
+                let Some(&pal_idx) = storage.indices.get(idx) else {
                     continue;
                 };
-                let info = resolve(entry);
+                let Some(&info) = palette_info.get(usize::from(pal_idx)) else {
+                    continue;
+                };
                 if info.layer == BlockRenderLayer::Air {
                     continue;
                 }
@@ -215,11 +218,12 @@ pub fn mesh_subchunk(
                     let ny = y as i32 + off[1];
                     let nz = z as i32 + off[2];
                     if let Some(n_entry) = sample_entry(storage, neighbors, nx, ny, nz) {
-                        let n_layer = resolve(n_entry).layer;
-                        // Cull internal opaque-to-opaque and translucent-to-translucent faces.
-                        if n_layer == BlockRenderLayer::Opaque
+                        let n_info = resolve(n_entry);
+                        // Cull internal opaque-to-opaque and same-material translucent faces.
+                        if n_info.layer == BlockRenderLayer::Opaque
                             || (info.layer == BlockRenderLayer::Translucent
-                                && n_layer == BlockRenderLayer::Translucent)
+                                && n_info.layer == BlockRenderLayer::Translucent
+                                && n_info.texture_layer == info.texture_layer)
                         {
                             continue;
                         }

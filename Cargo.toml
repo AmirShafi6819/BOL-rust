@@ -13,6 +13,7 @@ members = [
     "crates/bol-session",
     "crates/bol-assets",
     "crates/bol-mesh",
+    "crates/bol-cli",
 ]
 
 [workspace.package]
