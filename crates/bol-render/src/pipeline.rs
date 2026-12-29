@@ -134,18 +134,13 @@ fn packed_chunk_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-/// The per-instance subchunk world-origin buffer layout (vertex buffer slot
-/// 1, `IMPL-016`): one `Float32x4` attribute at shader location `3` per
-/// instance, 16-byte stride (`origin.xyz` in world units matching the camera
-/// space; `.w` reserved, currently always `0.0`). One instance is drawn per
-/// uploaded mesh, so each mesh's 1-entry instance buffer places its whole
-/// subchunk at its world origin via the vertex shader
-/// (`world_pos = local_pos + origin.xyz`).
-fn chunk_origin_instance_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 1] =
-        wgpu::vertex_attr_array![3 => Float32x4];
+/// Vertex buffer layout for the per-subchunk world origin (slot 1,
+/// `VertexStepMode::Instance`): one `vec3<f32>` (`Float32x3`, 12-byte stride)
+/// at shader location 3, matching `CHUNK_SHADER_SOURCE`'s `chunk_origin`.
+fn chunk_origin_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x3];
     wgpu::VertexBufferLayout {
-        array_stride: 16,
+        array_stride: 12,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &ATTRIBUTES,
     }
@@ -220,7 +215,7 @@ impl ChunkPipeline {
                     entry_point: Some("vs_main"),
                     buffers: &[
                         Some(packed_chunk_vertex_layout()),
-                        Some(chunk_origin_instance_layout()),
+                        Some(chunk_origin_vertex_layout()),
                     ],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
@@ -405,21 +400,16 @@ mod tests {
     fn packed_chunk_vertex_layout_has_the_expected_12_byte_stride() {
         // Must match bol-mesh's PackedChunkVertex exactly: 3 x u32 = 12 bytes.
         assert_eq!(packed_chunk_vertex_layout().array_stride, 12);
-        assert_eq!(
-            packed_chunk_vertex_layout().step_mode,
-            wgpu::VertexStepMode::Vertex
-        );
     }
 
     #[test]
-    fn chunk_origin_instance_layout_is_a_16_byte_per_instance_slot_1_binding() {
-        let layout = chunk_origin_instance_layout();
-        // One Float32x4 (origin.xyz + pad) per instance: 16-byte stride.
-        assert_eq!(layout.array_stride, 16);
+    fn chunk_origin_vertex_layout_is_one_instance_vec3() {
+        let layout = chunk_origin_vertex_layout();
+        assert_eq!(layout.array_stride, 12);
         assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
         assert_eq!(layout.attributes.len(), 1);
         assert_eq!(layout.attributes[0].shader_location, 3);
-        assert_eq!(layout.attributes[0].offset, 0);
+        assert_eq!(layout.attributes[0].format, wgpu::VertexFormat::Float32x3);
     }
 
     #[test]

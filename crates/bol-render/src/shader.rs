@@ -42,7 +42,8 @@ pub fn compile_wgsl(
 
 /// The chunk-terrain shader: unpacks [`bol_mesh::PackedChunkVertex`]'s 3x
 /// `u32` words (see `crates/bol-mesh/src/vertex.rs` for the authoritative bit
-/// layout this must match), applies the camera `view_proj` transform,
+/// layout this must match), adds the per-subchunk world `chunk_origin`
+/// instance attribute (`@location(3)`), applies the camera `view_proj` transform,
 /// per-vertex AO darkening, biome tint, and block/sky light, then samples the
 /// tile selected by `texture_layer_id` from the bound terrain atlas.
 ///
@@ -65,12 +66,6 @@ pub fn compile_wgsl(
 /// by the opaque and alpha-blended translucent pipelines) and `fs_cutout`
 /// discards fragments whose sampled atlas alpha is below `0.5` (cutout
 /// pipeline, e.g. leaves).
-///
-/// World placement (`IMPL-016`): vertex buffer slot 1 is a per-instance
-/// world-origin attribute (`@location(3)`, one instance per uploaded mesh);
-/// the vertex shader translates the packed local position into camera/world
-/// space with `world_pos = local + origin.xyz`, so one subchunk mesh can be
-/// drawn at any world position.
 pub const CHUNK_SHADER_SOURCE: &str = r#"
 const ATLAS_TILE_SIZE: u32 = 16u;
 
@@ -89,9 +84,9 @@ struct VertexInput {
     @location(0) word0: u32,
     @location(1) word1: u32,
     @location(2) word2: u32,
-    // Per-instance subchunk world origin from vertex buffer slot 1
-    // (`xyz` in world units matching the camera; `.w` reserved, 0.0).
-    @location(3) origin: vec4<f32>,
+    // Per-subchunk world-space origin of local (0,0,0), from the instance
+    // vertex buffer (vertex buffer slot 1, `VertexStepMode::Instance`).
+    @location(3) chunk_origin: vec3<f32>,
 };
 
 struct VertexOutput {
@@ -120,7 +115,7 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let g = f32((model.word2 >> 8u) & 0xFFu) / 255.0;
     let b = f32((model.word2 >> 16u) & 0xFFu) / 255.0;
 
-    let world_pos = vec3<f32>(x, y, z) + model.origin.xyz;
+    let world_pos = vec3<f32>(x, y, z) + model.chunk_origin;
     // bol-mesh face corner order: 0=BL, 1=BR, 2=TR, 3=TL.
     let corner_u = select(0.0, 1.0, uv_corner == 1u || uv_corner == 2u);
     let corner_v = select(0.0, 1.0, uv_corner >= 2u);

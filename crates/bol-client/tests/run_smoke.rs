@@ -38,16 +38,28 @@ fn client_binary_renders_frames_on_real_window_and_exits() {
         "expected renderer adapter log in stdout, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("chunks=9"),
-        "expected the 3x1x3 demo world grid, got:\n{stdout}"
-    );
-    assert!(
         stdout.contains("meshes=27"),
-        "expected 9 placed chunks x 3 material-pass meshes, got:\n{stdout}"
+        "expected 9 placed subchunks x 3 pass buckets = 27 meshes, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("frustum-culled"),
-        "expected frustum draw/cull stats in the frame summary, got:\n{stdout}"
+        stdout.contains("9 placed subchunks 3x1x3"),
+        "expected placed multi-subchunk scene log, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("opaque=9 cutout=9 translucent=9"),
+        "expected per-pass bucket counts for the scene, got:\n{stdout}"
+    );
+    let culling_line = stdout
+        .lines()
+        .find(|line| line.contains("frame 1 frustum culling:"))
+        .unwrap_or_else(|| panic!("expected first-frame frustum culling log, got:\n{stdout}"));
+    assert!(
+        culling_line.contains("drew ") && culling_line.contains("culled)"),
+        "expected drawn/culled counts, got: {culling_line}"
+    );
+    assert!(
+        !culling_line.contains("(0 culled)"),
+        "chunks behind the initial camera must be culled, got: {culling_line}"
     );
 }
 

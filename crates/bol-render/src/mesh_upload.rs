@@ -9,21 +9,12 @@ use bol_mesh::mesher::MeshBuffer;
 use bol_mesh::vertex::PackedChunkVertex;
 use wgpu::util::DeviceExt;
 
-/// A chunk mesh's vertex/index buffers plus its 1-entry per-instance world
-/// origin buffer, uploaded and ready to bind for drawing. `None` from
-/// [`upload_mesh_buffer`] (not this type) represents an empty mesh; once
-/// constructed, a [`GpuMesh`] always has at least one index.
+/// A chunk mesh's vertex/index buffers, uploaded and ready to bind for
+/// drawing. `None` from [`upload_mesh_buffer`] (not this type) represents an
+/// empty mesh; once constructed, a [`GpuMesh`] always has at least one index.
 pub struct GpuMesh {
     /// Packed vertex buffer (12 bytes/vertex, see [`bol_mesh::PackedChunkVertex`]).
     pub vertex_buffer: wgpu::Buffer,
-    /// Per-instance world origin buffer (vertex buffer slot 1, 16 bytes:
-    /// `[origin.x, origin.y, origin.z, 0.0]` as `f32`s), placed in world
-    /// units matching the camera space. The vertex shader translates the
-    /// packed local positions by this origin.
-    pub instance_buffer: wgpu::Buffer,
-    /// The world origin this mesh's subchunk was uploaded at (same values as
-    /// `instance_buffer`'s `xyz`); used for CPU-side frustum AABB culling.
-    pub origin: [f32; 3],
     /// `u32` index buffer.
     pub index_buffer: wgpu::Buffer,
     /// Number of indices to draw (`index_buffer`'s element count, not byte length).
@@ -46,8 +37,7 @@ fn vertices_to_bytes(vertices: &[PackedChunkVertex]) -> Vec<u8> {
 }
 
 /// Uploads one [`MeshBuffer`] (one render-layer bucket: opaque, cutout, or
-/// translucent) as vertex + index GPU buffers, plus a 1-entry per-instance
-/// buffer carrying the subchunk's world `origin`. Returns `None` for an empty
+/// translucent) as vertex + index GPU buffers. Returns `None` for an empty
 /// buffer (no vertices or no indices) rather than creating a zero-sized,
 /// undrawable buffer pair.
 #[must_use]
@@ -55,7 +45,6 @@ pub fn upload_mesh_buffer(
     device: &wgpu::Device,
     label: &str,
     buffer: &MeshBuffer,
-    origin: [f32; 3],
 ) -> Option<GpuMesh> {
     if buffer.vertices.is_empty() || buffer.indices.is_empty() {
         return None;
@@ -66,14 +55,6 @@ pub fn upload_mesh_buffer(
         contents: &vertex_bytes,
         usage: wgpu::BufferUsages::VERTEX,
     });
-    // One instance per mesh: origin.xyz + a reserved 0.0 fourth component,
-    // matching chunk_origin_instance_layout's 16-byte Float32x4 stride.
-    let instance_data: [f32; 4] = [origin[0], origin[1], origin[2], 0.0];
-    let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(&format!("{label} origin instance buffer")),
-        contents: bytemuck::cast_slice(&instance_data),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(&format!("{label} index buffer")),
         contents: bytemuck::cast_slice(&buffer.indices),
@@ -81,8 +62,6 @@ pub fn upload_mesh_buffer(
     });
     Some(GpuMesh {
         vertex_buffer,
-        instance_buffer,
-        origin,
         index_buffer,
         index_count: u32::try_from(buffer.indices.len()).unwrap_or(u32::MAX),
     })
@@ -123,7 +102,7 @@ mod tests {
             vertices: Vec::new(),
             indices: Vec::new(),
         };
-        assert!(upload_mesh_buffer(&device, "empty", &empty, [0.0; 3]).is_none());
+        assert!(upload_mesh_buffer(&device, "empty", &empty).is_none());
     }
 
     #[test]
@@ -141,12 +120,8 @@ mod tests {
             ],
             indices: vec![0, 1, 2, 2, 3, 0],
         };
-        let mesh = upload_mesh_buffer(&device, "test quad", &buffer, [16.0, 0.0, -32.0])
+        let mesh = upload_mesh_buffer(&device, "test quad", &buffer)
             .expect("non-empty buffer must upload");
         assert_eq!(mesh.index_count, 6);
-        // The uploaded origin round-trips for CPU-side culling.
-        assert_eq!(mesh.origin, [16.0, 0.0, -32.0]);
-        // The 1-entry instance buffer is 16 bytes (Float32x4 stride).
-        assert_eq!(mesh.instance_buffer.size(), 16);
     }
 }
