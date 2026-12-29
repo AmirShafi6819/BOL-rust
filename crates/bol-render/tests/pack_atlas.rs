@@ -1,19 +1,23 @@
-//! Real-window resource-pack PNG atlas integration test (`IMPL-017`).
+//! Real-window resource-pack PNG atlas integration test (`IMPL-017`, extended
+//! for per-face grass tiles in `IMPL-022`).
 //!
 //! Builds a synthetic user resource pack in a temp directory (clean-room
 //! generated PNG bytes, no bundled proprietary assets), loads it through
 //! `bol_assets::build_pack_atlas_from_dir`, uploads the `64x64` atlas with
 //! `Renderer::upload_terrain_atlas`, renders a `minecraft:stone` quad and
 //! asserts the pack PNG's color appears on screen while non-pack slots keep
-//! their clean-room fallback colors. Lives in its own integration-test binary
-//! because winit 0.30 allows only one `EventLoop` per process.
+//! their clean-room fallback colors. A second scenario maps `grass_top`,
+//! `dirt`, and `grass_side` PNGs to slots 4/3/11 and renders the per-face tile
+//! resolved through `BlockRenderInfo::texture_layer_for_face` for the Up and
+//! South faces. Lives in its own integration-test binary because winit 0.30
+//! allows only one `EventLoop` per process.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bol_mesh::mesher::{MeshBuffer, SubChunkMesh};
+use bol_mesh::mesher::{BlockRenderInfo, BlockRenderLayer, MeshBuffer, SubChunkMesh};
 use bol_mesh::vertex::{Face, PackedChunkVertex};
-use bol_render::atlas::{TILE_SAND, TILE_STONE};
+use bol_render::atlas::{TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, TILE_SAND, TILE_STONE};
 use bol_render::renderer::{CapturedFrame, Renderer};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -26,6 +30,10 @@ const WINDOW_WIDTH: u32 = 128;
 const WINDOW_HEIGHT: u32 = 128;
 const PACK_CYAN: [u8; 4] = [0, 220, 220, 255];
 const PACK_OVERRIDE_MAGENTA: [u8; 4] = [230, 20, 200, 255];
+const GRASS_TOP_GREEN: [u8; 4] = [40, 200, 40, 255];
+const DIRT_BROWN: [u8; 4] = [160, 90, 40, 255];
+const GRASS_SIDE_TOP: [u8; 4] = [40, 200, 40, 255];
+const GRASS_SIDE_BOTTOM: [u8; 4] = [160, 90, 40, 255];
 
 fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
@@ -95,12 +103,16 @@ fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 fn encode_solid_rgba_png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    encode_rgba_png(width, height, |_x, _y| color)
+}
+
+fn encode_rgba_png(width: u32, height: u32, color_at: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
     let row_len = (width * 4 + 1) as usize;
     let mut raw = vec![0u8; row_len * height as usize];
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let offset = y * row_len + 1 + x * 4;
-            raw[offset..offset + 4].copy_from_slice(&color);
+    for y in 0..height {
+        for x in 0..width {
+            let offset = y as usize * row_len + 1 + x as usize * 4;
+            raw[offset..offset + 4].copy_from_slice(&color_at(x, y));
         }
     }
     let mut ihdr = Vec::with_capacity(13);
@@ -179,9 +191,7 @@ fn solid_chunk(tile: u16) -> SubChunkMesh {
     }
 }
 
-fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
-    let x = frame.width / 2;
-    let y = frame.height / 2;
+fn pixel_at(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * frame.width + x) * 4) as usize;
     [
         frame.pixels[idx],
@@ -189,6 +199,10 @@ fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
         frame.pixels[idx + 2],
         frame.pixels[idx + 3],
     ]
+}
+
+fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
+    pixel_at(frame, frame.width / 2, frame.height / 2)
 }
 
 fn is_cyan(px: [u8; 4]) -> bool {
@@ -203,6 +217,25 @@ fn is_sand_fallback(px: [u8; 4]) -> bool {
     // Clean-room sand tile is warm pale yellow (R >= G >= B, both high),
     // unlike the cyan pack stone texture.
     px[0] > 150 && px[1] > 130 && px[0] >= px[1] && px[1] >= px[2] && px[2] < 230
+}
+
+fn is_grass_top_green(px: [u8; 4]) -> bool {
+    // sRGB output brightens the linear 8-bit pack color [40, 200, 40] to
+    // roughly [110, 229, 110]; green must stay strongly dominant.
+    px[1] > 170 && px[1] > px[0] + 60 && px[1] > px[2] + 60
+}
+
+fn is_dirt_brown(px: [u8; 4]) -> bool {
+    // Warm brown [160, 90, 40] stays red > green > blue after sRGB output.
+    px[0] > px[1] + 15 && px[1] > px[2] + 15 && px[0] > 130
+}
+
+fn is_grass_side_top_green(px: [u8; 4]) -> bool {
+    is_grass_top_green(px)
+}
+
+fn is_grass_side_bottom_brown(px: [u8; 4]) -> bool {
+    is_dirt_brown(px)
 }
 
 struct Harness {
@@ -251,7 +284,7 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     assert_eq!(atlas.width, 64);
     assert_eq!(atlas.height, 64);
     assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
-    assert_eq!(atlas.fallback_tile_count(), 9);
+    assert_eq!(atlas.fallback_tile_count(), 10);
     // The atlas builder places the pack PNG at bol-render's stone slot.
     assert_eq!(atlas.tile_pixel(TILE_STONE, 0, 0), Some(PACK_CYAN));
 
@@ -325,6 +358,119 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
         is_magenta(override_px),
         "override pack stone PNG magenta must win on screen, got {override_px:?}"
     );
+
+    // Per-face grass tiles (`IMPL-022`): one resource pack provides distinct
+    // textures for grass top (slot 4), dirt (slot 3, grass bottom), and grass
+    // side (slot 11). Resolve the tile for a `Face` through the same
+    // `BlockRenderInfo` API the mesher uses, render it, and verify each face
+    // samples its own pack PNG on screen.
+    let grass_pack = TempPack::new();
+    grass_pack.write(
+        "textures/terrain_texture.json",
+        br#"{"texture_data":{
+            "grass_top":{"textures":"textures/blocks/grass_top"},
+            "dirt":{"textures":"textures/blocks/dirt"},
+            "grass_side":{"textures":"textures/blocks/grass_side"}
+        }}"#,
+    );
+    grass_pack.write(
+        "textures/blocks/grass_top.png",
+        &encode_solid_rgba_png(16, 16, GRASS_TOP_GREEN),
+    );
+    grass_pack.write(
+        "textures/blocks/dirt.png",
+        &encode_solid_rgba_png(16, 16, DIRT_BROWN),
+    );
+    grass_pack.write(
+        "textures/blocks/grass_side.png",
+        &encode_rgba_png(16, 16, |_x, y| {
+            if y < 8 {
+                GRASS_SIDE_TOP
+            } else {
+                GRASS_SIDE_BOTTOM
+            }
+        }),
+    );
+    let grass_atlas = bol_assets::build_pack_atlas_from_dir(&grass_pack.root)
+        .map_err(|e| format!("grass pack atlas build failed: {e}"))?;
+    assert_eq!(
+        grass_atlas.pack_blocks,
+        vec![
+            "minecraft:dirt",
+            "minecraft:grass_block",
+            "minecraft:grass_block_side",
+        ]
+    );
+    assert_eq!(grass_atlas.tile_pixel(TILE_DIRT, 0, 0), Some(DIRT_BROWN));
+    assert_eq!(
+        grass_atlas.tile_pixel(TILE_GRASS_BLOCK, 0, 0),
+        Some(GRASS_TOP_GREEN)
+    );
+    assert_eq!(
+        grass_atlas.tile_pixel(TILE_GRASS_SIDE, 0, 0),
+        Some(GRASS_SIDE_TOP)
+    );
+    assert_eq!(
+        grass_atlas.tile_pixel(TILE_GRASS_SIDE, 15, 15),
+        Some(GRASS_SIDE_BOTTOM)
+    );
+    renderer
+        .upload_terrain_atlas(grass_atlas.width, grass_atlas.height, &grass_atlas.rgba)
+        .map_err(|e| format!("grass atlas upload failed: {e}"))?;
+
+    let grass = BlockRenderInfo {
+        layer: BlockRenderLayer::Opaque,
+        face_texture_layers: [
+            TILE_DIRT,
+            TILE_GRASS_BLOCK,
+            TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE,
+        ],
+        tint_rgb: [255, 255, 255],
+        tinted: false,
+        emissive_light: 0,
+    };
+    // Side face uses slot 11; its PNG's top rows are green and bottom rows
+    // brown, and the rendered quad must be upright (green above brown).
+    renderer.upload_subchunk_mesh_at(
+        [0.0, 0.0, 0.0],
+        &solid_chunk(grass.texture_layer_for_face(Face::South)),
+    );
+    let side_frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("grass side face capture failed: {e}"))?;
+    let cx = side_frame.width / 2;
+    let cy = side_frame.height / 2;
+    let side_top_px = pixel_at(&side_frame, cx, cy - 10);
+    let side_bottom_px = pixel_at(&side_frame, cx, cy + 10);
+    assert!(
+        is_grass_side_top_green(side_top_px),
+        "grass side face upper half must sample the pack PNG's top rows (green), got {side_top_px:?}"
+    );
+    assert!(
+        is_grass_side_bottom_brown(side_bottom_px),
+        "grass side face lower half must sample the pack PNG's bottom rows (brown), got {side_bottom_px:?}"
+    );
+
+    for (face, label, ok) in [
+        (Face::Up, "top", is_grass_top_green as fn([u8; 4]) -> bool),
+        (Face::Down, "bottom", is_dirt_brown),
+    ] {
+        renderer.upload_subchunk_mesh_at(
+            [0.0, 0.0, 0.0],
+            &solid_chunk(grass.texture_layer_for_face(face)),
+        );
+        let frame = renderer
+            .render_and_capture()
+            .map_err(|e| format!("grass {label} face capture failed: {e}"))?;
+        let px = center_pixel(&frame);
+        assert!(
+            ok(px),
+            "grass {label} face must sample its per-face pack PNG, got {px:?}"
+        );
+    }
 
     Ok(())
 }

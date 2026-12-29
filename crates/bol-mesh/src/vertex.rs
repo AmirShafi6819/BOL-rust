@@ -41,6 +41,20 @@ impl Face {
             Self::East => [1, 0, 0],
         }
     }
+
+    /// The face pointing back toward this face's block (the matching face on
+    /// the neighbor across it).
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Down => Self::Up,
+            Self::Up => Self::Down,
+            Self::North => Self::South,
+            Self::South => Self::North,
+            Self::West => Self::East,
+            Self::East => Self::West,
+        }
+    }
 }
 
 /// Vertex flag bit: apply vertex biome RGB tint.
@@ -110,6 +124,19 @@ impl PackedChunkVertex {
         ]
     }
 
+    /// Unpacks the face normal this vertex belongs to.
+    #[must_use]
+    pub const fn face(self) -> Face {
+        match (self.word0 >> 15) & 0x07 {
+            0 => Face::Down,
+            1 => Face::Up,
+            2 => Face::North,
+            3 => Face::South,
+            4 => Face::West,
+            _ => Face::East,
+        }
+    }
+
     /// Unpacks ambient occlusion level (`0..=3`).
     #[must_use]
     pub const fn ao(self) -> u8 {
@@ -173,6 +200,7 @@ mod tests {
             [0x5B, 0x9A, 0x3D],
         );
         assert_eq!(v.pos(), [16, 9, 3]);
+        assert_eq!(v.face(), Face::Up);
         assert_eq!(v.ao(), 2);
         assert_eq!(v.light(), (12, 15));
         assert_eq!(v.texture_layer(), 512);
@@ -180,5 +208,21 @@ mod tests {
         assert_eq!(compute_vertex_ao(true, true, false), 0);
         assert_eq!(compute_vertex_ao(false, true, false), 2);
         assert_eq!(compute_vertex_ao(false, false, false), 3);
+    }
+
+    #[test]
+    fn face_opposite_pairs_are_symmetric() {
+        for face in Face::ALL {
+            assert_eq!(face.opposite().opposite(), face);
+            assert_ne!(face.opposite(), face);
+            assert_eq!(
+                face.opposite().offset(),
+                face.offset().map(|v| -v),
+                "{face:?}"
+            );
+        }
+        assert_eq!(Face::Down.opposite(), Face::Up);
+        assert_eq!(Face::North.opposite(), Face::South);
+        assert_eq!(Face::West.opposite(), Face::East);
     }
 }

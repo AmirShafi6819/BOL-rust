@@ -5,10 +5,12 @@
 //! Layout is a row-major grid of `16x16` tiles: texture layer ID `N` maps to
 //! column `N % columns`, row `N / columns`. The default fallback atlas is
 //! `4 x 4` tiles (`64x64` RGBA8): tile `0` is the missing-texture checkerboard
-//! and tiles `1..=10` are the clean-room fallback tiles for the known block
-//! IDs (tile `10`, `minecraft:oak_leaves`, is an alpha-cutout tile with
-//! transparent gaps). Unused slots contain the missing-texture tile so an out-of-catalog
-//! layer never renders invisible.
+//! and tiles `1..=11` are the clean-room fallback tiles for the known block
+//! IDs and the `grass_block` side face (tile `10`, `minecraft:oak_leaves`, is
+//! an alpha-cutout tile with transparent gaps; tile `11`,
+//! `minecraft:grass_block_side`, is the dirt-plus-turf side tile introduced
+//! in `IMPL-022`). Unused slots contain the missing-texture tile so an
+//! out-of-catalog layer never renders invisible.
 //!
 //! Mipmaps are generated **per tile independently** by
 //! [`generate_tile_mip_chain`]: each level halves both atlas dimensions until
@@ -56,9 +58,12 @@ pub const TILE_SAND: u16 = 8;
 pub const TILE_BEDROCK: u16 = 9;
 /// Layer index for `"minecraft:oak_leaves"` (cutout tile with alpha holes).
 pub const TILE_OAK_LEAVES: u16 = 10;
+/// Layer index for `"minecraft:grass_block_side"` (the `grass_block` side
+/// face tile; top uses [`TILE_GRASS_BLOCK`], bottom reuses [`TILE_DIRT`]).
+pub const TILE_GRASS_SIDE: u16 = 11;
 
-/// Block identifier -> fallback atlas tile index table.
-pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 10] = [
+/// Block/face identifier -> fallback atlas tile index table.
+pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 11] = [
     ("minecraft:stone", TILE_STONE),
     ("minecraft:cobblestone", TILE_COBBLESTONE),
     ("minecraft:dirt", TILE_DIRT),
@@ -69,6 +74,7 @@ pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 10] = [
     ("minecraft:sand", TILE_SAND),
     ("minecraft:bedrock", TILE_BEDROCK),
     ("minecraft:oak_leaves", TILE_OAK_LEAVES),
+    ("minecraft:grass_block_side", TILE_GRASS_SIDE),
 ];
 
 /// Resolves a block identifier (e.g. `"minecraft:stone"`) to its fallback
@@ -280,6 +286,15 @@ mod tests {
             "slot 1 must contain the generated stone tile at col 1, row 0"
         );
 
+        // Slot 11 (col 3, row 2): grass side fallback matches bol-assets.
+        let side = generate_fallback_tile("minecraft:grass_block_side");
+        let side_expected = side.pixel(0, 0).expect("16x16 fallback tile has origin");
+        assert_eq!(
+            atlas_pixel(&atlas, 3 * TILE_SIZE, 2 * TILE_SIZE),
+            side_expected,
+            "slot 11 must contain the generated grass side tile at col 3, row 2"
+        );
+
         // Saturated/unused slot 15 (col 3, row 3): missing-texture tile.
         let x = 3 * TILE_SIZE;
         let y = 3 * TILE_SIZE;
@@ -316,6 +331,11 @@ mod tests {
             tile_index_for_block("minecraft:oak_leaves"),
             TILE_OAK_LEAVES
         );
+        assert_eq!(
+            tile_index_for_block("minecraft:grass_block_side"),
+            TILE_GRASS_SIDE
+        );
+        assert_eq!(TILE_GRASS_SIDE, 11);
         assert_eq!(
             tile_index_for_block("minecraft:unknown_block"),
             MISSING_TILE_INDEX
