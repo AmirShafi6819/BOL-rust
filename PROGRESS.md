@@ -71,7 +71,7 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 
 ## IMPL-005 IMPLEMENTED (2026-12-29)
 
-`crates/bol-world/src/storage.rs`: real `WorldStore<F: Files>` driving `leveldb::engine::Engine` by hand (`StdFiles` disk / `MemFiles` test backends), wired to our chunk/actor/digp key codecs. 11 tests passing incl. real on-disk close+reopen persistence. Found and fixed a real bug (open failures were being silently swallowed by copying the reference example's happy-path-only `Output::Ready` handling). fmt+clippy clean on full workspace and on `bol-world --features leveldb-storage`. Merged via PR #8. `Data3D` biome decoder (second half of IMPL-005) not yet started.
+`crates/bol-world/src/storage.rs`: real `WorldStore<F: Files>` driving `leveldb::engine::Engine` by hand (`StdFiles` disk / `MemFiles` test backends), wired to our chunk/actor/digp key codecs. 11 tests passing incl. real on-disk close/reopen persistence. Found and fixed a real bug (open failures were being silently swallowed by copying the reference example's happy-path-only `Output::Ready` handling). fmt+clippy clean on full workspace and on `bol-world --features leveldb-storage`. Merged via PR #8. `Data3D` biome decoder (second half of IMPL-005) not yet started.
 
 ## Next: IMPL-006 (Rendering/Linux) starting now.
 
@@ -174,7 +174,7 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - New real-window integration test `crates/bol-render/tests/frustum_culling.rs`: PASS (origin translation moves red/green chunks to distinct screen regions, targeted chunk renders centered, off-screen/behind chunks culled with zero pixels and counts 2/0 -> 1/1 -> 1/1 -> 0/2).
 - `bol-client`: `demo_scene` adds `build_demo_scene() -> Vec<PlacedSubChunk>` (3x1x3 grid centered on `[0,0,16]`, origins x{-16,0,16} z{0,16,32}, includes world-origin chunk, camera inside center chunk) + unit test; `app.rs` uploads via `upload_subchunk_meshes_placed`, logs `meshes=27 (9 placed subchunks 3x1x3: opaque=9 cutout=9 translucent=9)` and first-frame `frustum culling: drew 18 of 27 mesh bucket(s) (9 culled)`; `RunSummary.subchunk_count` added; `main.rs` summary updated; `tests/run_smoke.rs` updated to assert 27 buckets, 3x1x3 log, per-pass counts, and nonzero culling.
 - Hardware GL smoke `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5`: radeonsi, atlas 64x64, meshes=27, drew 18 of 27 (9 culled), rendered 5 frames.
-- All workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-mesh 7, bol-render 36 lib + 6 integration = 42, bol-client 22 lib + 2 integration = 24), check_layers, check_public_tree.
+- All workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-mesh 7, bol-render 36 lib + 6 integration = 42, bol-client 22 unit + 2 integration = 24), check_layers, check_public_tree.
 - Next: docs sync (task registry IMPL-016, parity SYS-08, evidence EV-028, UNK-012 counts, HANDOVER next task IMPL-017), commit, push, PR, merge.
 
 ## 2026-12-29 — IMPL-016 code PR #24 opened, docs synced
@@ -197,3 +197,28 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Tests: `bol-assets` 15 unit tests (10 new: PNG filters/RGB+tRNS/gray+tRNS/gray-alpha/palette+tRNS/malformed+critical/ancillary/bit-depth/dims/filter/palette; pack atlas build/resample HD+animated strip/fallback+JSON errors/traversal+symlink escape/fallback slots) PASS; new real-window test `crates/bol-render/tests/pack_atlas.rs` builds synthetic pack PNG via stored-deflate writer, loads pack atlas, uploads and asserts pack cyan renders on stone slot while sand slot keeps clean-room fallback (PASS). `bol-client` `run_smoke` 3 tests PASS (added `--pack-dir` valid empty pack + malformed pack error; usage test covers missing value).
 - Workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-assets 15; bol-render 36 lib + 7 integration = 43; bol-client 22 unit + 3 integration = 25; other crates unchanged), check_layers (15 crates), check_public_tree.
 - Next: docs sync (task registry IMPL-017, parity SYS-08/SYS-09, evidence EV-029, UNK-012 counts, HANDOVER next task), commit, push, PR, merge.
+
+## 2026-12-29 — Wave 14 merged; starting IMPL-018 (translucent back-to-front sort)
+
+- PR #27 merged into `main` at `ff0be40`; `main == origin/main`.
+- Branch `feat/wave15-translucent-sort` created for `IMPL-018`: per-frame camera-distance sort of `MaterialPass::Translucent` placed meshes (farthest first, stable upload-index tie-break), `Renderer::translucent_draw_order() -> &[usize]`, new per-process real-window `crates/bol-render/tests/translucent_sort.rs`, docs sync.
+
+## 2026-12-29 — IMPL-018 implementation complete (pre-commit)
+
+- `bol-render`: `render_impl` pre-sorts the `MaterialPass::Translucent` bucket each frame farthest-first by squared camera distance to each subchunk AABB center `origin + [8,8,8]` (`subchunk_distance_sq`), tie-break upload index; opaque/cutout keep upload order; per-bucket frustum culling/counts unchanged; new `Renderer::translucent_draw_order() -> &[usize]` (drawn translucent indices in draw order, culled omitted, cleared on upload).
+- New per-process real-window test `crates/bol-render/tests/translucent_sort.rs`: overlapping half-alpha green/red quads in plane z=8 uploaded near-first + culled blue at z=160; camera (-6,8,24) aiming (2,8,8) -> order `[1,0]`, green-dominant pixel; camera moved to (14,8,24) same target, no re-upload -> order `[0,1]`, red-dominant pixel.
+- Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 36 lib + 8 integration = 44; bol-client 25; bol-assets 15); check_layers (15); check_public_tree; hardware GL `bol-client --frames 5` smoke unchanged (27 buckets, drew 18/27, 9 culled).
+- Docs synced: task-registry `IMPL-018` + `IMPL-006` remaining, parity `SYS-08`, evidence `EV-030`, UNK-012 counts, `HANDOVER.md` (next: `IMPL-019` neighbor-aware 3x1x3 demo grid meshing).
+- Next: commit, push, PR, checks, merge; then start `IMPL-019` on a fresh branch.
+
+## 2026-12-30 — Wave 12b `bol-world` Data3D biomes + chunk assembly (`IMPL-020`)
+
+- Chose the unclaimed system deliberately: at the time (main `503bf5b`), open PR #21 owned `bol-protocol` and in-flight rendering waves owned `bol-render`/`bol-assets`/`bol-client`; `bol-world`'s documented-unfinished Data3D decoder (IMPL-005 second half) was free.
+- Evidence-first: resolved `UNK-005` and half of `UNK-006` by reading pinned sources, exactly like `VER-004` did for protocol — `pmmp/PocketMine-MP@5.23.3` (pinned to `bedrock-data ~2.15.0+bedrock-1.21.50` via its `composer.json`) `LevelDB.php` + `pmmp/ext-chunkutils2` `PalettedBlockArray.h` + `PM@5.44.3` `ChunkVersion.php`. Key findings: biome sections share block storage's YZX order/word packing (PM feeds both through the same `fromData`), 24 sections for chunk version >= 40, `127` sentinel = clone-previous, `bpb 0` omits the palette length but keeps one `i32 LE` entry with zero words, chunk version byte 41 = our targets. Recorded as `EV-032`.
+- New `data3d.rs`: `Data3D` (heightmap + 24 `BiomeSection`s) strict decode/encode with sentinel support, YZX biome queries across the full `-64..=319` world column; 16 unit tests incl. byte-exact hand-built records.
+- New `chunk.rs`: `ChunkColumn` + `load_chunk`/`store_chunk` over a storage-agnostic `ChunkRecordStore` trait (implemented for `WorldStore` under `leveldb-storage`), version 40/41 gating with legacy `0x76`/`Data2D` surfaced as named errors, world-space block/biome/heightmap queries, `digp` actor-id decoding; 13 unit tests on a map-backed store.
+- Real persistence proof: `full_chunk_column_roundtrips_on_disk` stores a full typed column (version 41, Data3D with 24 sections, 2 subchunks) to a real on-disk LevelDB via `WorldStore`, flushes, closes, reopens, and reloads it equal.
+- Found and fixed two of my own bugs during testing (test-side): wrong word-count math for `bpb 1` (32 blocks/word -> 128 words) and wrong world-Y -> section/local-Y expectations; one implementation improvement (distinguish `WrongSectionCount` from mid-section `Codec` truncation at section boundaries).
+- Gates: `cargo test -p bol-world` 29/29 (default) and 36/36 (`leveldb-storage`), workspace fmt/clippy `-D warnings`/`cargo test --workspace`/`check_layers` (15 crates)/`check_public_tree` all PASS (re-verified on top of `main@af750ee` after the ID renumber).
+- Renumbered from the drafted `IMPL-018`/`EV-030` to `IMPL-020`/`EV-032`: concurrent wave 15 (translucent sort, merged as PR #28) took `IMPL-018`/`EV-030`, and wave 16 (neighbor-aware meshing, open PR #29) took `IMPL-019`/`EV-031`.
+- Overlap disclosure: open PR #25 (`feat/wave13-world-data3d-leveldat`, forked from pre-wave-13 main) independently implements a smaller `data3d.rs` plus a `level_dat.rs` this wave does not include. This wave's Data3D is the superset (both `0xFE`/`0xFF` sentinel header encodings, version-gated section count, byte-exact hand-built record tests) and adds chunk column assembly; recommend merging this first and rebasing PR #25 to harvest its `level_dat.rs` + cross-format tests.
