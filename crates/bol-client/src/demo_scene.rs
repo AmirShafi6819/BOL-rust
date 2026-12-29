@@ -1,14 +1,18 @@
 //! Clean-room demo scene for the client loop (`IMPL-014`, extended for
-//! material passes in `IMPL-015`).
+//! material passes in `IMPL-015` and multi-subchunk world placement +
+//! frustum culling in `IMPL-016`).
 //!
-//! Builds one real `16x16x16` [`PalettedStorage`] subchunk from
-//! [`bol_world`], resolves its runtime block IDs to [`BlockRenderInfo`] using
-//! the clean-room fallback atlas tile indices from [`bol_render::atlas`], and
-//! meshes it with [`bol_mesh::mesher::mesh_subchunk`] (neighbor face culling
-//! and per-vertex AO). The scene contains opaque terrain, an alpha-cutout oak
-//! leaf canopy (`BlockRenderLayer::Cutout`) and a translucent water pond
-//! (`BlockRenderLayer::Translucent`), so all three material passes are
-//! exercised. No proprietary assets or hand-authored quads are involved.
+//! Builds real `16x16x16` [`PalettedStorage`] subchunks from [`bol_world`],
+//! resolves their runtime block IDs to [`BlockRenderInfo`] using the
+//! clean-room fallback atlas tile indices from [`bol_render::atlas`], and
+//! meshes them with [`bol_mesh::mesher::mesh_subchunk`] (neighbor face
+//! culling and per-vertex AO). The scene contains opaque terrain, an
+//! alpha-cutout oak leaf canopy (`BlockRenderLayer::Cutout`) and a
+//! translucent water pond (`BlockRenderLayer::Translucent`), so all three
+//! material passes are exercised. [`build_demo_world`] lays a `3x1x3` grid of
+//! those subchunks out around the world origin at 16-block spacing for
+//! placement + view-frustum culling. No proprietary assets or hand-authored
+//! quads are involved.
 
 use bol_mesh::mesher::{
     BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
@@ -138,6 +142,37 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
 pub fn build_demo_mesh() -> SubChunkMesh {
     let storage = build_demo_storage();
     mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve_block)
+}
+
+/// World spacing between demo subchunk origins on each axis.
+pub const DEMO_CHUNK_SPACING: f32 = 16.0;
+
+/// Builds the world-driven demo scene (`IMPL-016`): a `3x1x3` grid of demo
+/// subchunks around the world origin at [`DEMO_CHUNK_SPACING`] spacing,
+/// returned as `(world_origin, mesh)` pairs ready for
+/// [`bol_render::renderer::Renderer::upload_subchunk_meshes_at`].
+///
+/// Origins are the subchunk minimum corners in world units matching the
+/// camera space, on the `{-16, 0, 16}²` grid at `y = 0` (chunk extents
+/// span `[-16, 32]` on `X`/`Z`); every chunk reuses [`build_demo_storage`]
+/// so the terrain/leaves/water material passes appear in all nine placements.
+#[must_use]
+pub fn build_demo_world() -> Vec<([f32; 3], SubChunkMesh)> {
+    let storage = build_demo_storage();
+    let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve_block);
+    let spacing = DEMO_CHUNK_SPACING;
+    let mut world = Vec::with_capacity(9);
+    for dz in -1i32..=1 {
+        for dx in -1i32..=1 {
+            let origin = [
+                f32::from(dx) * spacing,
+                0.0,
+                f32::from(dz) * spacing,
+            ];
+            world.push((origin, mesh.clone()));
+        }
+    }
+    world
 }
 
 #[cfg(test)]
@@ -310,5 +345,37 @@ mod tests {
             resolve_block(&PaletteEntry::Persistent(Default::default())),
             BlockRenderInfo::AIR
         );
+    }
+
+    #[test]
+    fn demo_world_places_nine_chunks_on_the_16_block_grid() {
+        let world = build_demo_world();
+        assert_eq!(world.len(), 9);
+
+        let mut origins = std::collections::BTreeSet::new();
+        for (origin, mesh) in &world {
+            assert_eq!(origin[1], 0.0, "demo chunks rest on the y = 0 plane");
+            origins.insert([origin[0] as i64, origin[2] as i64]);
+            // Every placement carries the full non-empty material-pass set.
+            assert!(!mesh.opaque.vertices.is_empty());
+            assert!(!mesh.cutout.vertices.is_empty());
+            assert!(!mesh.translucent.vertices.is_empty());
+            // Every chunk reuses the demo subchunk content.
+            assert_eq!(mesh, &build_demo_mesh());
+        }
+
+        let expected: std::collections::BTreeSet<[i64; 2]> = [-1i64, 0, 1]
+            .into_iter()
+            .flat_map(|dz| [-1i64, 0, 1].into_iter().map(move |dx| [dx * 16, dz * 16]))
+            .collect();
+        assert_eq!(origins, expected, "origins must be the 3x1x3 grid");
+
+        // The scene is deterministic across calls.
+        let world2 = build_demo_world();
+        assert_eq!(world.len(), world2.len());
+        for ((a, ma), (b, mb)) in world.iter().zip(world2.iter()) {
+            assert_eq!(a, b);
+            assert_eq!(ma, mb);
+        }
     }
 }

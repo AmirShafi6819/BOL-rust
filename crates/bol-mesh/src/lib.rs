@@ -12,7 +12,7 @@ pub mod frustum;
 pub mod mesher;
 pub mod vertex;
 
-pub use frustum::{Aabb3f, Frustum, Plane};
+pub use frustum::{Aabb3f, Frustum, Plane, SUBCHUNK_EDGE};
 pub use mesher::{
     BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
 };

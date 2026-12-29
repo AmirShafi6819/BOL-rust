@@ -38,8 +38,16 @@ fn client_binary_renders_frames_on_real_window_and_exits() {
         "expected renderer adapter log in stdout, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("meshes=3"),
-        "expected opaque/cutout/translucent demo meshes, got:\n{stdout}"
+        stdout.contains("chunks=9"),
+        "expected the 3x1x3 demo world grid, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("meshes=27"),
+        "expected 9 placed chunks x 3 material-pass meshes, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("frustum-culled"),
+        "expected frustum draw/cull stats in the frame summary, got:\n{stdout}"
     );
 }
 

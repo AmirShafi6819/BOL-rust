@@ -128,8 +128,15 @@ impl std::error::Error for ClientError {}
 pub struct RunSummary {
     /// Number of frames rendered and presented.
     pub frames_rendered: u32,
-    /// Number of GPU chunk meshes uploaded for the demo scene.
+    /// Number of GPU chunk meshes uploaded for the demo scene (all material
+    /// passes of all placed subchunks).
     pub mesh_count: usize,
+    /// Number of demo subchunks placed at world origins.
+    pub chunk_count: usize,
+    /// Meshes drawn (passed the view-frustum test) in the most recent frame.
+    pub drawn_meshes: usize,
+    /// Meshes skipped by the view-frustum test in the most recent frame.
+    pub culled_meshes: usize,
     /// Renderer adapter name selected under ADR-0004.
     pub adapter_name: String,
     /// Backend + device-type classification of the selected adapter.
@@ -162,6 +169,9 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
     Ok(RunSummary {
         frames_rendered: app.frames_rendered,
         mesh_count: app.mesh_count,
+        chunk_count: app.chunk_count,
+        drawn_meshes: app.last_draw_stats.drawn_meshes,
+        culled_meshes: app.last_draw_stats.culled_meshes,
         adapter_name,
         adapter_summary,
     })
@@ -175,6 +185,8 @@ struct ClientApp {
     last_frame: Instant,
     frames_rendered: u32,
     mesh_count: usize,
+    chunk_count: usize,
+    last_draw_stats: DrawStats,
     adapter_name: Option<String>,
     adapter_summary: Option<AdapterSummary>,
     focused: bool,
@@ -194,6 +206,8 @@ impl ClientApp {
             last_frame: Instant::now(),
             frames_rendered: 0,
             mesh_count: 0,
+            chunk_count: 0,
+            last_draw_stats: DrawStats::default(),
             adapter_name: None,
             adapter_summary: None,
             focused: false,
@@ -280,6 +294,7 @@ impl ClientApp {
             event_loop.exit();
             return;
         }
+        self.last_draw_stats = renderer.last_frame_draw_stats();
 
         self.frames_rendered += 1;
         if self.focused && !self.cursor_grabbed {
@@ -347,8 +362,11 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
-        let mesh = demo_scene::build_demo_mesh();
-        let mesh_count = renderer.upload_subchunk_mesh(&mesh);
+        let world = demo_scene::build_demo_world();
+        let entries: Vec<([f32; 3], &_)> =
+            world.iter().map(|(origin, mesh)| (*origin, mesh)).collect();
+        let mesh_count = renderer.upload_subchunk_meshes_at(&entries);
+        let chunk_count = world.len();
         let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
         let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
         let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);
@@ -356,7 +374,7 @@ impl ApplicationHandler for ClientApp {
         let adapter_summary = renderer.adapter_summary();
         println!(
             "bol-client: adapter=\"{adapter_name}\" summary={adapter_summary:?} \
-             atlas={:?} meshes={mesh_count} (demo subchunk pass buffers: \
+             atlas={:?} chunks={chunk_count} meshes={mesh_count} (pass buffers: \
              opaque={opaque_meshes} cutout={cutout_meshes} translucent={translucent_meshes})",
             renderer.terrain_atlas_dimensions(),
         );
@@ -364,6 +382,7 @@ impl ApplicationHandler for ClientApp {
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
         self.mesh_count = mesh_count;
+        self.chunk_count = chunk_count;
         self.adapter_name = Some(adapter_name);
         self.adapter_summary = Some(adapter_summary);
         self.last_frame = Instant::now();
