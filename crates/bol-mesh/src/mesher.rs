@@ -24,8 +24,11 @@ pub enum BlockRenderLayer {
 pub struct BlockRenderInfo {
     /// Render pass bucket.
     pub layer: BlockRenderLayer,
-    /// Texture array / atlas tile index.
-    pub texture_layer: u16,
+    /// Per-face texture array / atlas tile index, indexed by `Face as usize`
+    /// (`Down`, `Up`, `North`, `South`, `West`, `East`). Most blocks use the
+    /// same tile on every face; per-face blocks such as `grass_block` use
+    /// distinct top/side/bottom tiles (`IMPL-022`).
+    pub face_texture_layers: [u16; 6],
     /// Biome RGB tint (use `[255, 255, 255]` when untinted).
     pub tint_rgb: [u8; 3],
     /// Whether biome tint applies.
@@ -38,11 +41,35 @@ impl BlockRenderInfo {
     /// Convenience descriptor for air.
     pub const AIR: Self = Self {
         layer: BlockRenderLayer::Air,
-        texture_layer: 0,
+        face_texture_layers: [0; 6],
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
     };
+
+    /// Creates a descriptor that uses `texture_layer` on all six faces.
+    #[must_use]
+    pub const fn uniform(
+        layer: BlockRenderLayer,
+        texture_layer: u16,
+        tint_rgb: [u8; 3],
+        tinted: bool,
+        emissive_light: u8,
+    ) -> Self {
+        Self {
+            layer,
+            face_texture_layers: [texture_layer; 6],
+            tint_rgb,
+            tinted,
+            emissive_light,
+        }
+    }
+
+    /// Returns the atlas tile index for `face`.
+    #[must_use]
+    pub const fn texture_layer_for_face(&self, face: Face) -> u16 {
+        self.face_texture_layers[face as usize]
+    }
 }
 
 /// Optional adjacent subchunk storage references for cross-boundary culling/AO.
@@ -219,11 +246,14 @@ pub fn mesh_subchunk(
                     let nz = z as i32 + off[2];
                     if let Some(n_entry) = sample_entry(storage, neighbors, nx, ny, nz) {
                         let n_info = resolve(n_entry);
-                        // Cull internal opaque-to-opaque and same-material translucent faces.
+                        // Cull internal opaque-to-opaque and same-material translucent
+                        // faces. Translucency compares the touching face pair: this
+                        // block's `face` tile against the neighbor's `face.opposite()`.
                         if n_info.layer == BlockRenderLayer::Opaque
                             || (info.layer == BlockRenderLayer::Translucent
                                 && n_info.layer == BlockRenderLayer::Translucent
-                                && n_info.texture_layer == info.texture_layer)
+                                && n_info.texture_layer_for_face(face.opposite())
+                                    == info.texture_layer_for_face(face))
                         {
                             continue;
                         }
@@ -262,7 +292,7 @@ pub fn mesh_subchunk(
                             i as u8,
                             info.emissive_light,
                             15,
-                            info.texture_layer,
+                            info.texture_layer_for_face(face),
                             flags,
                             info.tint_rgb,
                         ));
@@ -302,18 +332,19 @@ mod tests {
     fn test_resolver(entry: &PaletteEntry) -> BlockRenderInfo {
         match entry {
             PaletteEntry::Runtime(0) => BlockRenderInfo::AIR,
-            PaletteEntry::Runtime(1) => BlockRenderInfo {
+            PaletteEntry::Runtime(1) => {
+                BlockRenderInfo::uniform(BlockRenderLayer::Opaque, 1, [255, 255, 255], false, 0)
+            }
+            PaletteEntry::Runtime(2) => {
+                BlockRenderInfo::uniform(BlockRenderLayer::Translucent, 2, [44, 110, 200], true, 0)
+            }
+            // Grass-like opaque block: dirt bottom (3), grass top (4), grass
+            // side (11) on north/south/west/east.
+            PaletteEntry::Runtime(3) => BlockRenderInfo {
                 layer: BlockRenderLayer::Opaque,
-                texture_layer: 1,
+                face_texture_layers: [3, 4, 11, 11, 11, 11],
                 tint_rgb: [255, 255, 255],
                 tinted: false,
-                emissive_light: 0,
-            },
-            PaletteEntry::Runtime(2) => BlockRenderInfo {
-                layer: BlockRenderLayer::Translucent,
-                texture_layer: 2,
-                tint_rgb: [44, 110, 200],
-                tinted: true,
                 emissive_light: 0,
             },
             _ => BlockRenderInfo::AIR,
@@ -428,5 +459,77 @@ mod tests {
             test_resolver,
         );
         assert_eq!(mesh.quad_count(), 6);
+    }
+    #[test]
+    fn per_face_layers_select_top_side_and_bottom_tiles() {
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(4, 4, 4)] = 1;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(3)],
+            indices: idx,
+        };
+        let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), test_resolver);
+        assert_eq!(mesh.quad_count(), 6);
+        assert_eq!(mesh.opaque.vertices.len(), 24);
+        for face in Face::ALL {
+            let expected = match face {
+                Face::Down => 3,
+                Face::Up => 4,
+                Face::North | Face::South | Face::West | Face::East => 11,
+            };
+            let layers: Vec<u16> = mesh
+                .opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == face)
+                .map(|v| v.texture_layer())
+                .collect();
+            assert_eq!(layers, vec![expected; 4], "face {face:?}");
+        }
+    }
+
+    #[test]
+    fn translucent_face_culling_compares_touching_face_layers() {
+        // Runtime(4) is translucent with Down=2, Up=3, sides=2.
+        let resolver = |entry: &PaletteEntry| match entry {
+            PaletteEntry::Runtime(4) => BlockRenderInfo {
+                layer: BlockRenderLayer::Translucent,
+                face_texture_layers: [2, 3, 2, 2, 2, 2],
+                tint_rgb: [255, 255, 255],
+                tinted: false,
+                emissive_light: 0,
+            },
+            _ => BlockRenderInfo::AIR,
+        };
+
+        // Side-by-side along X: touching East/West faces both use tile 2, so
+        // the shared face is culled (12 - 2 = 10 quads).
+        let mut side_idx = vec![0u16; SUBCHUNK_VOLUME];
+        side_idx[yzx_index(2, 2, 2)] = 1;
+        side_idx[yzx_index(3, 2, 2)] = 1;
+        let side = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(4)],
+            indices: side_idx,
+        };
+        let side_mesh = mesh_subchunk(&side, SubChunkNeighbors::default(), resolver);
+        assert_eq!(side_mesh.translucent.indices.len() / 6, 10);
+
+        // Stacked along Y: lower Up=3 touches upper Down=2, so the interface
+        // tiles differ and both faces are emitted (12 quads).
+        let mut stack_idx = vec![0u16; SUBCHUNK_VOLUME];
+        stack_idx[yzx_index(2, 2, 2)] = 1;
+        stack_idx[yzx_index(2, 3, 2)] = 1;
+        let stack = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(4)],
+            indices: stack_idx,
+        };
+        let stack_mesh = mesh_subchunk(&stack, SubChunkNeighbors::default(), resolver);
+        assert_eq!(stack_mesh.translucent.indices.len() / 6, 12);
     }
 }

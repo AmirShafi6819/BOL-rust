@@ -255,3 +255,27 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy `-D warnings`; DISPLAY=:0.0 cargo test --workspace; check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
 - Docs synced: task-registry `IMPL-021` + `IMPL-006` remaining + merged branch statuses; parity `SYS-08`/`SYS-09`; evidence `EV-033`; UNK-012 counts; HANDOVER next task `IMPL-022` (per-face block texture layers + grass side/bottom slot + pack aliases).
 - Next: commit, push, PR, checks, merge; then start `IMPL-022` on fresh branch.
+
+## 2026-12-29 — Wave 18 merged; starting IMPL-022 (per-face block texture layers)
+
+- PR #33 merged into `main`; `main == origin/main` verified after pull.
+- Branch `feat/wave19-per-face-tiles` created for `IMPL-022`:
+  - `bol-assets::fallback`: clean-room procedural `minecraft:grass_block_side` tile (dirt base + green top band) in a new slot 11.
+  - `bol-render::atlas`: `TILE_GRASS_SIDE = 11`, add `("minecraft:grass_block_side", TILE_GRASS_SIDE)` to `FALLBACK_TILE_BLOCKS` (11 entries); fallback atlas fills slot 11.
+  - `bol-assets::pack_atlas`: add `("minecraft:grass_block_side", TILE_GRASS_SIDE, &["grass_side", "grass_block_side"])` alias catalog entry (11 entries; fallback counts 10 -> 11 for empty pack; update tests/smoke expectations).
+  - `bol-mesh::mesher`: per-face texture layer on `BlockRenderInfo` (e.g. `face_texture_layers: [u16; 6]` indexed by `Face as usize` + helper), mesher emits per-face layer, translucent same-material cull uses face-resolved layer; update literals/tests.
+  - `bol-client::demo_scene`: grass block resolves Up=4, Down=3 (dirt), four sides=11; tests updated/added.
+  - Gates + docs sync (`IMPL-022`, parity, EV-034, UNK-012, HANDOVER next task), PR/merge.
+
+## 2026-12-29 — IMPL-022 implementation complete (pre-commit)
+
+- `bol-assets::fallback`: clean-room `minecraft:grass_block_side` tile (dirt base + jagged green turf band in image rows 0..=3); unit test top green / body dirt.
+- `bol-render::atlas`: `TILE_GRASS_SIDE = 11`, `FALLBACK_TILE_BLOCKS` 11 entries, fallback atlas slots 0..=11 (slot 11 col 3 row 2), docs/tests updated.
+- `bol-assets::pack_atlas`: alias entry `("minecraft:grass_block_side", 11, &["grass_side","grass_block_side"])`; empty-pack fallback 11; tests updated (29 total) + layered base/override/alt-alias test.
+- `bol-mesh`: `BlockRenderInfo.face_texture_layers: [u16; 6]`, `uniform()`, `texture_layer_for_face()`, `Face::opposite()`, `PackedChunkVertex::face()`; mesher emits per-face layer and culls translucent touching face pair; 3 new tests (11 total).
+- `bol-client::demo_scene`: grass resolves Down=3/Up=4/sides=11, others uniform via `BlockRenderInfo::uniform`; demo layer set includes side tile; new grass per-face mesher test (25 unit + 3 integration = 28); `run_smoke` expects 11 fallback tiles.
+- `bol-render::shader`: upright V mapping (`corner_v = select(1.0, 0.0, uv_corner >= 2u)`) fixing vertically mirrored side textures (WebGPU v=0 = data row 0 = image top); `renderer_atlas` corner/missing expectations updated.
+- `bol-render/tests/pack_atlas.rs`: real-window synthetic grass pack (slots 4/3/11, split top-green/bottom-brown side PNG) renders upright side + green top + brown bottom via `texture_layer_for_face`.
+- Gates PASS: fmt --check; workspace clippy `-D warnings`; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 28, bol-assets 29, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
+- Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
+- Next: commit, push, PR, checks, merge; then start IMPL-023.

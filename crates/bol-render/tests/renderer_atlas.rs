@@ -125,7 +125,7 @@ fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
         "expected gray stone fallback tile, got {stone_px:?}"
     );
 
-    renderer.upload_chunk_meshes(&[constant_corner_quad(MISSING_TILE_INDEX, 0)]);
+    renderer.upload_chunk_meshes(&[quad_with_corners(MISSING_TILE_INDEX, [0, 1, 2, 3])]);
     let missing = renderer
         .render_and_capture()
         .map_err(|e| format!("missing tile capture: {e}"))?;
@@ -152,7 +152,7 @@ fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
         .expect_err("wrong buffer length must be rejected");
     assert!(matches!(err, RendererError::Texture(_)));
     assert_eq!(renderer.terrain_atlas_dimensions(), (64, 64));
-    renderer.upload_chunk_meshes(&[constant_corner_quad(MISSING_TILE_INDEX, 0)]);
+    renderer.upload_chunk_meshes(&[quad_with_corners(MISSING_TILE_INDEX, [0, 1, 2, 3])]);
     let still_missing = renderer
         .render_and_capture()
         .map_err(|e| format!("post-error capture: {e}"))?;
@@ -212,7 +212,9 @@ fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
     );
 
     // 5. Custom 1x1 atlas (16x16) with distinct colors at the four corner
-    //    texels proves uv_corner 0..=3 selects (0,0), (15,0), (15,15), (0,15).
+    //    texels proves uv_corner 0..=3 selects the face corners upright:
+    //    bottom-left (0,15), bottom-right (15,15), top-right (15,0), top-left
+    //    (0,0) — so image row 0 renders at the top of a side face.
     let mut corner_tile = vec![0u8; 16 * 16 * 4];
     let mut set_pixel = |x: usize, y: usize, color: [u8; 4]| {
         let off = (y * 16 + x) * 4;
@@ -233,10 +235,10 @@ fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
         .map_err(|e| format!("corner atlas upload: {e}"))?;
 
     let expectations = [
-        (0u8, "red", [true, false, false]),
-        (1, "green", [false, true, false]),
-        (2, "blue", [false, false, true]),
-        (3, "white", [true, true, true]),
+        (0u8, "white", [true, true, true]),
+        (1, "blue", [false, false, true]),
+        (2, "green", [false, true, false]),
+        (3, "red", [true, false, false]),
     ];
     for (corner, name, channels) in expectations {
         renderer.upload_chunk_meshes(&[constant_corner_quad(0, corner)]);

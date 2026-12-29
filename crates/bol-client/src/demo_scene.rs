@@ -15,13 +15,15 @@
 //! (`IMPL-019`): each cell receives real references to its horizontal
 //! neighbor storages, so opaque faces shared between two adjacent subchunks
 //! are culled instead of drawn and edge AO uses real neighbor data, while
-//! exterior world-edge faces stay visible. No proprietary assets or
-//! hand-authored quads are involved.
+//! exterior world-edge faces stay visible. `grass_block` uses per-face atlas
+//! tiles (`IMPL-022`): grass top on `Up`, dirt on `Down`, and the grass side
+//! tile on the four horizontal faces. No proprietary assets or hand-authored
+//! quads are involved.
 
 use bol_mesh::mesher::{
     BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
 };
-use bol_render::atlas::tile_index_for_block;
+use bol_render::atlas::{TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, tile_index_for_block};
 use bol_render::renderer::PlacedSubChunk;
 use bol_world::subchunk::{PaletteEntry, PalettedStorage};
 use bol_world::{SUBCHUNK_VOLUME, yzx_index};
@@ -121,8 +123,12 @@ pub fn build_demo_storage() -> PalettedStorage {
 /// Known runtime IDs map to their material layer and are textured with
 /// [`bol_render::atlas::tile_index_for_block`]: terrain is
 /// [`BlockRenderLayer::Opaque`], oak leaves are [`BlockRenderLayer::Cutout`],
-/// and water is [`BlockRenderLayer::Translucent`]. Air, unknown runtime IDs,
-/// and persistent (NBT) entries are treated as [`BlockRenderInfo::AIR`].
+/// and water is [`BlockRenderLayer::Translucent`]. `minecraft:grass_block`
+/// uses per-face tiles (`IMPL-022`): [`TILE_GRASS_BLOCK`] on `Up`,
+/// [`TILE_DIRT`] on `Down`, and [`TILE_GRASS_SIDE`] on `North`, `South`,
+/// `West`, and `East`. All other blocks use one tile on every face. Air,
+/// unknown runtime IDs, and persistent (NBT) entries are treated as
+/// [`BlockRenderInfo::AIR`].
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     let (block_id, layer) = match entry {
@@ -139,9 +145,22 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
         },
         PaletteEntry::Persistent(_) => return BlockRenderInfo::AIR,
     };
+    let face_texture_layers = if block_id == "minecraft:grass_block" {
+        // Indexed by Face as usize: Down, Up, North, South, West, East.
+        [
+            TILE_DIRT,
+            TILE_GRASS_BLOCK,
+            TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE,
+            TILE_GRASS_SIDE,
+        ]
+    } else {
+        [tile_index_for_block(block_id); 6]
+    };
     BlockRenderInfo {
         layer,
-        texture_layer: tile_index_for_block(block_id),
+        face_texture_layers,
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
@@ -216,10 +235,10 @@ pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT};
+    use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT, Face};
     use bol_render::atlas::{
-        MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_OAK_LEAVES,
-        TILE_OAK_PLANKS, TILE_SAND, TILE_STONE, TILE_WATER,
+        MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE,
+        TILE_OAK_LEAVES, TILE_OAK_PLANKS, TILE_SAND, TILE_STONE, TILE_WATER,
     };
 
     const BLOCK_AIR: u16 = 0;
@@ -310,6 +329,7 @@ mod tests {
             TILE_STONE,
             TILE_DIRT,
             TILE_GRASS_BLOCK,
+            TILE_GRASS_SIDE,
             TILE_OAK_PLANKS,
             TILE_SAND,
             TILE_OAK_LEAVES,
@@ -331,6 +351,40 @@ mod tests {
         for vertex in &mesh.opaque.vertices {
             let flags = (vertex.word1 >> 16) as u16;
             assert_eq!(flags & (FLAG_CUTOUT | FLAG_TRANSLUCENT), 0);
+        }
+    }
+
+    #[test]
+    fn grass_block_meshes_with_top_side_and_bottom_tiles() {
+        let mut indices = vec![0u16; SUBCHUNK_VOLUME];
+        indices[yzx_index(4, 4, 4)] = 1;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 4,
+            palette: vec![
+                PaletteEntry::Runtime(0),
+                PaletteEntry::Runtime(i32::from(BLOCK_GRASS)),
+            ],
+            indices,
+        };
+        // Palette only holds air + grass; resolve_block keys off the runtime id.
+        let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve_block);
+        assert_eq!(mesh.quad_count(), 6);
+        assert_eq!(mesh.opaque.vertices.len(), 24);
+        for face in Face::ALL {
+            let expected = match face {
+                Face::Down => TILE_DIRT,
+                Face::Up => TILE_GRASS_BLOCK,
+                Face::North | Face::South | Face::West | Face::East => TILE_GRASS_SIDE,
+            };
+            let layers: Vec<u16> = mesh
+                .opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == face)
+                .map(|v| v.texture_layer())
+                .collect();
+            assert_eq!(layers, vec![expected; 4], "face {face:?}");
         }
     }
 
@@ -451,34 +505,57 @@ mod tests {
     fn resolver_maps_known_ids_and_falls_back_to_air() {
         assert_eq!(
             resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_STONE))),
-            BlockRenderInfo {
-                layer: BlockRenderLayer::Opaque,
-                texture_layer: TILE_STONE,
-                tint_rgb: [255, 255, 255],
-                tinted: false,
-                emissive_light: 0,
-            }
+            BlockRenderInfo::uniform(
+                BlockRenderLayer::Opaque,
+                TILE_STONE,
+                [255, 255, 255],
+                false,
+                0
+            )
         );
         assert_eq!(
             resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_OAK_LEAVES))),
-            BlockRenderInfo {
-                layer: BlockRenderLayer::Cutout,
-                texture_layer: TILE_OAK_LEAVES,
-                tint_rgb: [255, 255, 255],
-                tinted: false,
-                emissive_light: 0,
-            }
+            BlockRenderInfo::uniform(
+                BlockRenderLayer::Cutout,
+                TILE_OAK_LEAVES,
+                [255, 255, 255],
+                false,
+                0
+            )
         );
         assert_eq!(
             resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_WATER))),
+            BlockRenderInfo::uniform(
+                BlockRenderLayer::Translucent,
+                TILE_WATER,
+                [255, 255, 255],
+                false,
+                0
+            )
+        );
+        let grass = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_GRASS)));
+        assert_eq!(
+            grass,
             BlockRenderInfo {
-                layer: BlockRenderLayer::Translucent,
-                texture_layer: TILE_WATER,
+                layer: BlockRenderLayer::Opaque,
+                face_texture_layers: [
+                    TILE_DIRT,
+                    TILE_GRASS_BLOCK,
+                    TILE_GRASS_SIDE,
+                    TILE_GRASS_SIDE,
+                    TILE_GRASS_SIDE,
+                    TILE_GRASS_SIDE,
+                ],
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
             }
         );
+        assert_eq!(grass.texture_layer_for_face(Face::Down), TILE_DIRT);
+        assert_eq!(grass.texture_layer_for_face(Face::Up), TILE_GRASS_BLOCK);
+        for face in [Face::North, Face::South, Face::West, Face::East] {
+            assert_eq!(grass.texture_layer_for_face(face), TILE_GRASS_SIDE);
+        }
         assert_eq!(
             resolve_block(&PaletteEntry::Runtime(0)),
             BlockRenderInfo::AIR

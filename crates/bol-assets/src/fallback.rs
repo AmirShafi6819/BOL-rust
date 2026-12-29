@@ -58,12 +58,19 @@ pub fn missing_texture_tile() -> RgbaTile {
 
 /// Generates a deterministic, subtly textured clean-room placeholder tile for a
 /// block identifier (e.g. `"minecraft:stone"`, `"minecraft:grass_block"`).
+///
+/// `"minecraft:grass_block_side"` is the per-face side tile used by
+/// `grass_block` (`IMPL-022`): a dirt base with a jagged green top band so
+/// the top/side/bottom face mapping is visible with fallback art alone.
 #[must_use]
 pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
+    let dirt: [u8; 4] = [0x86, 0x60, 0x43, 0xFF];
+    let grass: [u8; 4] = [0x5B, 0x9A, 0x3D, 0xFF];
     let base: [u8; 4] = match block_id {
         "minecraft:stone" | "minecraft:cobblestone" => [0x7D, 0x7D, 0x7D, 0xFF],
-        "minecraft:dirt" => [0x86, 0x60, 0x43, 0xFF],
-        "minecraft:grass_block" => [0x5B, 0x9A, 0x3D, 0xFF],
+        "minecraft:dirt" => dirt,
+        "minecraft:grass_block" => grass,
+        "minecraft:grass_block_side" => dirt,
         "minecraft:oak_planks" | "minecraft:pale_oak_planks" => [0xB4, 0x93, 0x5E, 0xFF],
         "minecraft:water" => [0x2C, 0x6E, 0xC8, 0xCC],
         "minecraft:sand" => [0xDB, 0xCF, 0x9E, 0xFF],
@@ -74,6 +81,7 @@ pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
     // Cutout foliage: deterministic transparent gaps (alpha 0) between opaque
     // leaf pixels so the cutout pipeline's alpha test produces visible holes.
     let cutout = block_id == "minecraft:oak_leaves";
+    let grass_side = block_id == "minecraft:grass_block_side";
     let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
     for y in 0..FALLBACK_TILE_SIZE {
         for x in 0..FALLBACK_TILE_SIZE {
@@ -81,12 +89,25 @@ pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
                 pixels.extend_from_slice(&[base[0], base[1], base[2], 0]);
                 continue;
             }
+            // Side faces keep a jagged green turf band along the top edge
+            // (direction-free tile: low atlas-texel y is the tile's top edge).
+            let pixel_base = if grass_side {
+                let turf = y < 3 || (y == 3 && ((x * 5 + 1) % 7) < 4);
+                if turf { grass } else { base }
+            } else {
+                base
+            };
             // Subtle deterministic bevel/grain pattern (zero proprietary art).
             let edge = x == 0 || y == 0 || x == 15 || y == 15;
             let grain = (((x * 37) ^ (y * 17)) & 0x07) as i16 - 4;
             let delta = if edge { -12 } else { grain * 2 };
             let adj = |c: u8| (i16::from(c) + delta).clamp(0, 255) as u8;
-            pixels.extend_from_slice(&[adj(base[0]), adj(base[1]), adj(base[2]), base[3]]);
+            pixels.extend_from_slice(&[
+                adj(pixel_base[0]),
+                adj(pixel_base[1]),
+                adj(pixel_base[2]),
+                pixel_base[3],
+            ]);
         }
     }
     RgbaTile { pixels }
@@ -129,5 +150,32 @@ mod tests {
             transparent + opaque,
             FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE
         );
+    }
+    #[test]
+    fn grass_side_tile_has_green_turf_band_over_dirt() {
+        let side = generate_fallback_tile("minecraft:grass_block_side");
+        assert_eq!(
+            side.pixels.len(),
+            FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4
+        );
+        let top = side.pixel(7, 0).expect("in-bounds top pixel");
+        let middle = side.pixel(7, 7).expect("in-bounds middle pixel");
+        let bottom = side.pixel(7, 15).expect("in-bounds bottom pixel");
+        // Turf band is green-dominant; dirt body is red/brown-dominant.
+        assert!(
+            top[1] > top[0] && top[1] > top[2],
+            "top must be turf: {top:?}"
+        );
+        assert!(
+            middle[0] > middle[1] && middle[1] > middle[2],
+            "middle must be dirt: {middle:?}"
+        );
+        assert!(
+            bottom[0] > bottom[1] && bottom[1] > bottom[2],
+            "bottom must be dirt: {bottom:?}"
+        );
+        assert_eq!(top[3], 0xFF);
+        assert_eq!(bottom[3], 0xFF);
+        assert_ne!(top, bottom);
     }
 }

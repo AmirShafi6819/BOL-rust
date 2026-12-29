@@ -1,113 +1,126 @@
-# HANDOVER — Wave 18: Tile-Safe Atlas Mipmaps + Explicit Shader LOD (`IMPL-021`)
+# HANDOVER — Wave 19: Per-Face Block Texture Layers + Upright Side Textures (`IMPL-022`)
 
 **Date:** 2026-12-29
-**Branch / PR:** `feat/wave18-atlas-mipmaps` (from `main@725c8d1`; PR TBD)
-**Scope:** `bol-render` now generates a tile-safe five-level mipmap pyramid for every terrain atlas, uploads all levels with nearest filtering, exposes the mip count, and selects mip LOD explicitly in the WGSL fragment shader from continuous face-UV derivatives. All other crates and public pack/archive behavior are untouched. No dependency changes.
+**Branch / PR:** `feat/wave19-per-face-tiles` (from `main@93f2d96`; PR TBD)
+**Scope:** `grass_block` now uses three distinct atlas tiles (grass top on `Up`, dirt on `Down`, dirt-with-turf side tile on the four horizontal faces) in `bol-assets`, `bol-mesh`, `bol-render` and `bol-client`; the atlas gained clean-room side tile slot `11` and pack aliases `grass_side`/`grass_block_side`; the chunk shader maps uploaded image row `0` to the top of side faces (fixing a pre-existing vertical mirror for side textures). No dependency changes; all other block tiles and slots `0..=10` unchanged.
 
 ## 1. What was implemented
 
-- **Tile-safe mip chain generator (`crates/bol-render/src/atlas.rs`):**
-  - Added `TILE_MIP_LEVELS: u32 = TILE_SIZE.trailing_zeros() + 1` (`= 5` for `16x16` tiles: `16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1` texels per tile).
-  - Added `AtlasMipError::{ZeroSized, NotTileAligned { width, height }, SizeMismatch { got, expected }}` (Display + Error) and `generate_tile_mip_chain(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>, AtlasMipError>`.
-  - Validates non-zero dimensions, multiples of `TILE_SIZE = 16`, and exact `width * height * 4` buffer length. Level `0` is `(width, height, rgba.to_vec())`; every next level halves both dimensions and computes each texel from the **same tile** of the previous level as the rounded 2x2 box average `(a + b + c + d + 2) / 4` per RGBA channel in `u32` (so averaging never crosses tile boundaries and cannot overflow/wrap). Works for any multiple-of-16 dimensions: `64x64 -> 32x32 -> 16x16 -> 8x8 -> 4x4` (4x4 grid) and `32x64 -> 16x32 -> 8x16 -> 4x8 -> 2x4` (2x4 grid).
-  - 3 new unit tests: dimensions/count/level lengths for `64x64` and `32x64`; exact per-tile averaging incl. `+2` rounding (`[7,8,9,10]`, `[254,0,0,1]`) and adjacent pure red tile 1 / pure blue tile 4 staying pure at every mip with tile 0 never picking up neighbor color; zero/unaligned/wrong-length rejection.
-- **Mipmapped GPU uploader (`crates/bol-render/src/texture.rs`):**
-  - `GpuTexture` gained `pub mip_level_count: u32` (`1` for `upload_rgba8`, `create_color_target`, `create_depth_texture`).
-  - `TextureUploadError` gained `EmptyMipChain`, `MipLevelMismatch { level, expected_width, expected_height, width, height }`, and `TooManyMipLevels { levels, max }`, with Display messages.
-  - New private `validate_mip_chain(levels)` checks non-empty, base level length, per-level halving dimensions (`(prev / 2).max(1)`), max mip count `32 - max(w,h).leading_zeros()`, and every level's buffer length.
-  - New `pub fn upload_rgba8_mipmapped(device, queue, label, levels: &[(u32, u32, Vec<u8>)]) -> Result<GpuTexture, TextureUploadError>`: validates the chain, creates one `Rgba8Unorm` `TEXTURE_BINDING | COPY_DST` texture with `mip_level_count = levels.len()`, writes each level at `mip_level = k` with tight `bytes_per_row = width*4` / `rows_per_image = height`, and builds a nearest sampler (`mag_filter`, `min_filter`, `mipmap_filter` all `Nearest`, `ClampToEdge`). Existing single-level `upload_rgba8` is unchanged.
-  - 2 new unit tests: chain shape/length/count validation (incl. a valid 3-level chain) and a GPU 5-level mipmapped round trip on the available adapter (skips with printed reason when no adapter).
-- **Renderer integration (`crates/bol-render/src/renderer.rs`):**
-  - New private `upload_terrain_atlas_texture(device, queue, label, width, height, rgba)` validates dimensions, generates the tile mip chain, maps `AtlasMipError::SizeMismatch` to `RendererError::Texture(TextureUploadError::SizeMismatch { got, expected })` and zero/unaligned errors to `RendererError::InvalidAtlasDimensions { width, height }`, then uploads via `upload_rgba8_mipmapped`.
-  - Both the default fallback atlas in `Renderer::new` and `Renderer::upload_terrain_atlas` use this helper, so every terrain atlas has 5 mip levels. Existing validation (`InvalidAtlasDimensions`) and "previous atlas remains bound on error" behavior are preserved; scene target, blit sampler, and depth buffer remain single-level.
-  - Added `Renderer::terrain_atlas_mip_levels(&self) -> u32` (returns `self.terrain_texture.mip_level_count`).
-- **Explicit mip LOD in the chunk shader (`crates/bol-render/src/shader.rs`):**
-  - `sample_terrain` could not rely on implicit derivatives because `atlas_uv` snaps via `floor(...)` to texel centers, making derivatives ~zero. It now computes `dx = dpdx(in.tile_uv) * 16.0`, `dy = dpdy(in.tile_uv) * 16.0`, `footprint = max(length(dx), length(dy))`, `selected = u32(ceil(log2(max(footprint, 1.0))))`, `level = min(selected, textureNumLevels(atlas_texture) - 1)`.
-  - Recomputes the level's dimensions (`max(base_dims >> level, 1)`), tile edge (`max(ATLAS_TILE_SIZE >> level, 1)`), `cols`/`rows`, row-major tile selection (out-of-range `tile_index` still falls back to tile `0`), and texel-center snapping (`floor(clamp(tile_uv, 0, 0.999) * tile_edge)`) inside the level's tile grid, then samples with `textureSampleLevel(atlas_texture, atlas_sampler, atlas_uv, f32(level))`.
-  - `fs_main` (opaque/translucent) and `fs_cutout` (discard if sampled alpha `< 0.5`) both use the shared helper; cutout alpha now comes from the sampled mip's averaged alpha. Shader module docs describe the tile-safe mip + explicit-LOD contract.
-  - Magnified faces (`footprint <= 1` texel/pixel) select level 0 and stay crisp; minified distant faces sample pre-averaged tile mips with nearest filtering and no cross-tile bleed.
-- **New real-window test (`crates/bol-render/tests/atlas_mipmaps.rs`, 9th integration binary):**
-  - Single `EventLoop` (test-only `with_any_thread(true)`; skips with message when no `DISPLAY`/`WAYLAND_DISPLAY`).
-  - Asserts fallback atlas in `Renderer::new` reports `terrain_atlas_mip_levels() == 5` and dimensions `(64, 64)`.
-  - Uploads a `64x64` atlas whose tile `0` is a `16x16` 1-pixel black/white checkerboard through `upload_terrain_atlas`, asserts 5 mips, renders a near magnified quad (camera distance 16, ~46 px for 16 texels) and asserts the center 24x24 pixel region contains both near-black and near-white pixels (crisp level-0 texels).
-  - Moves the camera to distance 244 (~3 px quad, >5 texels/pixel) and asserts the center pixel is opaque uniform mid-gray (`max - min <= 6`), neither near-black nor near-white, proving a coarser averaged mip was sampled rather than level-0 checker texels.
-- **Tests:** `bol-render` lib `36 -> 41` (5 new unit tests); integration binaries `8 -> 9`; total `bol-render --all-targets` = `50/50`. The existing 8 integration binaries pass unchanged. `bol-client` 27, `bol-assets` 27, `bol-mesh` 8 unchanged.
+- **Clean-room grass side fallback (`crates/bol-assets/src/fallback.rs`):**
+  - `generate_fallback_tile("minecraft:grass_block_side")` returns a `16x16` opaque tile with the standard dirt base `[0x86, 0x60, 0x43, 0xFF]`, the deterministic bevel/grain pattern, and a jagged green turf band (`[0x5B, 0x9A, 0x3D, 0xFF]`) in image rows `y < 3` plus a deterministic row-3 jag (`y == 3 && (x*5 + 1) % 7 < 4`). Existing block tiles are byte-identical.
+  - New unit test `grass_side_tile_has_green_turf_band_over_dirt`: top row (`7,0`) green-dominant, middle (`7,7`) and bottom (`7,15`) red-brown dirt-dominant, opaque alpha, top != bottom.
+- **Atlas slot 11 (`crates/bol-render/src/atlas.rs`):**
+  - New `pub const TILE_GRASS_SIDE: u16 = 11`.
+  - `FALLBACK_TILE_BLOCKS` grows from 10 to 11 entries with `("minecraft:grass_block_side", TILE_GRASS_SIDE)`.
+  - Default fallback atlas now fills slot 11 (col `3`, row `2`); existing slots `1..=10` unchanged (slot `0` missing checkerboard, `10` oak leaves cutout, unused `12..=15` stay missing-texture).
+  - Module docs and unit test updated: `tile_index_for_block("minecraft:grass_block_side") == 11`, `TILE_GRASS_SIDE == 11`, and slot 11's first pixel equals `generate_fallback_tile` output.
+- **Pack alias catalog (`crates/bol-assets/src/pack_atlas.rs`):**
+  - `PACK_ATLAS_BLOCK_ALIASES` grows from 10 to 11 entries, appending `("minecraft:grass_block_side", 11, &["grass_side", "grass_block_side"])`.
+  - Empty-pack fallback count goes `10 -> 11`; existing tests that asserted counts were updated (`8 -> 9`, `9 -> 10`, `10 -> 11`; "unused slots" check now `12..=15`).
+  - New test `grass_side_alias_resolves_to_slot_11_and_layers_override_it`: base pack JSON mapping `grass_top`/`dirt`/`grass_side` loads slots `4`/`3`/`11`; an override layer PNG for `grass_side` wins slot 11 while the base JSON and top tile stay; the secondary `grass_block_side` alias also maps to slot 11.
+  - Layered stack priority, top-layer JSON semantics, traversal/symlink hard errors, and per-block fallback reporting are unchanged.
+- **Face-aware mesher (`crates/bol-mesh/src/mesher.rs`, `vertex.rs`):**
+  - `BlockRenderInfo.texture_layer: u16` is replaced by `pub face_texture_layers: [u16; 6]`, indexed by `Face as usize` (`Down=0`, `Up=1`, `North=2`, `South=3`, `West=4`, `East=5`). `BlockRenderInfo::AIR` uses `[0; 6]`.
+  - Added `BlockRenderInfo::uniform(layer, texture_layer, tint_rgb, tinted, emissive_light)` and `pub const fn texture_layer_for_face(&self, face: Face) -> u16`.
+  - `mesh_subchunk` packs `info.texture_layer_for_face(face)` for each emitted face.
+  - Translucent same-material face culling now compares the touching face pair: `n_info.texture_layer_for_face(face.opposite()) == info.texture_layer_for_face(face)` (opaque culling unchanged).
+  - Added `Face::opposite()` and `PackedChunkVertex::face()` accessor (unpacks the 3-bit normal id).
+  - AO, diagonal flip, flags, tinting, material passes and vertex bit layout are unchanged.
+  - New/updated tests: `per_face_layers_select_top_side_and_bottom_tiles` (single block emits 24 vertices: `Down=3`, `Up=4`, all four sides `11`); `translucent_face_culling_compares_touching_face_layers` (side-by-side `10` quads because East/West both use tile 2; stacked `12` quads because lower Up=3 touches upper Down=2); `face_opposite_pairs_are_symmetric`; `packed_vertex_size_is_12_bytes_and_roundtrips` also checks `face()`. `bol-mesh` tests `8 -> 11`.
+- **Demo scene (`crates/bol-client/src/demo_scene.rs`):**
+  - `resolve_block` resolves `BLOCK_GRASS` (`minecraft:grass_block`) to `face_texture_layers = [TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, TILE_GRASS_SIDE, TILE_GRASS_SIDE, TILE_GRASS_SIDE]`; every other block uses `BlockRenderInfo::uniform(...)` with the same tile on all faces, white tint, untinted, emissive 0.
+  - Demo mesh layer-set assertion includes `TILE_GRASS_SIDE`; resolver test checks grass face lookup; new `grass_block_meshes_with_top_side_and_bottom_tiles` meshes one grass block with `resolve_block` and asserts each face's four vertices carry the expected tile. `bol-client` unit tests `24 -> 25` (25 unit + 3 integration = 28).
+  - `run_smoke` expected pack log updated to `0 tile(s) from pack, 11 fallback tile(s)` in all three scenarios.
+- **Upright side-texture V mapping (`crates/bol-render/src/shader.rs`):**
+  - A real-window probe rendered a tile whose image rows `0..7` were red and `8..15` blue on a South quad: screen-top pixels sampled the high (blue) rows, proving uploaded texture row 0 was landing at the bottom of side faces (WebGPU samples `v=0` from data row 0; `bol-mesh` top corners `2`/`3` had `v=1`).
+  - `vs_main` now computes `corner_v = select(1.0, 0.0, uv_corner >= 2u)`, so top-face vertices (`2`/`3`) sample image row 0 and bottom vertices (`0`/`1`) sample the last row. Side textures now render upright for both fallback tiles and user pack PNGs.
+  - Explicit mip LOD math is unaffected (`dpdx`/`dpdy` magnitudes unchanged). The shader docs describe the corner mapping/upright contract.
+  - `crates/bol-render/tests/renderer_atlas.rs` updated: missing-tile checks use `quad_with_corners(MISSING_TILE_INDEX, [0, 1, 2, 3])` (center samples the checkerboard); `uv_corner` color test expectations now reflect upright mapping: corner 0 (bottom-left) -> texel `(0,15)` white; 1 (bottom-right) -> `(15,15)` blue; 2 (top-right) -> `(15,0)` green; 3 (top-left) -> `(0,0)` red.
+- **Real-window per-face proof (`crates/bol-render/tests/pack_atlas.rs`, extended):**
+  - Added `encode_rgba_png(width, height, color_at)` helper (generalizes `encode_solid_rgba_png`) and `pixel_at(frame, x, y)` helper.
+  - New scenario builds a synthetic pack mapping `grass_top`/`dirt`/`grass_side` to `64x64` atlas slots `4`/`3`/`11`; `grass_side.png` has top 8 rows green `[40, 200, 40, 255]` and bottom 8 rows brown `[160, 90, 40, 255]` (rendered through sRGB output predicates).
+  - Asserts `pack_blocks == ["minecraft:dirt", "minecraft:grass_block", "minecraft:grass_block_side"]` and atlas pixels at `(TILE_DIRT,0,0)`, `(TILE_GRASS_BLOCK,0,0)`, `(TILE_GRASS_SIDE,0,0)`, `(TILE_GRASS_SIDE,15,15)`.
+  - Resolves tiles through `BlockRenderInfo::texture_layer_for_face(Face::South/Up/Down)`, uploads each quad, and asserts: side quad upper half green / lower half brown (upright), Up face green, Down face brown. Passes on hardware GL `radeonsi`.
+- **Tests / counts:** `bol-render` lib `41` + integration `9` = `50` (unchanged counts, tests extended); `bol-client` `25` unit + `3` integration = `28`; `bol-assets` `29`; `bol-mesh` `11`.
 
 ## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `crates/bol-render/src/atlas.rs` | `TILE_MIP_LEVELS`, `AtlasMipError`, `generate_tile_mip_chain`, module docs, 3 unit tests |
-| `crates/bol-render/src/texture.rs` | `GpuTexture.mip_level_count`, new `TextureUploadError` variants, `validate_mip_chain`, `upload_rgba8_mipmapped`, 2 unit tests |
-| `crates/bol-render/src/renderer.rs` | `upload_terrain_atlas_texture` helper, mipmapped fallback + uploaded atlases, `terrain_atlas_mip_levels`, docs |
-| `crates/bol-render/src/shader.rs` | `sample_terrain` explicit LOD + `textureSampleLevel`, mip contract docs |
-| `crates/bol-render/tests/atlas_mipmaps.rs` | New real-window checkerboard minify/magnify test binary |
-| `docs/project/task-registry.md` | `IMPL-021` row; `IMPL-006` remaining refresh; merged branch statuses for `IMPL-018`..`020` |
-| `docs/compatibility/parity-matrix.md` | `SYS-08` counts/mip description/limitations; `SYS-09` mip/mipmaps wording |
-| `docs/research/evidence-ledger.md` | `EV-033` |
-| `docs/research/open-unknowns.md` | `UNK-012` verification counts (`bol-render` 50/50 after `IMPL-021`) |
+| `crates/bol-assets/src/fallback.rs` | `minecraft:grass_block_side` clean-room tile + unit test |
+| `crates/bol-assets/src/pack_atlas.rs` | 11-entry alias table (slot 11), updated docs/counts, layered grass-side alias test |
+| `crates/bol-mesh/src/mesher.rs` | `face_texture_layers`, `uniform`, `texture_layer_for_face`, per-face emit + translucent pair culling, 2 new tests |
+| `crates/bol-mesh/src/vertex.rs` | `Face::opposite()`, `PackedChunkVertex::face()`, face symmetry test |
+| `crates/bol-mesh/src/lib.rs` | crate docs (per-face selection, face-pair culling) |
+| `crates/bol-client/src/demo_scene.rs` | per-face grass resolution, uniform helper, docs, resolver + mesher tests |
+| `crates/bol-client/tests/run_smoke.rs` | 11 fallback tile log expectation |
+| `crates/bol-render/src/atlas.rs` | `TILE_GRASS_SIDE = 11`, 11-entry `FALLBACK_TILE_BLOCKS`, docs/tests |
+| `crates/bol-render/src/shader.rs` | upright `corner_v` mapping + docs |
+| `crates/bol-render/tests/pack_atlas.rs` | synthetic grass per-face pack scenario (upright split side PNG + top/bottom faces) |
+| `crates/bol-render/tests/renderer_atlas.rs` | upright corner expectations + full-corner missing-tile check |
+| `docs/project/task-registry.md` | `IMPL-022` row; `IMPL-006` remaining refresh; `IMPL-021` merged PR #33 |
+| `docs/compatibility/parity-matrix.md` | `SYS-08`/`SYS-09` counts, per-face/upright description, limitations |
+| `docs/research/evidence-ledger.md` | `EV-034` |
+| `docs/research/open-unknowns.md` | `UNK-012` verification counts |
 | `HANDOVER.md`, `PROGRESS.md` | This handover + progress log |
 
-No changes to `bol-assets`, `bol-client`, `bol-mesh`, `bol-world`, dependencies, `Cargo.lock`, `tools/layers.json`, or architecture docs.
+No changes to `bol-world`, dependencies, `Cargo.lock`, `tools/layers.json`, or architecture docs.
 
 ## 3. Public API changed/added
 
 ```rust
+// bol-assets::fallback (behavior)
+pub fn generate_fallback_tile(block_id: &str) -> RgbaTile; // supports "minecraft:grass_block_side"
+
+// bol-assets::pack_atlas
+pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 11]; // was 10, + grass_block_side -> 11
+
 // bol-render::atlas
-pub const TILE_MIP_LEVELS: u32; // 5
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AtlasMipError {
-    ZeroSized,
-    NotTileAligned { width: u32, height: u32 },
-    SizeMismatch { got: usize, expected: usize },
-}
-impl Display for AtlasMipError; impl std::error::Error for AtlasMipError;
-pub fn generate_tile_mip_chain(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Result<Vec<(u32, u32, Vec<u8>)>, AtlasMipError>;
+pub const TILE_GRASS_SIDE: u16; // 11
+pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 11]; // was 10
 
-// bol-render::texture
-pub struct GpuTexture {
-    // existing fields ...
-    pub mip_level_count: u32, // new
+// bol-mesh::mesher
+pub struct BlockRenderInfo {
+    pub layer: BlockRenderLayer,
+    pub face_texture_layers: [u16; 6], // replaced `texture_layer: u16`
+    pub tint_rgb: [u8; 3],
+    pub tinted: bool,
+    pub emissive_light: u8,
 }
-pub enum TextureUploadError {
-    // existing SizeMismatch { got, expected }, ZeroSized ...
-    EmptyMipChain,
-    MipLevelMismatch {
-        level: u32,
-        expected_width: u32,
-        expected_height: u32,
-        width: u32,
-        height: u32,
-    },
-    TooManyMipLevels { levels: usize, max: u32 },
+impl BlockRenderInfo {
+    pub const AIR: Self;
+    pub const fn uniform(
+        layer: BlockRenderLayer,
+        texture_layer: u16,
+        tint_rgb: [u8; 3],
+        tinted: bool,
+        emissive_light: u8,
+    ) -> Self;
+    pub const fn texture_layer_for_face(&self, face: Face) -> u16;
 }
-pub fn upload_rgba8_mipmapped(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    levels: &[(u32, u32, Vec<u8>)],
-) -> Result<GpuTexture, TextureUploadError>;
 
-// bol-render::renderer
-impl Renderer {
-    pub fn terrain_atlas_mip_levels(&self) -> u32;
-    // upload_terrain_atlas signature unchanged; now uploads 5 tile-safe mips
+// bol-mesh::vertex
+impl Face {
+    pub const fn opposite(self) -> Self;
+}
+impl PackedChunkVertex {
+    pub const fn face(self) -> Face;
 }
 ```
 
-Additive changes only: `GpuTexture` gained a public field (struct literals outside the crate would need updating; only constructed inside `texture.rs` in-tree), `TextureUploadError` gained variants (non-exhaustive matching outside the crate would need updating; no in-tree exhaustive matches outside `texture.rs`), `AtlasMipError` is new.
+Breaking (in-tree only): `BlockRenderInfo` struct field `texture_layer` was replaced by `face_texture_layers`; any external struct literals need `face_texture_layers` or `BlockRenderInfo::uniform`. `bol-client` / `bol-mesh` tests were updated.
 
 ## 4. How to run
 
 ```bash
-cargo test -p bol-render --lib                                    # 41 unit tests (3 atlas mip + 2 texture)
-DISPLAY=:0.0 cargo test -p bol-render --test atlas_mipmaps        # new real-window minify/magnify test
-DISPLAY=:0.0 cargo test -p bol-render --all-targets               # 50/50 (41 lib + 9 integration)
-DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5             # hardware GL client smoke
+cargo test -p bol-assets --lib                                   # 29 tests
+cargo test -p bol-mesh --lib                                     # 11 tests
+cargo test -p bol-client --lib                                   # 25 tests
+DISPLAY=:0.0 cargo test -p bol-client                            # 25 lib + 3 integration
+DISPLAY=:0.0 cargo test -p bol-render --test pack_atlas          # per-face/upright real-window test
+DISPLAY=:0.0 cargo test -p bol-render --test renderer_atlas      # upright corner mapping
+DISPLAY=:0.0 cargo test -p bol-render --all-targets              # 50/50
+DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5            # hardware GL client smoke
 DISPLAY=:0.0 cargo test --workspace
 ```
 
@@ -117,71 +130,65 @@ DISPLAY=:0.0 cargo test --workspace
 cargo fmt --all -- --check                                                    -> PASS
 CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings      -> PASS
 DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                        -> PASS
-  bol-render: 41 lib + 9 integration = 50 (was 36 lib + 8 = 44)
-  bol-client: 24 lib + 3 integration = 27
-  bol-assets: 27 lib
-  bol-mesh: 8 lib
+  bol-render: 41 lib + 9 integration = 50
+  bol-client: 25 lib + 3 integration = 28
+  bol-assets: 29 lib
+  bol-mesh: 11 lib
 python3 tools/check_layers.py                                                 -> OK (15 crates verified)
 python3 tools/check_public_tree.py                                            -> OK
 DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         -> exit 0
   radeonsi hardware GL, atlas=(64, 64), meshes=27, frame 1 drew 18/27 (9 culled)
 ```
 
-Note: after the initial full run, two clippy `identity_op` lints in `texture.rs` test literals (`1 * 2 * 4`, `1 * 1 * 4`) were fixed to `8`/`4`; the full fmt/clippy/workspace-test/guard/hardware-smoke gate set was re-run clean after the fix.
-
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
-- `atlas_mipmaps` on hardware GL `radeonsi`: fallback atlas reports 5 mip levels; uploaded checkerboard atlas reports 5 mip levels; near quad renders both crisp black and crisp white level-0 texels; far quad (~244 units away, ~3 px wide, >5 base texels per pixel) center pixel is uniform mid-gray, which is only possible from the pre-averaged mip chain (nearest sampler at level 0 would be pure black or white).
-- Existing real-window tests (`material_passes`, `pack_atlas`, `renderer_atlas`, `translucent_sort`, `frustum_culling`, `renderer_api`, `window_one_frame`, `window_smoke`) and client smokes all pass unchanged after the shader LOD rewrite.
-- `bol-client --frames 5` on hardware GL still renders `3x1x3` demo grid (27 buckets, 18 drawn / 9 culled) with the mipmapped fallback atlas.
+- Orientation probe (temporary real-window test, removed after): a `16x16` tile with red image rows `0..7` and blue rows `8..15` on a South quad showed screen y=52..60 blue and y=64..76 red — image row 0 was at the bottom of the face. After the `corner_v` fix, the permanent `pack_atlas` test renders a top-green/bottom-brown `grass_side` PNG and asserts green in the upper half and brown in the lower half (`pixel_at` at `center_y - 10` / `+ 10`), plus green Up face and brown Down face through `BlockRenderInfo::texture_layer_for_face`.
+- `renderer_atlas` corner-color test passes with upright mapping: constant-corner vertices sample `(0,15)` white for corner 0, `(15,15)` blue for corner 1, `(15,0)` green for corner 2, `(0,0)` red for corner 3. Missing tile center uses full-corner quad -> magenta checker center.
+- Existing real-window tests (`material_passes`, `frustum_culling`, `atlas_mipmaps`, `translucent_sort`, `renderer_api`, `window_one_frame`, `window_smoke`) and `bol-client` smokes pass unchanged (sRGB output predicates account for `[40,200,40]` displaying ~`[110,229,110]` and `[160,90,40]` displaying warm brown).
+- `bol-client --frames 5` renders the `3x1x3` demo grid on hardware GL with per-face grass meshing (27 buckets, 18 drawn / 9 culled).
 
 ## 7. Remaining limitations
 
-- **Filtering:** nearest mag/min/mipmap filtering only; no linear/trilinear/anisotropic filtering and no LOD bias control. Mip levels are always `5` (`TILE_MIP_LEVELS`), ending at `1x1` texel per tile, even for larger atlas grids (e.g. 8x8 tiles would stop at an 8x8 base-texel grid, not 1x1 per tile).
-- **Cutout alpha:** `fs_cutout` discards below `0.5` using the sampled mip's box-averaged alpha; at distance, leaf edges can soften/erode compared with level-0 alpha.
-- **Shader derivative assumption:** explicit LOD uses `dpdx`/`dpdy` of interpolated `tile_uv` in uniform control flow inside `sample_terrain`; derivatives across triangle/face seams use neighbor helper invocations as usual. If a future pipeline renders the atlas with a non-nearest sampler or adds mip bias, revisit the explicit LOD path.
-- **Atlas layout/pack scope unchanged:** fixed 4x4 atlas / 10 block aliases, one tile per block, no per-face mapping, no `manifest.json` pack validation, no animated flipbooks, no world streaming/dynamic chunk loading, translucent sorting still per subchunk bucket.
-- Verified only on hardware GL `radeonsi` on this host; Vulkan not exercised.
+- **Per-face scope:** only `minecraft:grass_block` has distinct face tiles. All other blocks use one tile on all six faces; the atlas remains a fixed `4x4` grid with 12 catalog entries (`0..=11`).
+- **Tint:** grass/leaves are untinted (`tint_rgb = [255,255,255]`, `tinted = false`); no biome tint palette yet. The fallback grass/side tiles already carry baked green colors, so a future tint wave should decide whether fallback tiles become neutral gray or tint factors are normalized.
+- **Top/bottom orientation:** the upright V rule applies to all faces uniformly; `Up`/`Down` faces have no natural "up" so their texture rotation is unchanged/arbitrary as before (not normalized per face).
+- **Filtering/mips:** nearest filtering only; cutout alpha uses averaged mip alpha (from `IMPL-021`).
+- **Pack scope:** no `manifest.json` loading/validation in `PackLayer`/`PackStack` or client yet; fixed alias table; no per-face textures beyond grass; no entity/block model JSON.
+- **World scope:** fixed `3x1x3` demo grid, no streaming/dynamic chunks; translucent sorting per subchunk bucket only.
+- Verified only on hardware GL `radeonsi`; Vulkan not exercised.
 
 ## 8. Known risks / constraints
 
-- `generate_tile_mip_chain` must stay strictly per-tile; averaging across tile boundaries would bleed adjacent colors at lower mips (unit test checks pure red/blue adjacent tiles stay pure).
-- `validate_mip_chain`/`upload_rgba8_mipmapped` accept general halving chains with `(prev/2).max(1)` dims; the terrain atlas generator always produces 5 levels for multiples of 16. Do not let `upload_terrain_atlas` regress to single-level uploads: both fallback and uploaded atlases must remain mipmapped.
-- Keep `upload_rgba8` single-level semantics untouched for scene/color/depth and any other callers.
-- Shader explicit LOD relies on `textureNumLevels(atlas_texture)` and level shifting `base_dims >> level`; if a future atlas upload has fewer than 5 levels or non-power-of-two tile dimensions, the tile-grid math (`level_dims / tile_edge`) assumes level dims and tile edge both halve together (true for the current generator). Keep them in lockstep or update both.
-- The shader snaps UV at the selected level (`floor(clamp(tile_uv, 0, 0.999) * tile_edge)`), so at coarse mips each tile is represented by its averaged texels; out-of-range layer fallback still uses tile `0`.
-- Keep `CARGO_BUILD_JOBS=2` (4 cores / ~4.8 GiB RAM host). Real-window tests spawn actual windows; each integration binary uses one `EventLoop` per process.
-- Re-run fmt/clippy/full workspace after any test-literal cleanup; stage only this task's files; check `git status`/`git log`/`gh pr list` before pushing/merging because concurrent agents may push to `main`.
+- **`Face` index order is part of the public contract:** `face_texture_layers` is indexed by `Face as usize` (`Down=0, Up=1, North=2, South=3, West=4, East=5`); keep `Face::ALL` order and array comments in lockstep if adding faces.
+- **Translucent culling now depends on `face.opposite()`:** comparing touching face tiles is correct for per-face translucent blocks; uniform translucent blocks still cull identically. Keep `Face::opposite()` symmetric (unit tested).
+- **Upright V flip changes texture orientation globally:** any future test/code assuming image row 0 was at the bottom of a face must use the new upright convention. Do not revert `corner_v` without updating `renderer_atlas` corner expectations and `pack_atlas` split side test. The flip does not alter mip LOD math.
+- **Slot 11 must stay non-colliding:** `TILE_GRASS_SIDE = 11` maps to `col 3, row 2` in the 4x4 atlas; unused slots `12..=15` remain missing-texture. Do not renumber existing slots `1..=10`.
+- **Fallback grass-side orientation:** the generator places turf at image rows `0..=3` (image top); with upright V this renders at the top of side faces. If `corner_v` ever changes, update the fallback tile band or the unit test accordingly.
+- **Fallback count strings:** `bol-client` smoke asserts `0 tile(s) from pack, 11 fallback tile(s)`; adding another catalog entry requires updating `PACK_ATLAS_BLOCK_ALIASES`, `FALLBACK_TILE_BLOCKS`, `bol-assets` count assertions, `bol-render` fallback count tests (`pack_atlas.rs`), and `run_smoke.rs`.
+- Keep `CARGO_BUILD_JOBS=2` (4 cores / ~4.8 GiB RAM host). One `EventLoop` per process for windowed integration tests.
+- Stage only this task's files; check `git status`/`git log`/`gh pr list` before pushing/merging because concurrent agents may push to `main`.
 
 ## 9. Exact next implementation task for the successor agent
 
-**Task (`IMPL-022`): Per-face block texture layers for `grass_block` (top/side/bottom) + pack aliases + face-aware mesher texture selection (`bol-assets` + `bol-render` + `bol-mesh` + `bol-client`).**
+**Task (`IMPL-023`): Manifest-driven pack metadata loading and validation in `PackLayer`/`PackStack` + client logging (`bol-assets` + `bol-client`, with real-window/CLI tests).**
 
-- **Why next:** every block currently uses one atlas tile on all six faces (the atlas even has unused slots `11..=15`), and `terrain_texture.json` `grass_side` textures are ignored; `grass_block` renders its green top tile on the sides and bottom too. Per-face layers are the first concrete slice of Bedrock block texturing/models and use the existing 4x4 atlas layout.
-- **Atlas slot / fallback side (`bol-render::atlas`, `bol-assets::fallback`):**
-  - Add `pub const TILE_GRASS_SIDE: u16 = 11;` (slot 11 is currently unused) and map a pseudo-entry `"minecraft:grass_block_side"` -> slot `11` in `FALLBACK_TILE_BLOCKS` and `bol_assets::generate_fallback_tile` (clean-room procedural side tile: dirt base `0x86,0x60,0x43` with a green top band, subtle grain/edge like the other fallback tiles; no proprietary art). Keep existing slots `1..=10` and `TILE_GRASS_BLOCK = 4` (top) / `TILE_DIRT = 3` (bottom) unchanged. `FALLBACK_TILE_BLOCKS` becomes 11 entries and slot 11 is filled at startup.
-  - Check existing tests that assert tile counts / catalog sizes (`atlas.rs` tests, `pack_atlas.rs` fallback counts/log strings) and update assertions/docs accordingly.
-- **Pack aliases (`bol-assets::pack_atlas`):**
-  - Add a catalog entry `("minecraft:grass_block_side", TILE_GRASS_SIDE, &["grass_side", "grass_block_side"])` to `PACK_ATLAS_BLOCK_ALIASES` (now 11 catalog entries). `PackAtlas` continues to report pack/fallback entries per catalog id; fallback counts for an empty/no-pack stack go from 10 to 11 (update `bol-client` `run_smoke.rs` expected `"0 tile(s) from pack, 10 fallback tile(s)"` -> 11 where applicable, and app docs/log wording if needed).
-  - Keep layered `PackStack` resolution semantics (top layer JSON, PNGs resolved through stack priority), traversal/symlink hard errors, and per-entry fallback reasons.
-- **Face-aware mesher (`bol-mesh::mesher`):**
-  - Extend `BlockRenderInfo` so texture layer depends on `Face`. Suggested clean design: replace/augment `pub texture_layer: u16` with `pub face_texture_layers: [u16; 6]` indexed by `Face as usize` (`Down=0, Up=1, North=2, South=3, West=4, East=5`), plus a helper `pub fn texture_layer_for_face(&self, face: Face) -> u16`; update `BlockRenderInfo::AIR` and every in-tree struct literal (mesher tests, `bol-client::demo_scene` tests/helpers). Keep `BlockRenderInfo` construction straightforward for uniform blocks (all six entries same, can provide `BlockRenderInfo::uniform(...)` helper if useful).
-  - In `mesh_subchunk`, emit `info.texture_layer_for_face(face)` for each face's vertices, and make the same-material translucent face-culling comparison use the face-resolved layer (e.g. `info.texture_layer_for_face(face)` vs neighbor's corresponding opposite face layer or keep a representative layer; document choice). Do not change opaque culling, AO, vertex packing, or material pass behavior.
-  - Add/update unit tests: uniform block still uses one layer on all faces; a grass-like `BlockRenderInfo` emits top faces with tile 4, side faces with tile 11, bottom faces with tile 3 (inspect `PackedChunkVertex::texture_layer()` on the 6 quads); existing culling/AO/diagonal-flip tests pass.
-- **Client demo (`bol-client::demo_scene`):**
-  - `resolve_block` for `BLOCK_GRASS` returns `minecraft:grass_block` with per-face layers: `Up` -> `TILE_GRASS_BLOCK` (4), `Down` -> `TILE_DIRT` (3), `North/South/West/East` -> `TILE_GRASS_SIDE` (11); all other blocks keep uniform layers. Keep `tint_rgb: [255,255,255]`, `tinted: false` (biome grass tint is a later wave; fallback tiles are already colored).
-  - Update `demo_scene` tests that expect a single `texture_layer` per block (e.g. layers set assertions) and add an assertion that the demo grass block produces per-face layers 4/3/11 as expected. Update crate docs if they claim one tile per block.
-- **Tests / verification:**
-  - `bol-assets`: new side alias/fallback tests (pack PNG for `grass_side` lands in slot 11 and reports in `pack_blocks`; missing `grass_side` falls back with a reason; layered stack override for side works); update counts (27 -> ~30).
-  - `bol-render`: unit tests for `TILE_GRASS_SIDE` mapping and fallback atlas slot 11; optionally extend real-window `pack_atlas.rs` or add a small scenario verifying grass side vs top colors render on different faces (keep one `EventLoop` per binary).
-  - `bol-mesh`: face-layer mesher test(s).
-  - `bol-client`: demo test + `run_smoke` expected 11 fallback tile counts; ensure `--pack-file`/layered tests still pass.
+- **Why next:** `bol-assets::manifest::PackManifest` already parses/validates Bedrock `manifest.json` (`format_version` 1/2, UUID checks, `is_resource_pack()`), but `PackLayer` never loads `manifest.json` — pack layers are identified only by CLI label, there is no layer metadata or manifest validation at load time. This is the next remaining gap on the rendering/assets milestone (per the `IMPL-006` remaining list).
+- **`bol-assets::manifest`:** keep existing `PackManifest::parse_json` and add a bounded byte entry point if useful (e.g. `parse_bytes(&[u8]) -> Result<Self>` enforcing `MAX_MANIFEST_JSON_BYTES` and UTF-8; reuse existing error types `AssetError::InvalidManifest` / `AssetError::Json`). Optionally improve validation: require non-empty `header.name`, and at most/at least rules as appropriate. Do not change `PackHeader`/`PackModule`/`PackManifest` field names without updating existing manifest tests.
+- **`bol-assets::pack_stack`:**
+  - Add `manifest: Option<PackManifest>` to `PackLayer` and `pub fn manifest(&self) -> Option<&PackManifest>`.
+  - On `PackLayer::from_dir` and archive constructors (`from_archive`, `from_archive_bytes`, `from_archive_file`): after indexing/parsing the layer, read normalized `manifest.json` bounded to `MAX_MANIFEST_JSON_BYTES`; if absent -> `manifest = None` (backward compatible: all existing test packs and CLI smokes without a manifest must keep working); if present -> parse with `PackManifest::parse_json` and reject malformed manifests or manifests without a `"resources"` module (`!is_resource_pack()`) with a clear `AssetError::InvalidManifest(...)` (or `AssetError::Json` for JSON syntax errors; document the choice). Missing files return `Ok(None)` from `read_bounded` — use that.
+  - `PackLayer::from_archive` currently returns `Self` (infallible). Either change it to `Result<Self>` and update the few in-tree callers (`from_archive_bytes`/`from_archive_file` already return `Result`), or validate inside the fallible constructors after constructing and add a private `with_manifest` helper; pick the cleanest API and document it in handover. `LayerSource::MetadataOnly` layers have no bytes -> `manifest = None`.
+  - Keep canonical path confinement/symlink checks for `manifest.json` via the existing `read_normalized_bounded` path; `manifest.json` must be indexed like any file (directory `entry_count` increases if a pack adds it, and `MAX_PACK_LAYER_FILES` applies).
+- **`bol-client::app`:** when loading each `--pack-dir`/`--pack-file` layer, after `PackLayer` construction and the existing `pack layer N: ...` log, if `layer.manifest()` is `Some(m)`, log manifest metadata, e.g. `bol-client: pack layer N manifest: "name" version=major.minor.patch (format_version=F, uuid=..., resources=true)` — keep existing log lines unchanged so current smoke assertions still pass. Malformed/invalid manifests should fail with the existing clear `asset pack error: ...` path. Update `USAGE` only if behavior/options change (no new flags required).
+- **Tests:**
+  - `bol-assets`: directory layer with valid `manifest.json` exposes parsed manifest; layer without manifest has `None`; malformed JSON manifest -> error; valid JSON manifest missing resources module / bad UUID / unsupported `format_version` -> error; archive layer with manifest works; traversal/symlink manifest path still rejected; `PackStack` priority unchanged. Update `bol-assets` test counts/docs.
+  - `bol-client`: unit test for manifest log formatting helper if extracted; `run_smoke` add a `--pack-dir` with a valid `manifest.json` (plus existing terrain JSON/PNG) asserting the manifest log line and successful exit; a malformed manifest run fails with `asset pack error:` and manifest message. Keep existing no-manifest scenarios passing.
   - Full gates: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace`; `python3 tools/check_layers.py`; `python3 tools/check_public_tree.py`; hardware GL `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5`.
-  - Docs sync: `IMPL-022` task row + `IMPL-006` remaining; parity `SYS-08`/`SYS-09` (per-face mapping, counts); evidence next `EV-034`; `UNK-012` counts; new `HANDOVER.md`; `PROGRESS.md`.
-- **Do not:** change atlas grid from 4x4, move/rename existing slots `1..=10`, change pack/archive formats or CLI priority, alter `bol-render` mip/LOD behavior or material passes/blend states, add dependencies, or include any proprietary textures. `TILE_GRASS_SIDE` must not collide with reserved slot 0 or existing block slots.
+  - Docs sync: `IMPL-023` row + `IMPL-006` remaining (drop "without manifest-driven pack selection/validation" or narrow to "manifest metadata is validated/logged per layer; no automatic pack selection"); parity `SYS-09`; evidence next `EV-035`; `UNK-012` counts; new `HANDOVER.md`; `PROGRESS.md`.
+- **Do not:** make `manifest.json` mandatory for existing packs (would break current tests/smokes and simple packs), alter the 4x4 atlas layout/slots (`0..=11`), change per-face grass behavior or the upright V mapping, change CLI flags/priority order, add dependencies (serde/serde_json already present in `bol-assets`), or bundle proprietary pack files.
 
 ## 10. Git state
 
-- Branch `feat/wave18-atlas-mipmaps` created from `main@725c8d1` (Wave 17 `IMPL-020` merged via PR #31; `main == origin/main` at branch start).
-- Working tree contains the uncommitted `IMPL-021` code + `HANDOVER.md`/`PROGRESS.md`/docs edits: `crates/bol-render/src/{atlas.rs,renderer.rs,shader.rs,texture.rs}`, `crates/bol-render/tests/atlas_mipmaps.rs` (new), `docs/project/task-registry.md`, `docs/compatibility/parity-matrix.md`, `docs/research/evidence-ledger.md`, `docs/research/open-unknowns.md`, `PROGRESS.md`, `HANDOVER.md`.
-- Next steps: re-run full gates after the clippy literal fix, stage only these files, commit on `feat/wave18-atlas-mipmaps`, push, open PR against `main`, watch `gh pr checks <N> --watch --interval 15`, merge with `gh pr merge <N> --merge --delete-branch`, sync `main` (`git checkout main && git pull --ff-only origin main`), verify `main == origin/main` before starting `IMPL-022` on a fresh branch. Watch for concurrent agent pushes/PRs before merging; never run destructive git commands.
+- Branch `feat/wave19-per-face-tiles` created from `main@93f2d96` (Wave 18 `IMPL-021` merged via PR #33; `main == origin/main` at branch start).
+- Working tree contains the uncommitted `IMPL-022` code + tests + docs: `crates/bol-assets/src/{fallback.rs,pack_atlas.rs}`, `crates/bol-mesh/src/{lib.rs,mesher.rs,vertex.rs}`, `crates/bol-client/src/demo_scene.rs`, `crates/bol-client/tests/run_smoke.rs`, `crates/bol-render/src/{atlas.rs,shader.rs}`, `crates/bol-render/tests/{pack_atlas.rs,renderer_atlas.rs}`, `docs/project/task-registry.md`, `docs/compatibility/parity-matrix.md`, `docs/research/evidence-ledger.md`, `docs/research/open-unknowns.md`, `PROGRESS.md`, `HANDOVER.md`.
+- Next steps: re-run full gates if any further edits, stage only these files, commit on `feat/wave19-per-face-tiles`, push, open PR against `main`, watch `gh pr checks <N> --watch --interval 15`, merge with `gh pr merge <N> --merge --delete-branch`, sync `main` (`git checkout main && git pull --ff-only origin main`), verify `main == origin/main` before starting `IMPL-023` on a fresh branch. Watch for concurrent agent pushes/PRs before merging; never run destructive git commands.
