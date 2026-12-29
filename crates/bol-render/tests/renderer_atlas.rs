@@ -1,0 +1,296 @@
+//! Real-window terrain atlas integration test (`IMPL-013`).
+//!
+//! Verifies the default clean-room fallback atlas, custom `upload_terrain_atlas`
+//! replacement (tile selection + error handling), and `uv_corner` tile-axis
+//! decoding through the real chunk shader/pipeline on a hardware GL adapter.
+//! Lives in its own integration-test binary because winit 0.30 allows only one
+//! `EventLoop` per process.
+
+use std::sync::Arc;
+
+use bol_mesh::mesher::MeshBuffer;
+use bol_mesh::vertex::{Face, PackedChunkVertex};
+use bol_render::atlas::{MISSING_TILE_INDEX, TILE_STONE, tile_index_for_block};
+use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
+use glam::Vec3;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+fn has_display_server() -> bool {
+    std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
+}
+
+fn quad_with_corners(tile: u16, corners: [u8; 4]) -> MeshBuffer {
+    let coords = [(4u8, 4u8), (12, 4), (12, 12), (4, 12)];
+    let vertices = coords
+        .into_iter()
+        .zip(corners)
+        .map(|((x, y), uv_corner)| {
+            PackedChunkVertex::pack(
+                x,
+                y,
+                8,
+                Face::South,
+                3,
+                uv_corner,
+                15,
+                15,
+                tile,
+                0,
+                [255, 255, 255],
+            )
+        })
+        .collect();
+    MeshBuffer {
+        vertices,
+        indices: vec![0, 1, 2, 2, 3, 0],
+    }
+}
+
+fn constant_corner_quad(tile: u16, uv_corner: u8) -> MeshBuffer {
+    quad_with_corners(tile, [uv_corner; 4])
+}
+
+fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
+    let idx = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+    [
+        frame.pixels[idx],
+        frame.pixels[idx + 1],
+        frame.pixels[idx + 2],
+        frame.pixels[idx + 3],
+    ]
+}
+
+struct Harness {
+    width: u32,
+    height: u32,
+    window: Option<Arc<Window>>,
+    result: Option<Result<usize, String>>,
+}
+
+impl ApplicationHandler for Harness {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = WindowAttributes::default()
+            .with_title("bol-render atlas test window")
+            .with_inner_size(PhysicalSize::new(self.width, self.height))
+            .with_visible(true);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.result = Some(Err(format!("window creation: {e}")));
+                event_loop.exit();
+                return;
+            }
+        };
+        self.window = Some(window.clone());
+        let mut renderer = match Renderer::new(window, event_loop.owned_display_handle()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.result = Some(Err(format!("renderer init: {e}")));
+                event_loop.exit();
+                return;
+            }
+        };
+        self.result = Some(drive_atlas_scenarios(&mut renderer));
+        event_loop.exit();
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+}
+
+fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
+    assert_eq!(renderer.terrain_atlas_dimensions(), (64, 64));
+    let mut camera = *renderer.camera();
+    camera.position = Vec3::new(8.0, 8.0, 24.0);
+    renderer.update_camera(&camera);
+
+    // 1. Default fallback atlas: stone tile renders mid-gray, missing tile 0
+    //    renders the magenta/black checkerboard center pixel.
+    renderer.upload_chunk_meshes(&[quad_with_corners(TILE_STONE, [0, 1, 2, 3])]);
+    let stone = renderer
+        .render_and_capture()
+        .map_err(|e| format!("stone capture: {e}"))?;
+    let stone_px = center_pixel(&stone);
+    assert!(
+        stone_px[0] > 40
+            && stone_px[1] > 40
+            && stone_px[2] > 40
+            && stone_px[0].abs_diff(stone_px[1]) < 40,
+        "expected gray stone fallback tile, got {stone_px:?}"
+    );
+
+    renderer.upload_chunk_meshes(&[constant_corner_quad(MISSING_TILE_INDEX, 0)]);
+    let missing = renderer
+        .render_and_capture()
+        .map_err(|e| format!("missing tile capture: {e}"))?;
+    let missing_px = center_pixel(&missing);
+    assert!(
+        missing_px[0] > 200 && missing_px[2] > 200 && missing_px[1] < 80,
+        "expected magenta missing-texture center pixel, got {missing_px:?}"
+    );
+
+    // 2. Invalid atlas uploads are rejected and leave the previous atlas intact.
+    let err = renderer
+        .upload_terrain_atlas(30, 16, &vec![0u8; 30 * 16 * 4])
+        .expect_err("non-multiple-of-16 width must be rejected");
+    assert!(matches!(
+        err,
+        RendererError::InvalidAtlasDimensions {
+            width: 30,
+            height: 16
+        }
+    ));
+    assert_eq!(renderer.terrain_atlas_dimensions(), (64, 64));
+    let err = renderer
+        .upload_terrain_atlas(16, 16, &[0u8; 10])
+        .expect_err("wrong buffer length must be rejected");
+    assert!(matches!(err, RendererError::Texture(_)));
+    assert_eq!(renderer.terrain_atlas_dimensions(), (64, 64));
+    renderer.upload_chunk_meshes(&[constant_corner_quad(MISSING_TILE_INDEX, 0)]);
+    let still_missing = renderer
+        .render_and_capture()
+        .map_err(|e| format!("post-error capture: {e}"))?;
+    assert_eq!(
+        center_pixel(&still_missing),
+        missing_px,
+        "failed atlas upload must leave the prior atlas bound"
+    );
+
+    // 3. Custom 2x1 atlas (32x16): tile 0 solid red, tile 1 solid blue; the
+    //    vertex texture_layer_id selects the tile.
+    let mut red_blue = Vec::with_capacity(32 * 16 * 4);
+    for _y in 0..16 {
+        for x in 0..32 {
+            let color = if x < 16 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            red_blue.extend_from_slice(&color);
+        }
+    }
+    renderer
+        .upload_terrain_atlas(32, 16, &red_blue)
+        .map_err(|e| format!("custom atlas upload: {e}"))?;
+    assert_eq!(renderer.terrain_atlas_dimensions(), (32, 16));
+
+    renderer.upload_chunk_meshes(&[quad_with_corners(0, [0, 1, 2, 3])]);
+    let red = renderer
+        .render_and_capture()
+        .map_err(|e| format!("red tile capture: {e}"))?;
+    let red_px = center_pixel(&red);
+    assert!(
+        red_px[0] > 200 && red_px[2] < 50,
+        "layer 0 must sample red tile, got {red_px:?}"
+    );
+
+    renderer.upload_chunk_meshes(&[quad_with_corners(1, [0, 1, 2, 3])]);
+    let blue = renderer
+        .render_and_capture()
+        .map_err(|e| format!("blue tile capture: {e}"))?;
+    let blue_px = center_pixel(&blue);
+    assert!(
+        blue_px[2] > 200 && blue_px[0] < 50,
+        "layer 1 must sample blue tile, got {blue_px:?}"
+    );
+
+    // 4. Out-of-range layer falls back to tile 0 (red in this atlas).
+    renderer.upload_chunk_meshes(&[quad_with_corners(99, [0, 1, 2, 3])]);
+    let fallback = renderer
+        .render_and_capture()
+        .map_err(|e| format!("out-of-range layer capture: {e}"))?;
+    let fallback_px = center_pixel(&fallback);
+    assert!(
+        fallback_px[0] > 200 && fallback_px[2] < 50,
+        "out-of-grid layer must fall back to tile 0, got {fallback_px:?}"
+    );
+
+    // 5. Custom 1x1 atlas (16x16) with distinct colors at the four corner
+    //    texels proves uv_corner 0..=3 selects (0,0), (15,0), (15,15), (0,15).
+    let mut corner_tile = vec![0u8; 16 * 16 * 4];
+    let mut set_pixel = |x: usize, y: usize, color: [u8; 4]| {
+        let off = (y * 16 + x) * 4;
+        corner_tile[off..off + 4].copy_from_slice(&color);
+    };
+    // Seed all pixels opaque black so alpha is deterministic everywhere.
+    for y in 0..16 {
+        for x in 0..16 {
+            set_pixel(x, y, [0, 0, 0, 255]);
+        }
+    }
+    set_pixel(0, 0, [255, 0, 0, 255]);
+    set_pixel(15, 0, [0, 255, 0, 255]);
+    set_pixel(15, 15, [0, 0, 255, 255]);
+    set_pixel(0, 15, [255, 255, 255, 255]);
+    renderer
+        .upload_terrain_atlas(16, 16, &corner_tile)
+        .map_err(|e| format!("corner atlas upload: {e}"))?;
+
+    let expectations = [
+        (0u8, "red", [true, false, false]),
+        (1, "green", [false, true, false]),
+        (2, "blue", [false, false, true]),
+        (3, "white", [true, true, true]),
+    ];
+    for (corner, name, channels) in expectations {
+        renderer.upload_chunk_meshes(&[constant_corner_quad(0, corner)]);
+        let frame = renderer
+            .render_and_capture()
+            .map_err(|e| format!("corner {corner} capture: {e}"))?;
+        let px = center_pixel(&frame);
+        for (channel, expected_high) in channels.into_iter().enumerate() {
+            if expected_high {
+                assert!(
+                    px[channel] > 200,
+                    "uv_corner {corner} ({name}) channel {channel} should be high, got {px:?}"
+                );
+            } else {
+                assert!(
+                    px[channel] < 50,
+                    "uv_corner {corner} ({name}) channel {channel} should be low, got {px:?}"
+                );
+            }
+        }
+    }
+
+    // 6. The fallback atlas builder's block lookup used by callers.
+    assert_eq!(tile_index_for_block("minecraft:stone"), TILE_STONE);
+
+    Ok(11)
+}
+
+#[test]
+fn terrain_atlas_fallback_custom_upload_and_uv_corner_sampling() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    let mut builder = EventLoop::builder();
+    {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+        EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+    }
+    let event_loop = builder.build().expect("test event loop must build");
+    let mut harness = Harness {
+        width: 96,
+        height: 96,
+        window: None,
+        result: None,
+    };
+    event_loop
+        .run_app(&mut harness)
+        .expect("test event loop must run");
+    match harness.result {
+        Some(Ok(rendered_frames)) => assert_eq!(rendered_frames, 11),
+        Some(Err(e)) => panic!("atlas scenario failed: {e}"),
+        None => panic!("harness never ran its scenario"),
+    }
+}

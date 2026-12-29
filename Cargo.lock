@@ -295,6 +295,7 @@ dependencies = [
 name = "bol-render"
 version = "0.1.0"
 dependencies = [
+ "bol-assets",
  "bol-mesh",
  "bytemuck",
  "glam",

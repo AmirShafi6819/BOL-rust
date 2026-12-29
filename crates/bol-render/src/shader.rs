@@ -44,13 +44,25 @@ pub fn compile_wgsl(
 /// `u32` words (see `crates/bol-mesh/src/vertex.rs` for the authoritative bit
 /// layout this must match), applies the camera `view_proj` transform,
 /// per-vertex AO darkening, biome tint, and block/sky light, then samples the
-/// bound texture.
+/// tile selected by `texture_layer_id` from the bound terrain atlas.
 ///
 /// Bit layout (must stay in lockstep with `bol-mesh`'s `PackedChunkVertex::pack`):
 /// - `word0`: `x:5 | y:5 | z:5 | normal:3 | ao:2 | uv:2 | block_light:4 | sky_light:4`
 /// - `word1`: `texture_layer_id:16 | flags:16`
 /// - `word2`: `r:8 | g:8 | b:8 | spare:8`
+///
+/// Atlas contract (must stay in lockstep with [`crate::atlas`]):
+/// - row-major grid of `16x16`-texel tiles (`ATLAS_TILE_SIZE = 16u`);
+/// - `texture_layer_id` selects tile `layer % cols`, `layer / cols`; layers
+///   outside the atlas grid fall back to tile `0` (missing-texture tile);
+/// - `uv_corner` (`0..=3`) selects the face corners in `bol-mesh`'s
+///   `face_corners` order: `0` = bottom-left `(0,0)`, `1` = bottom-right
+///   `(1,0)`, `2` = top-right `(1,1)`, `3` = top-left `(0,1)`. The UV is
+///   interpolated across the face and quantized to a texel center so nearest
+///   sampling never bleeds into adjacent atlas tiles.
 pub const CHUNK_SHADER_SOURCE: &str = r#"
+const ATLAS_TILE_SIZE: u32 = 16u;
+
 struct CameraUniform {
     view_proj: mat4x4<f32>,
 };
@@ -72,6 +84,8 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) tint: vec3<f32>,
     @location(1) light: f32,
+    @location(2) tile_uv: vec2<f32>,
+    @location(3) @interpolate(flat) tile_index: u32,
 };
 
 fn ao_factor(ao_level: u32) -> f32 {
@@ -84,6 +98,7 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let y = f32((model.word0 >> 5u) & 0x1Fu);
     let z = f32((model.word0 >> 10u) & 0x1Fu);
     let ao = (model.word0 >> 18u) & 0x03u;
+    let uv_corner = (model.word0 >> 20u) & 0x03u;
     let block_light = f32((model.word0 >> 22u) & 0x0Fu);
     let sky_light = f32((model.word0 >> 26u) & 0x0Fu);
 
@@ -92,17 +107,38 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let b = f32((model.word2 >> 16u) & 0xFFu) / 255.0;
 
     let world_pos = vec3<f32>(x, y, z);
+    // bol-mesh face corner order: 0=BL, 1=BR, 2=TR, 3=TL.
+    let corner_u = select(0.0, 1.0, uv_corner == 1u || uv_corner == 2u);
+    let corner_v = select(0.0, 1.0, uv_corner >= 2u);
 
     var out: VertexOutput;
     out.clip_position = camera.view_proj * vec4<f32>(world_pos, 1.0);
     out.tint = vec3<f32>(r, g, b);
     out.light = ao_factor(ao) * max(block_light, sky_light) / 15.0;
+    out.tile_uv = vec2<f32>(corner_u, corner_v);
+    out.tile_index = model.word1 & 0xFFFFu;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let sampled = textureSample(atlas_texture, atlas_sampler, vec2<f32>(0.5, 0.5));
+    let dims = textureDimensions(atlas_texture);
+    let cols = max(dims.x / ATLAS_TILE_SIZE, 1u);
+    let rows = max(dims.y / ATLAS_TILE_SIZE, 1u);
+    let tile_count = cols * rows;
+    let tile = select(in.tile_index, 0u, in.tile_index >= tile_count);
+    let col = tile % cols;
+    let row = tile / cols;
+    let origin = vec2<f32>(f32(col * ATLAS_TILE_SIZE), f32(row * ATLAS_TILE_SIZE));
+
+    // Quantize to the selected texel center inside this tile so nearest
+    // sampling cannot bleed into a neighboring atlas tile at face edges.
+    let clamped_uv = clamp(in.tile_uv, vec2<f32>(0.0), vec2<f32>(0.999));
+    let texel = floor(clamped_uv * f32(ATLAS_TILE_SIZE));
+    let atlas_dims = vec2<f32>(f32(dims.x), f32(dims.y));
+    let atlas_uv = (origin + texel + 0.5) / atlas_dims;
+
+    let sampled = textureSample(atlas_texture, atlas_sampler, atlas_uv);
     let lit = sampled.rgb * in.tint * max(in.light, 0.05);
     return vec4<f32>(lit, sampled.a);
 }

@@ -24,11 +24,23 @@ fn has_display_server() -> bool {
 }
 
 fn smoke_quad() -> MeshBuffer {
-    let v = |x: u8, y: u8| {
-        PackedChunkVertex::pack(x, y, 8, Face::South, 3, 0, 15, 15, 0, 0, [255, 255, 255])
+    let v = |x: u8, y: u8, uv_corner: u8| {
+        PackedChunkVertex::pack(
+            x,
+            y,
+            8,
+            Face::South,
+            3,
+            uv_corner,
+            15,
+            15,
+            bol_render::atlas::TILE_STONE,
+            0,
+            [255, 255, 255],
+        )
     };
     MeshBuffer {
-        vertices: vec![v(4, 4), v(12, 4), v(12, 12), v(4, 12)],
+        vertices: vec![v(4, 4, 0), v(12, 4, 1), v(12, 12, 2), v(4, 12, 3)],
         indices: vec![0, 1, 2, 2, 3, 0],
     }
 }

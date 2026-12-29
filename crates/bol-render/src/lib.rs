@@ -10,6 +10,7 @@
 //! exposes it, so the same policy stays correct on a host where Vulkan *is*
 //! the hardware path.
 
+pub mod atlas;
 pub mod camera;
 pub mod device;
 pub mod mesh_upload;
