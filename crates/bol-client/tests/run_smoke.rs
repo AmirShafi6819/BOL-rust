@@ -83,4 +83,97 @@ fn client_binary_help_and_bad_args_need_no_window() {
         bad_stderr.contains("--frames requires a frame count"),
         "expected usage error, got:\n{bad_stderr}"
     );
+
+    let missing_pack = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .arg("--pack-dir")
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(!missing_pack.status.success());
+    let pack_stderr = String::from_utf8_lossy(&missing_pack.stderr);
+    assert!(
+        pack_stderr.contains("--pack-dir requires a directory"),
+        "expected --pack-dir usage error, got:\n{pack_stderr}"
+    );
+}
+
+struct TempPackDir {
+    root: std::path::PathBuf,
+}
+
+impl TempPackDir {
+    fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "bol-client-pack-smoke-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("textures")).expect("create temp pack dir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        std::fs::write(self.root.join(rel), bytes).expect("write temp pack file");
+    }
+}
+
+impl Drop for TempPackDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn client_pack_dir_option_loads_pack_and_reports_errors() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    // A valid pack with an empty texture map loads and falls back all 10
+    // catalog tiles to clean-room procedural tiles.
+    let valid = TempPackDir::new("valid");
+    valid.write("textures/terrain_texture.json", br#"{"texture_data":{}}"#);
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-dir"])
+        .arg(&valid.root)
+        .args(["--frames", "2"])
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bol-client --pack-dir failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("pack atlas from "),
+        "expected pack atlas log in stdout, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
+        "expected pack/fallback tile counts, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("rendered 2 frame(s)"),
+        "expected frame summary, got:\n{stdout}"
+    );
+
+    // A malformed terrain_texture.json aborts with a clear asset-pack error.
+    let invalid = TempPackDir::new("invalid");
+    invalid.write("textures/terrain_texture.json", b"{broken json");
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-dir"])
+        .arg(&invalid.root)
+        .args(["--frames", "1"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(!output.status.success(), "malformed pack must fail the run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("asset pack error:"),
+        "expected clear asset pack error on stderr, got:\n{stderr}"
+    );
 }

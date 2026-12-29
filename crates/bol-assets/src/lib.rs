@@ -6,12 +6,19 @@
 
 pub mod fallback;
 pub mod manifest;
+pub mod pack_atlas;
 pub mod pack_stack;
+pub mod png;
 pub mod terrain;
 
 pub use fallback::{FALLBACK_TILE_SIZE, RgbaTile, generate_fallback_tile, missing_texture_tile};
 pub use manifest::{PackHeader, PackManifest, PackModule};
+pub use pack_atlas::{
+    PACK_ATLAS_BLOCK_ALIASES, PACK_ATLAS_HEIGHT, PACK_ATLAS_WIDTH, PackAtlas, PackAtlasFallback,
+    build_pack_atlas_from_dir,
+};
 pub use pack_stack::{PackLayer, PackStack, normalize_relative_asset_path};
+pub use png::{MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImage, decode_png};
 pub use terrain::{FlipbookEntry, TerrainTextureAtlasMap, parse_blocks_sound_map};
 
 use std::fmt;
@@ -28,6 +35,10 @@ pub enum AssetError {
     UnsafePath(String),
     /// Unsupported or invalid pack manifest structure.
     InvalidManifest(&'static str),
+    /// Malformed, unsupported, or oversized PNG texture.
+    Png(String),
+    /// Filesystem I/O or pack-root validation error.
+    Io(String),
 }
 
 impl fmt::Display for AssetError {
@@ -36,6 +47,8 @@ impl fmt::Display for AssetError {
             Self::Json(msg) => write!(f, "asset JSON error: {msg}"),
             Self::UnsafePath(p) => write!(f, "unsafe asset path rejected: {p}"),
             Self::InvalidManifest(msg) => write!(f, "invalid pack manifest: {msg}"),
+            Self::Png(msg) => write!(f, "PNG texture error: {msg}"),
+            Self::Io(msg) => write!(f, "asset I/O error: {msg}"),
         }
     }
 }
