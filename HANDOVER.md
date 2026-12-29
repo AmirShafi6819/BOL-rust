@@ -1,7 +1,7 @@
 # HANDOVER — Wave 23: Per-Quad Back-to-Front Translucent Sorting (`IMPL-026`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave23-translucent-triangle-sort` (from `main@4d8d2a6`; PR TBD, unmerged)
+**Branch / PR:** `feat/wave23-translucent-triangle-sort` (from `main@4d8d2a6`; PR #44, unmerged; CI green)
 **Scope:** `bol-render` now sorts translucent geometry not only across subchunk buckets (`IMPL-018`) but also **within each translucent subchunk mesh**: each quad's six indices are ordered farthest-first by squared camera distance to its world-space centroid, with a deterministic original-quad tie-break, and uploaded to a per-mesh dynamic `Uint32` index buffer before draw. Opaque and cutout static buffers, `MaterialPass::ALL` draw order, alpha blend/discard/depth semantics, and `Renderer::translucent_draw_order()` bucket semantics are unchanged. Malformed translucent index lists are rejected at upload with a typed error while preserving the previously uploaded scene. No new dependencies and no `unsafe`.
 
 ## 1. What was implemented
@@ -178,5 +178,5 @@ DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo run -q -p bol-client -- --frames 5      ->
 
 ## 10. Git state
 
-- Branch `feat/wave23-translucent-triangle-sort` created from `main@4d8d2a6` (`main == origin/main` at branch start); task changes are uncommitted until the next step stages only task files, commits, pushes, and opens an unmerged PR against `main`.
+- Branch `feat/wave23-translucent-triangle-sort` created from `main@4d8d2a6` (`main == origin/main` at branch start); implementation commit `c3d12bb` pushed, PR #44 opened against `main` (unmerged), CI green (`build` + both `check` jobs). Docs PR-number update is a follow-up commit on the same branch.
 - Do not touch `main` or other agents' branches; check `git status`/`gh pr list` before pushing, watch CI, and leave the PR unmerged per project workflow.
