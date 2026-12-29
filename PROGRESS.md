@@ -279,3 +279,27 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy `-D warnings`; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 28, bol-assets 29, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
+
+## 2026-12-29 — Wave 20 start: IMPL-023 manifest-driven pack metadata (`feat/wave20-pack-manifest`)
+
+- Base: `main@4d8d2a6` (Wave 19 / PR #34 merged; `main == origin/main`).
+- Planned steps:
+  1. `bol-assets::manifest`: `PackManifest::parse_bytes` bounded UTF-8/size wrapper + test.
+  2. `bol-assets::pack_stack`: optional `manifest: Option<PackManifest>` on `PackLayer`; load/validate `manifest.json` (bounded, traversal-safe) in `from_dir` / archive constructors; `from_archive` returns `Result<Self>`; reject malformed/non-resource-pack manifests; `manifest()` accessor; tests (dir/archive/absent/malformed/non-resource/bad-uuid/unsupported-version/symlink escape/metadata-only).
+  3. `bol-client::app`: log parsed manifest metadata per layer; `run_smoke` valid-manifest + malformed-manifest scenarios.
+  4. Gates + docs sync (`IMPL-023`, `IMPL-006` remaining, parity `SYS-09`, `EV-035`, `UNK-012`, handover, progress) + commit/PR/merge.
+
+### IMPL-023 Step 1–2 done (disk persisted)
+- `manifest.rs`: `PackManifest::parse_bytes` (size cap + UTF-8) and assertions in existing manifest test.
+- `pack_stack.rs`: `PackLayer.manifest: Option<PackManifest>`, `manifest()` accessor, `from_dir`/`from_archive` load+validate optional root `manifest.json` (bounded 256 KiB, canonical containment, rejects non-resource packs), `from_archive` now returns `Result<Self>`; 5 new tests (dir present/absent, invalid variants, archive, metadata-only, symlink manifest escape) — `bol-assets` lib **34 passed** (was 29).
+- Next: Step 3 `bol-client` manifest logging + run_smoke scenarios.
+
+### IMPL-023 Step 3 done (disk persisted)
+- `bol-client/src/app.rs`: after each `pack layer N` log, logs `bol-client: pack layer N manifest: "name" version=x.y.z (format_version=F, uuid=..., resources=true)` when the layer has a parsed manifest; added `format_layer_manifest` helper + unit test (`bol-client` lib 25 -> 26).
+- `bol-client/tests/run_smoke.rs`: valid `--pack-dir` now includes `manifest.json` (asserts entry count 2 and manifest log), malformed manifest and non-resource manifest scenarios fail with clear `asset pack error:` stderr; `--pack-file` archive includes manifest and asserts manifest log (integration 3 passed, 29 total with lib).
+- Next: full workspace gates.
+
+### IMPL-023 complete (pre-commit)
+- Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 29 [26 lib + 3 integration], bol-assets 34, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
+- Docs synced: task-registry IMPL-023 + IMPL-006 remaining + IMPL-022 merged PR #34; parity SYS-08/SYS-09; evidence EV-035; UNK-012 counts; HANDOVER next task IMPL-024 (cutout-aware tile mipmaps in bol-render::atlas).
+- Next: commit, push, PR, checks, merge; then IMPL-024 on fresh branch.

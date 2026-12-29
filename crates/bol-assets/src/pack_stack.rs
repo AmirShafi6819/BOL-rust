@@ -1,4 +1,5 @@
-//! Path-traversal-safe layered resource-pack resolver (`IMPL-009`, `IMPL-020`).
+//! Path-traversal-safe layered resource-pack resolver (`IMPL-009`, `IMPL-020`,
+//! `IMPL-023`).
 //!
 //! A [`PackStack`] is an ordered list of [`PackLayer`]s, index `0` highest
 //! priority. Layers can be:
@@ -9,6 +10,13 @@
 //!   [`PackLayer::from_archive_bytes`] / [`PackLayer::from_archive_file`],
 //!   parsed by [`crate::archive::PackArchive`]).
 //!
+//! Directory and archive layers additionally load an optional root
+//! `manifest.json` (bounded to
+//! [`crate::manifest::MAX_MANIFEST_JSON_BYTES`], traversal-safe) into
+//! [`PackLayer::manifest`]. A missing manifest is allowed for simple packs;
+//! a present manifest must parse and declare a `"resources"` module, otherwise
+//! layer construction fails.
+//!
 //! [`PackStack::read`] / [`PackStack::read_bounded`] resolve a relative asset
 //! path to the bytes from the highest-priority layer providing it.
 
@@ -18,6 +26,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::archive::PackArchive;
+use crate::manifest::{MAX_MANIFEST_JSON_BYTES, PackManifest};
 use crate::{AssetError, Result};
 
 /// Maximum number of files indexed in one directory-backed pack layer.
@@ -81,6 +90,7 @@ pub struct PackLayer {
     /// Pack display name.
     pub name: String,
     source: LayerSource,
+    manifest: Option<PackManifest>,
 }
 
 impl PackLayer {
@@ -106,6 +116,7 @@ impl PackLayer {
         Ok(Self {
             name: name.into(),
             source: LayerSource::MetadataOnly { files },
+            manifest: None,
         })
     }
 
@@ -116,11 +127,17 @@ impl PackLayer {
     /// containment so symlinks escaping the pack root return
     /// [`AssetError::UnsafePath`].
     ///
+    /// If the root contains `manifest.json`, it is loaded bounded to
+    /// [`MAX_MANIFEST_JSON_BYTES`] and validated as a resource-pack manifest
+    /// (see [`PackLayer::manifest`]); absent manifests are allowed.
+    ///
     /// # Errors
     ///
     /// Returns [`AssetError::Io`] if the directory cannot be accessed/read or
     /// is not a directory, exceeds the file-index cap, and
-    /// [`AssetError::UnsafePath`] for non-UTF-8 or unsafe file names.
+    /// [`AssetError::UnsafePath`] for non-UTF-8 or unsafe file names (or a
+    /// `manifest.json` escaping the pack root), plus manifest parse/validation
+    /// errors for a present `manifest.json`.
     pub fn from_dir(name: impl Into<String>, pack_dir: &Path) -> Result<Self> {
         let root = std::fs::canonicalize(pack_dir).map_err(|e| {
             AssetError::Io(format!(
@@ -139,31 +156,44 @@ impl PackLayer {
         }
         let mut files = HashSet::new();
         index_directory(&root, Path::new(""), &mut files)?;
-        Ok(Self {
+        Self {
             name: name.into(),
             source: LayerSource::Directory { root, files },
-        })
+            manifest: None,
+        }
+        .with_loaded_manifest()
     }
 
     /// Creates an in-memory layer from an already parsed archive.
-    #[must_use]
-    pub fn from_archive(name: impl Into<String>, archive: PackArchive) -> Self {
+    ///
+    /// The archive's root `manifest.json`, if present, is loaded and validated
+    /// like [`PackLayer::from_dir`].
+    ///
+    /// # Errors
+    ///
+    /// Returns manifest parse/validation errors for a present `manifest.json`
+    /// and [`AssetError::Io`] if the manifest exceeds
+    /// [`MAX_MANIFEST_JSON_BYTES`].
+    pub fn from_archive(name: impl Into<String>, archive: PackArchive) -> Result<Self> {
         Self {
             name: name.into(),
             source: LayerSource::Memory {
                 files: archive.into_entries(),
             },
+            manifest: None,
         }
+        .with_loaded_manifest()
     }
 
     /// Parses an in-memory `.mcpack`/`.zip` byte slice and wraps it as a layer.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`PackArchive::parse`].
+    /// Returns the same errors as [`PackArchive::parse`] plus the manifest
+    /// errors documented on [`PackLayer::from_archive`].
     pub fn from_archive_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self> {
         let archive = PackArchive::parse(bytes)?;
-        Ok(Self::from_archive(name, archive))
+        Self::from_archive(name, archive)
     }
 
     /// Reads and parses a `.mcpack`/`.zip` file from disk into an in-memory
@@ -171,10 +201,36 @@ impl PackLayer {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`PackArchive::from_file`].
+    /// Returns the same errors as [`PackArchive::from_file`] plus the manifest
+    /// errors documented on [`PackLayer::from_archive`].
     pub fn from_archive_file(name: impl Into<String>, path: &Path) -> Result<Self> {
         let archive = PackArchive::from_file(path)?;
-        Ok(Self::from_archive(name, archive))
+        Self::from_archive(name, archive)
+    }
+
+    /// Parsed root `manifest.json` metadata, if this layer provides one.
+    ///
+    /// Metadata-only layers ([`PackLayer::from_entries`]) always return `None`.
+    #[must_use]
+    pub fn manifest(&self) -> Option<&PackManifest> {
+        self.manifest.as_ref()
+    }
+
+    fn with_loaded_manifest(mut self) -> Result<Self> {
+        let manifest = match self.read_bounded("manifest.json", MAX_MANIFEST_JSON_BYTES)? {
+            Some(bytes) => {
+                let manifest = PackManifest::parse_bytes(&bytes)?;
+                if !manifest.is_resource_pack() {
+                    return Err(AssetError::InvalidManifest(
+                        "manifest.json has no \"resources\" module",
+                    ));
+                }
+                Some(manifest)
+            }
+            None => None,
+        };
+        self.manifest = manifest;
+        Ok(self)
     }
 
     /// Returns `true` if this layer provides the normalized asset path.
@@ -647,5 +703,174 @@ mod tests {
             PackLayer::from_dir("missing", &dir.root.join("nope")).unwrap_err(),
             AssetError::Io(_)
         ));
+    }
+
+    const VALID_MANIFEST: &[u8] = br#"{
+        "format_version": 2,
+        "header": {
+            "name": "Stack Test Pack",
+            "description": "fixture",
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "version": [1, 2, 3]
+        },
+        "modules": [{
+            "type": "resources",
+            "uuid": "22222222-2222-2222-2222-222222222222",
+            "version": [1, 2, 3]
+        }]
+    }"#;
+
+    #[test]
+    fn directory_layer_loads_optional_manifest() {
+        let with_manifest = TempDir::new("manifest-present");
+        with_manifest.write("manifest.json", VALID_MANIFEST);
+        with_manifest.write("textures/blocks/stone.png", b"png");
+        let layer = PackLayer::from_dir("manifest-pack", &with_manifest.root).unwrap();
+        let manifest = layer.manifest().expect("manifest.json must be parsed");
+        assert_eq!(
+            manifest,
+            &PackManifest::parse_bytes(VALID_MANIFEST).unwrap()
+        );
+        assert_eq!(manifest.header.name, "Stack Test Pack");
+        assert_eq!(manifest.header.version, [1, 2, 3]);
+        assert_eq!(manifest.header.uuid, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(manifest.format_version, 2);
+        assert!(manifest.is_resource_pack());
+        assert_eq!(layer.entry_count(), 2);
+
+        let without_manifest = TempDir::new("manifest-absent");
+        without_manifest.write("textures/blocks/stone.png", b"png");
+        let layer = PackLayer::from_dir("plain-pack", &without_manifest.root).unwrap();
+        assert!(layer.manifest().is_none());
+        assert_eq!(layer.entry_count(), 1);
+    }
+
+    #[test]
+    fn directory_layer_rejects_invalid_manifests() {
+        let malformed = TempDir::new("manifest-malformed");
+        malformed.write("manifest.json", b"{broken json");
+        let err = PackLayer::from_dir("malformed", &malformed.root).unwrap_err();
+        assert!(matches!(err, AssetError::Json(_)), "got {err:?}");
+
+        let no_resources = TempDir::new("manifest-data-only");
+        no_resources.write(
+            "manifest.json",
+            br#"{
+                "format_version": 2,
+                "header": {
+                    "name": "Data Only",
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "version": [1, 0, 0]
+                },
+                "modules": [{
+                    "type": "data",
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                    "version": [1, 0, 0]
+                }]
+            }"#,
+        );
+        let err = PackLayer::from_dir("data-only", &no_resources.root).unwrap_err();
+        assert!(
+            matches!(err, AssetError::InvalidManifest(msg) if msg.contains("resources")),
+            "got {err:?}"
+        );
+
+        let bad_uuid = TempDir::new("manifest-bad-uuid");
+        bad_uuid.write(
+            "manifest.json",
+            br#"{
+                "format_version": 2,
+                "header": { "name": "Bad UUID", "uuid": "nope", "version": [1, 0, 0] },
+                "modules": [{
+                    "type": "resources",
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                    "version": [1, 0, 0]
+                }]
+            }"#,
+        );
+        let err = PackLayer::from_dir("bad-uuid", &bad_uuid.root).unwrap_err();
+        assert!(matches!(err, AssetError::InvalidManifest(_)), "got {err:?}");
+
+        let bad_version = TempDir::new("manifest-bad-version");
+        bad_version.write(
+            "manifest.json",
+            br#"{
+                "format_version": 3,
+                "header": {
+                    "name": "Bad Version",
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "version": [1, 0, 0]
+                },
+                "modules": [{
+                    "type": "resources",
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                    "version": [1, 0, 0]
+                }]
+            }"#,
+        );
+        let err = PackLayer::from_dir("bad-version", &bad_version.root).unwrap_err();
+        assert!(matches!(err, AssetError::InvalidManifest(_)), "got {err:?}");
+
+        let non_utf8 = TempDir::new("manifest-non-utf8");
+        non_utf8.write("manifest.json", &[0xFF, 0xFE, 0xFD]);
+        let err = PackLayer::from_dir("non-utf8", &non_utf8.root).unwrap_err();
+        assert!(matches!(err, AssetError::InvalidManifest(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn archive_layer_loads_manifest_and_rejects_invalid() {
+        let zip = store_zip(&[
+            ("manifest.json", VALID_MANIFEST),
+            ("textures/blocks/stone.png", b"archive-stone"),
+        ]);
+        let layer = PackLayer::from_archive_bytes("manifest-mcpack", &zip).unwrap();
+        let manifest = layer.manifest().expect("archive manifest parsed");
+        assert_eq!(manifest.header.name, "Stack Test Pack");
+        assert_eq!(layer.entry_count(), 2);
+
+        let plain = store_zip(&[("textures/blocks/stone.png", b"archive-stone")]);
+        let layer = PackLayer::from_archive_bytes("plain-mcpack", &plain).unwrap();
+        assert!(layer.manifest().is_none());
+
+        let malformed = store_zip(&[("manifest.json", b"not json")]);
+        let err = PackLayer::from_archive_bytes("bad-mcpack", &malformed).unwrap_err();
+        assert!(matches!(err, AssetError::Json(_)), "got {err:?}");
+
+        let non_resource = store_zip(&[(
+            "manifest.json",
+            br#"{
+                "format_version": 2,
+                "header": {
+                    "name": "No Resources",
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "version": [1, 0, 0]
+                },
+                "modules": []
+            }"#,
+        )]);
+        let err = PackLayer::from_archive_bytes("no-resources", &non_resource).unwrap_err();
+        assert!(matches!(err, AssetError::InvalidManifest(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn metadata_only_layer_has_no_manifest() {
+        let layer = PackLayer::from_entries("meta", ["manifest.json"]).unwrap();
+        assert!(layer.manifest().is_none());
+        assert_eq!(layer.entry_count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_layer_rejects_symlink_manifest_escape() {
+        let pack = TempDir::new("symlink-manifest-pack");
+        let outside = TempDir::new("symlink-manifest-outside");
+        outside.write("outside-manifest.json", VALID_MANIFEST);
+        std::os::unix::fs::symlink(
+            outside.root.join("outside-manifest.json"),
+            pack.root.join("manifest.json"),
+        )
+        .expect("create symlink");
+        let err = PackLayer::from_dir("escape-manifest", &pack.root).unwrap_err();
+        assert!(matches!(err, AssetError::UnsafePath(_)), "got {err:?}");
     }
 }
