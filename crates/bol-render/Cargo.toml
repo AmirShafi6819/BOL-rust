@@ -17,6 +17,9 @@ wgpu = "31"
 # driver) used to bridge those into bol-render's synchronous API, so this does
 # not pull in an async runtime in the ADR-0002 sense.
 pollster = "1"
+# winit's ApplicationHandler event-loop pattern (0.30+) is synchronous: no
+# tokio/async-std involved, so this is also ADR-0002-compliant.
+winit = "0.30"
 
 [lints]
 workspace = true
