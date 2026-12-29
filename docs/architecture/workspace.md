@@ -6,7 +6,9 @@ Higher layers may depend on lower layers; cycles, upward edges, and
 dependencies missing from `tools/layers.json` are forbidden in CI. The table
 below reflects the current registry (`tools/layers.json`); `IMPL-012`
 registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
-`bol-render` (`L4`) -> `bol-assets` (`L0`).
+`bol-render` (`L4`) -> `bol-assets` (`L0`); `IMPL-014` added `bol-client`
+(`L5`, allowed deps `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`,
+`bol-core`).
 
 | Layer | Crate | Allowed workspace dependencies |
 | :--- | :--- | :--- |
@@ -21,9 +23,11 @@ registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 | 3 | `bol-mesh` | `bol-world` |
 | 3 | `bol-cli` | `bol-core`, `bol-raknet` |
 | 4 | `bol-render` | `bol-core`, `bol-mesh`, `bol-assets` |
+| 5 | `bol-client` | `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core` |
 
 Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
-(future platform layers), `bol-client` (application layer above `bol-render`).
+(future platform layers). `bol-client` is the application layer above
+`bol-render` (persistent main-thread winit run loop + camera input, `IMPL-014`).
 
 ## Headless vs Platform Separation
 
@@ -35,8 +39,9 @@ Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
 - **Layer 4 (`bol-render`):** the GPU/windowing platform crate (`wgpu 31` +
   `winit 0.30`), isolated so changes in protocol/world/physics never recompile
   `wgpu`/`winit`.
-- **`bol-client` (planned):** will depend on `bol-render`, world/game state,
-  and session/networking to host the persistent main-thread run loop.
+- **Layer 5 (`bol-client`):** depends on `bol-render`, `bol-mesh`,
+  `bol-world` (plus future game/session/networking state) to host the
+  persistent main-thread winit run loop.
 
 ## Low-RAM Build Strategy
 
