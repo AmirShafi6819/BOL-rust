@@ -210,3 +210,16 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 36 lib + 8 integration = 44; bol-client 25; bol-assets 15); check_layers (15); check_public_tree; hardware GL `bol-client --frames 5` smoke unchanged (27 buckets, drew 18/27, 9 culled).
 - Docs synced: task-registry `IMPL-018` + `IMPL-006` remaining, parity `SYS-08`, evidence `EV-030`, UNK-012 counts, `HANDOVER.md` (next: `IMPL-019` neighbor-aware 3x1x3 demo grid meshing).
 - Next: commit, push, PR, checks, merge; then start `IMPL-019` on a fresh branch.
+
+## 2026-12-29 — Wave 15 merged; starting IMPL-019 (neighbor-aware demo grid meshing)
+
+- PR #28 merged into `main`; `main == origin/main`.
+- Branch `feat/wave16-neighbor-meshing` created for `IMPL-019`: build `3x1x3` `PalettedStorage` grid in `bol-client::demo_scene`, call `mesh_subchunk` with horizontal `SubChunkNeighbors` so shared boundary faces between adjacent demo subchunks are culled; keep `build_demo_mesh()` isolated; deterministic quad-count tests (center -384, edges -288, corners -192); docs sync.
+
+## 2026-12-29 — IMPL-019 implementation complete (pre-commit)
+
+- `bol-client/src/demo_scene.rs`: `build_demo_scene()` now builds a `3x1x3` grid of `PalettedStorage` (`build_demo_grid_storages`) and meshes each cell via `mesh_subchunk(center, neighbors, resolve_block)` with real horizontal `SubChunkNeighbors` (north=-Z, south=+Z, west=-X, east=+X; up/down None); hidden shared-border faces between adjacent solid demo cells culled; `build_demo_mesh()` kept isolated; same 9 origins/order and 27 non-empty GPU buckets.
+- Tests: +2 (`demo_scene_culls_cross_subchunk_boundary_faces` exact per-cell opaque reductions 384/288/192, cutout/translucent unchanged, total -2304 quads; `demo_scene_is_deterministic`), updated grid test no longer expects identical cell meshes. `bol-client` unit 24 + integration 3 = 27.
+- Gates PASS: fmt --check; workspace clippy -D warnings; full workspace tests (after one transient `run_smoke` invalid-pack stderr flake which passed alone and 3x full rerun; see HANDOVER); check_layers; check_public_tree; hardware GL `bol-client --frames 5` exit 0 with 27 buckets/9 subchunks.
+- Docs synced: task-registry `IMPL-019` + `IMPL-006`, parity `SYS-08`, evidence `EV-031`, UNK-012 counts, HANDOVER (next: `IMPL-020` tile-safe atlas mipmaps).
+- Next: commit, push, PR, checks, merge; then start `IMPL-020`.

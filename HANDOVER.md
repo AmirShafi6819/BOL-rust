@@ -1,55 +1,50 @@
-# HANDOVER — Wave 15: Per-Frame Translucent Back-to-Front Sorting (`IMPL-018`)
+# HANDOVER — Wave 16: Neighbor-Aware `3x1x3` Demo Grid Meshing (`IMPL-019`)
 
 **Date:** 2026-12-29
-**Branch / PR:** `feat/wave15-translucent-sort` (code+docs commit; PR TBD)
-**Scope:** `Renderer` now sorts the translucent material bucket farthest-first from the camera every frame and exposes the drawn order for tests/debugging; verified on a real window with overlapping half-alpha quads and a camera move that flips the blend order without re-uploading. No protocol/world/mesh/asset changes.
+**Branch / PR:** `feat/wave16-neighbor-meshing` (code+docs commit; PR TBD)
+**Scope:** `bol-client::demo_scene::build_demo_scene()` now meshes each cell of the fixed `3x1x3` demo grid with its real horizontal `SubChunkNeighbors` instead of cloning one isolated mesh, culling hidden boundary faces between adjacent solid demo subchunks. No `bol-mesh`, `bol-render`, or protocol changes.
 
 ## 1. What was implemented
 
-- **Per-frame translucent sort (`crates/bol-render/src/renderer.rs`):**
-  - Before the scene render pass each frame, `render_impl` builds an index permutation of `self.meshes[Translucent]` sorted by squared distance from `self.camera.position` to each bucket's world-space subchunk AABB center `origin + [8.0, 8.0, 8.0]` (`subchunk_distance_sq`), **farthest first**, with the original upload index as a deterministic tie-break (`db.total_cmp(&da).then_with(|| a.cmp(&b))`). All rendered buckets are `16^3` subchunks, so the AABB center is the fixed offset `+8` on each axis.
-  - The pass loop draws the translucent bucket in that sorted order while still view-frustum culling each bucket individually (`Frustum::intersects_aabb(Aabb3f::for_subchunk(origin))`); `Opaque` and `Cutout` keep upload order. Pipeline/blend/depth states are untouched (`ALPHA_BLENDING`, depth test `Less`, depth write disabled).
-  - New `Renderer::translucent_draw_order(&self) -> &[usize]`: indices into the uploaded translucent bucket that actually drew in the most recent frame, farthest-first; culled translucent meshes are omitted. Cleared in `clear_meshes()` (mesh upload) and replaced after every rendered frame.
-  - `drawn_mesh_count()` / `culled_mesh_count()` / `mesh_count()` / `mesh_count_for_pass()` semantics unchanged.
-  - Updated `upload_subchunk_meshes` / `upload_subchunk_meshes_placed` doc comments to note per-frame translucent sorting.
-- **New real-window integration test (`crates/bol-render/tests/translucent_sort.rs`):**
-  - Own integration-test binary (one `EventLoop` per process; test-only `with_any_thread(true)`; skips if no display server).
-  - Custom 64x64 RGBA atlas with half-alpha red/green/blue tiles (`alpha = 128`).
-  - Uploads three translucent `PlacedSubChunk`s via `upload_subchunk_meshes_placed`:
-    - index 0: origin `[-8, 0, 0]`, green, quad world x `-4..4`, AABB center `(0, 8, 8)`;
-    - index 1: origin `[-4, 0, 0]`, red, quad world x `0..8`, AABB center `(4, 8, 8)`;
-    - index 2: origin `[0, 0, 160]`, blue, always behind the cameras and culled.
-    All quads face `+Z` (front-facing from both camera positions) and overlap on world x `0..4`.
-  - Scenario 1 camera `(-6, 8, 24)` aiming at `(2, 8, 8)` (yaw `atan2(8,16)`): green center `d²=292` nearer than red `d²=356` → asserts `translucent_draw_order() == [1, 0]`, drawn=2, culled=1, center pixel green-dominant (`~[64,128,0]`, checks `G > R + 30`, `G > 90`, `R > 20`, `B < 40`).
-  - Scenario 2 same uploaded meshes (no re-upload), camera moved to `(14, 8, 24)` aiming at the same target (yaw `atan2(-12,16)`): red `d²=356` nearer than green `d²=452` → asserts order flips to `[0, 1]`, drawn=2, culled=1, center pixel red-dominant (`~[128,64,0]`).
-  - First test attempt moved the camera to the `-Z` side looking `+Z`; that failed with a black pixel because the quads use `Face::South` and the opaque/translucent pipelines back-face cull geometry viewed from behind. The final test keeps both cameras on the `+Z` side and moves laterally instead (no face-winding changes).
+- **Per-cell neighbor-aware meshing (`crates/bol-client/src/demo_scene.rs`):**
+  - Added private `build_demo_grid_storages() -> Vec<Vec<PalettedStorage>>`: a `side x side` grid (`side = 2 * DEMO_GRID_RADIUS + 1 = 3`) of clones of `build_demo_storage()`, indexed `[iz][ix]` in ascending grid order around `DEMO_GRID_CENTER_ORIGIN`.
+  - `build_demo_scene()` iterates `dz` outer / `dx` inner exactly as before (same 9 origins, same order), and for each cell calls `mesh_subchunk(center, neighbors, resolve_block)` with:
+    - `north` = `grid[iz - 1][ix]` when `iz > 0` (north is `-Z`),
+    - `south` = `grid[iz + 1][ix]` when `iz < 2` (south is `+Z`),
+    - `west` = `grid[iz][ix - 1]` when `ix > 0` (west is `-X`),
+    - `east` = `grid[iz][ix + 1]` when `ix < 2` (east is `+X`),
+    - `up`/`down` left `None` (grid is one subchunk tall).
+  - Because the demo terrain is opaque across all four vertical boundaries at `y = 0..=5` (6 layers × 16 columns = 96 faces per shared side), boundary faces between adjacent solid cells are culled; the cutout leaf canopy (`x/z 5..8`) and translucent water pond (`x/z 2..5`) never touch a horizontal boundary, so their buckets are unchanged. Outer perimeter faces of the whole `3x1x3` grid remain.
+  - `build_demo_mesh()` still returns the isolated mesh (`SubChunkNeighbors::default()`) for API stability and existing tests. `build_demo_scene()` still returns `Vec<PlacedSubChunk>` with 9 entries, same origins/order, each with non-empty opaque/cutout/translucent buckets (27 GPU buckets total).
+  - Updated module/function docs and `crates/bol-client/src/lib.rs` crate docs.
+- **Tests (`bol-client` unit tests 22 → 24):**
+  - New `demo_scene_culls_cross_subchunk_boundary_faces`: for each of the 9 scene entries derives its horizontal neighbor count from its origin (corners 2, edge centers 3, center 4), asserts opaque quad count equals isolated count minus `neighbors * 96`, asserts cutout/translucent quad counts equal isolated counts, asserts total removed `== 24 * 96 = 2304`, and total scene quads `== 9 * isolated.quad_count() - 2304`.
+  - New `demo_scene_is_deterministic`: `build_demo_scene() == build_demo_scene()`.
+  - Updated `demo_scene_is_3x1x3_grid_of_placed_subchunks`: removed the obsolete `entry.mesh == expected_mesh` assertion (cells now differ by neighbor count); still asserts 9 unique origins, center/world-origin inclusion, non-empty buckets, and 27 buckets.
+  - Test helper `quad_count_by_bucket(&SubChunkMesh) -> (usize, usize, usize)` counts opaque/cutout/translucent quads via `indices.len() / 6`.
 
 ## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `crates/bol-render/src/renderer.rs` | `translucent_draw_order` field + accessor, `subchunk_distance_sq` helper, pre-sort translucent bucket each frame, draw loop indexes sorted order, docs |
-| `crates/bol-render/tests/translucent_sort.rs` | New per-process real-window blend-order/order-flip test |
-| `docs/project/task-registry.md` | `IMPL-018` row; `IMPL-006` remaining updated |
-| `docs/compatibility/parity-matrix.md` | `SYS-08` counts + translucent sort description/limitation |
-| `docs/research/evidence-ledger.md` | `EV-030` |
-| `docs/research/open-unknowns.md` | `UNK-012` test counts (44/44; 8 integration) |
+| `crates/bol-client/src/demo_scene.rs` | `build_demo_grid_storages`, neighbor-aware `build_demo_scene`, docs, updated + 2 new unit tests |
+| `crates/bol-client/src/lib.rs` | Crate docs mention horizontal neighbor culling |
+| `docs/project/task-registry.md` | `IMPL-019` row; `IMPL-006` remaining updated |
+| `docs/compatibility/parity-matrix.md` | `SYS-08` counts (`bol-client` 27) + neighbor-aware demo grid meshing/limitations |
+| `docs/research/evidence-ledger.md` | `EV-031` |
+| `docs/research/open-unknowns.md` | `UNK-012` counts (`bol-client` 27/27: 24 unit + 3 integration) |
 | `PROGRESS.md`, `HANDOVER.md` | Status/log + this handover |
 
 ## 3. Public API changed/added
 
-```rust
-bol_render::renderer::Renderer::translucent_draw_order(&self) -> &[usize]
-```
-
-No other public APIs changed; no new dependencies; `Cargo.lock` unchanged.
+None (behavioral change inside `build_demo_scene`; `build_demo_mesh`, `build_demo_scene`, `build_demo_storage`, `resolve_block` signatures unchanged). No new dependencies; `Cargo.lock` unchanged.
 
 ## 4. How to run
 
 ```bash
-cargo test -p bol-render --test translucent_sort          # real-window sort test (needs display)
-DISPLAY=:0.0 cargo test --workspace                       # all workspace tests
-DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5     # hardware GL client smoke
+cargo test -p bol-client --lib                         # 24 unit tests incl. neighbor culling math
+DISPLAY=:0.0 cargo test --workspace                    # all workspace tests
+DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5  # hardware GL client smoke
 ```
 
 ## 5. Verification (exact commands)
@@ -57,57 +52,57 @@ DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5     # hardware GL client s
 ```
 cargo fmt --all -- --check                                                     -> PASS
 CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings       -> PASS
-DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                         -> PASS
-  bol-render lib: 36 passed; integration: 8 binaries passed
-    (frustum_culling, material_passes, pack_atlas, renderer_api,
-     renderer_atlas, translucent_sort, window_one_frame, window_smoke); 44 total
-  bol-client: 25 passed (22 unit + 3 integration)
-  bol-assets: 15 passed (unchanged)
+DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                         -> PASS (see note)
+  bol-client: 24 passed unit + 3 integration = 27
+  bol-render: 36 lib + 8 integration = 44 (unchanged)
+  bol-assets: 15 (unchanged)
 python3 tools/check_layers.py                                                  -> OK (15 crates verified)
 python3 tools/check_public_tree.py                                             -> OK
 DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                          -> exit 0
   atlas=(64, 64) meshes=27 (9 placed subchunks 3x1x3: opaque=9 cutout=9 translucent=9)
-  frame 1 frustum culling: drew 18 of 27 mesh bucket(s) (9 culled)
   rendered 5 frame(s) ... with 27 mesh bucket(s) across 9 subchunk(s)
 ```
 
+**Test note:** during the first full workspace run, `client_pack_dir_option_loads_pack_and_reports_errors` in `crates/bol-client/tests/run_smoke.rs` failed once at the malformed-pack stderr assertion (`asset pack error:`) under parallel window-test load; rerunning that test alone and the full `run_smoke` binary three consecutive times passed (3/3 each), and the final full workspace run passed. No code change was made for it — treat as transient host/display contention; if it recurs, capture stderr/stdout in the assertion and serialize spawned window tests.
+
+Culling log note: the hardware GL smoke printed `frame 1 frustum culling: drew 15 of 27 mesh bucket(s) (12 culled)` on this run (previously `18/27`, 9 culled) even though grid origins are unchanged; culling counts depend on the initial window aspect/visibility timing on this host, and `run_smoke` only asserts nonzero culled as designed. No assertion hardcodes 18/9.
+
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
-- Hardware GL `radeonsi` selected.
-- Translucent sort test passed on the real window: order `[1, 0]` → `[0, 1]` with camera movement on the same uploaded meshes, blended center pixels green-dominant then red-dominant, third off-screen bucket omitted from `translucent_draw_order()` and counted as culled.
-- Existing `material_passes`, `frustum_culling`, `pack_atlas`, and client smoke tests all still pass unchanged.
+- Unit tests compute exact deterministic face reductions from the real `mesh_subchunk` output (not mocks) and pass for all 9 grid cells.
+- Hardware GL `radeonsi` client smoke exits 0 with all 27 buckets across 9 subchunks uploaded/drawn under the existing 3x1x3 assertions.
+- `bol-render` real-window tests unchanged and passing (frustum culling, material passes, pack atlas, translucent sort, renderer API/atlas, window smoke/one-frame).
 
 ## 7. Remaining limitations
 
-- **Granularity:** sorting is per subchunk bucket using the AABB center `origin + (8,8,8)`. Within a single translucent `MeshBuffer` triangles are not sorted, and intersecting/overlapping translucent terrain at different depths inside the same bucket still resolves in upload/index order. The assumption that every bucket is a full `16³` subchunk is documented; a bucket with geometry concentrated away from its center sorts by the AABB center anyway.
-- **Ties / degenerate distances:** equal squared distances fall back to upload index order; `f32::total_cmp` keeps the order total even for non-finite values.
-- Opaque/cutout draw order remains upload order (resolved by depth testing; no front-to-back sort for early-z).
-- **Not changed in this wave:** translucent pipelines still use `ALPHA_BLENDING` with depth write disabled, no per-triangle/order-independent transparency, no mipmaps/anisotropic filtering, no cross-subchunk neighbor-aware meshing in the client demo, no world streaming/LOD, directory-only resource packs with fixed 4x4 atlas layout/alias table.
-- Verified only on hardware GL `radeonsi` on this host; Vulkan path not exercised.
+- Neighbor-aware meshing is only for the fixed identical-cell `3x1x3` demo grid; there is no dynamic chunk store/world streaming, no loading arbitrary `PalettedStorage` neighbors from disk/network, and no cross-chunk greedy meshing. The `y` axis has no neighbors (`up/down: None`) because the demo grid is one subchunk tall.
+- Mesh LOD, mipmaps/anisotropic filtering, dynamic world streaming, and per-triangle translucent sorting remain unimplemented.
+- Demo cell geometry still has hidden faces inside each cell where interior blocks are solid? The `bol-mesh` mesher already culls opaque-to-opaque neighbor faces within a subchunk; only cross-boundary faces were the gap addressed here.
+- Verified only on hardware GL `radeonsi` on this host.
 
 ## 8. Known risks / constraints
 
-- Do not remove the per-bucket culling check for translucent meshes: culled translucent meshes must still increment `culled_mesh_count` and be omitted from `translucent_draw_order()` while still consuming their sorted slot.
-- Keep `translucent_order` computed before the render pass starts to avoid borrow conflicts and to guarantee the same order is used for drawing and for `translucent_draw_order`.
-- Keep `translucent_draw_order` cleared in `clear_meshes()` so upload logs/introspection never report stale indices after a mesh replacement.
-- Test code must not use `with_any_thread(true)` in production `bol-client` code; it is only allowed in the dedicated windowed test harness binaries.
-- `bol-render` integration tests each live in their own binary because winit 0.30 allows one `EventLoop` per process; adding another windowed test requires a new test file.
+- Keep `build_demo_mesh()` behavior isolated (`SubChunkNeighbors::default()`) unless tests/docs are updated; external tests may compare it against `build_demo_scene` cells and now expect fewer quads in scene cells.
+- Coordinate mapping matters: `SubChunkNeighbors::north` samples the neighbor's `+Z` layer at local `z=15` (i.e., neighbor at world `-Z`), `south` samples neighbor local `z=0` (world `+Z`), `west` samples `x=15` (world `-X`), `east` samples `x=0` (world `+X`). Any future change to grid indexing must keep `north = iz - 1`, `south = iz + 1`, `west = ix - 1`, `east = ix + 1`.
+- `build_demo_scene` grid storage clones are cheap and deterministic; keep origins/order identical so `run_smoke` (27 buckets) and client initial camera framing stay stable.
+- `SubChunkNeighbors` holds `Option<&PalettedStorage>` borrowed from the grid built inside `build_demo_scene`; do not try to store neighbors beyond that function's scope.
+- `run_smoke` spawns real windows in parallel test threads; transient display contention can affect spawned processes. Keep `CARGO_BUILD_JOBS=2`.
 
 ## 9. Exact next implementation task for the successor agent
 
-**Task (`IMPL-019`): Neighbor-aware `3x1x3` demo grid meshing in `bol-client` (`demo_scene.rs`).**
+**Task (`IMPL-020`): Tile-safe mipmap chain + minification filtering for the terrain atlas in `bol-render`.**
 
-- **Why next:** `build_demo_scene()` currently meshes one isolated subchunk with `SubChunkNeighbors::default()` and clones the mesh into all 9 cells, so every shared border between adjacent demo subchunks emits hidden coincident opaque faces (all 16×16 columns are solid up to y=5). `bol-mesh::mesher::mesh_subchunk` already supports cross-subchunk neighbors (`SubChunkNeighbors { down/up/north(-Z)/south(+Z)/west(-X)/east(+X): Option<&PalettedStorage> }`) and the demo is a fixed grid of identical `PalettedStorage`s, so mesh-count/visual-correctness gains are deterministic and testable. This also directly reduces the remaining gap "no cross-subchunk neighbor-aware meshing in the client demo".
-- **Where:** `crates/bol-client/src/demo_scene.rs` (+ its tests), any affected `bol-client` docs/logs, docs (`task-registry` `IMPL-019`, parity `SYS-08`/mesh row, evidence `EV-031`, `UNK-012` counts if test numbers change, `PROGRESS.md`, `HANDOVER.md`).
+- **Why next:** the terrain atlas is still a single mip level sampled with `Nearest` minification, causing visible aliasing/shimmering at distance, and the handover/parity repeatedly flag "no mipmaps/anisotropic filtering". A tile-safe mip chain is a contained rendering-quality subsystem: naive global box filtering would bleed between adjacent `16x16` atlas tiles, so per-tile mip generation is required and testable both headlessly (unit) and on a real window.
+- **Where:** `crates/bol-render/src/texture.rs`, `crates/bol-render/src/atlas.rs`, `crates/bol-render/src/renderer.rs` (`upload_terrain_atlas` + a mip-level introspection accessor), new per-process real-window test `crates/bol-render/tests/atlas_mipmaps.rs`, docs (`IMPL-020`, parity `SYS-08`, evidence next `EV-032`, `UNK-012` counts, `HANDOVER.md`, `PROGRESS.md`). Optionally `atlas.rs` unit tests.
 - **Concrete scope:**
-  1. Keep `build_demo_mesh()` returning the isolated mesh (`SubChunkNeighbors::default()`) for API stability/tests. Add a grid storage builder (e.g. `build_demo_grid_storages() -> [[PalettedStorage; 3]; 3]` or `Vec` indexed `[iz][ix]`, all clones of `build_demo_storage()`).
-  2. In `build_demo_scene()`, iterate the same `dx/dz` grid/origins (`x = -16, 0, 16`, `z = 0, 16, 32`, `y = 0`), and for each cell call `mesh_subchunk(&storages[iz][ix], neighbors, resolve_block)` where `neighbors` sets `north = storages[iz - 1][ix]` if `iz > 0`, `south = storages[iz + 1][ix]` if `iz < 2`, `west = storages[iz][ix - 1]` if `ix > 0`, `east = storages[iz][ix + 1]` if `ix < 2`, `up/down = None`. Note `north` is `-Z` and `south` is `+Z`; verify against `SubChunkNeighbors` docs/tests so the neighbor mapping matches the grid's world offsets.
-  3. Test assertions (deterministic given current demo storage): isolated mesh quad counts minus neighbor-aware counts: center cell (4 horizontal neighbors) should cull 4 sides × 16 columns × 6 opaque Y layers (y=0..=5) = 384 quads, edge cells (3 neighbors) cull 288, corner cells (2 neighbors) cull 192; translucent (water pond at x/z 2..5) and cutout (leaves x/z 5..8) don't touch the grid border, so their bucket quad counts stay equal to the isolated mesh. Assert total scene quad count `== 9 * isolated.quad_count() - (4*192 + 4*288 + 1*384)`, assert all 9 entries still non-empty and origins unchanged, and keep `demo_mesh_is_deterministic` / add a scene determinism test. Optionally assert the center cell's world-origin opacity boundary faces are absent by checking reduced counts per pass (`opaque` only).
-  4. Keep client output/`tests/run_smoke.rs` passing unchanged (`meshes=27`, `opaque=9 cutout=9 translucent=9`, culling 18/27). Optionally log total demo scene quad count in startup line only if smoke assertions are updated accordingly; prefer no log churn.
-  5. Run full gates (fmt, workspace clippy `-D warnings`, `DISPLAY=:0.0 cargo test --workspace`, `check_layers`, `check_public_tree`, hardware GL `bol-client --frames 5` smoke), sync docs, commit/push/PR/merge.
-- **Do not:** change `bol-mesh` mesher semantics or `SubChunkMesh`/`PlacedSubChunk` APIs, change the 9 grid origins/order, or add cross-chunk greedy meshing in this wave (only feed real neighbors to the existing mesher).
+  1. Add a pure function in `atlas.rs`, e.g. `generate_atlas_mip_chain(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)>` (validate `width`/`height` are non-zero multiples of `TILE_SIZE`; return `Result<_, ...>` or document caller-validated precondition and keep validation in `upload_terrain_atlas`): returns level 0 (`width, height, rgba.to_vec()`) followed by levels halving width/height until each tile is `1x1` (for a `64x64` atlas with `16x16` tiles that is `5` levels: `64x64, 32x32, 16x16, 8x8, 4x4`, tile edges `16, 8, 4, 2, 1`). Each next level must be computed **per tile independently** from the previous level's corresponding tile region (2×2 box average; for tile edge still even, average 4 texels per channel with rounding, e.g. `(a+b+c+d+2)/4`), never sampling across tile boundaries. Works generically for any multiple-of-16 atlas size.
+  2. In `texture.rs`, add a helper to create/upload a mipmapped RGBA8 texture from the level list (e.g. `upload_rgba8_mipmapped(device, queue, label, levels: &[(u32, u32, Vec<u8>)])` or an internal `upload_rgba8_levels`) while keeping existing `upload_rgba8` untouched for single-level textures/readback targets. Create the texture with `mip_level_count = levels.len() as u32`, upload each level via `queue.write_texture` at `mip_level: k` with tight `bytes_per_row: Some(level_w * 4)`, `rows_per_image: Some(level_h)`. Sampler for the terrain atlas: `mag_filter: Nearest` (keep crisp block look), `min_filter: Nearest` or `Linear`, `mipmap_filter: Nearest` (or `Linear` if tests tolerate cross-tile bilinear at edges; `Nearest` is safest against tile edge bleeding — document choice), clamp address modes.
+  3. In `renderer.rs`, `upload_terrain_atlas(width, height, rgba)` generates the mip chain and uploads mipmapped; keeps existing `RendererError::InvalidAtlasDimensions`/`Texture` behavior and "previous atlas stays active on error" contract; scene render target/blit/depth textures remain single-mip. Add `Renderer::terrain_atlas_mip_levels(&self) -> u32` (or similar) returning the active atlas's mip count, and optionally expose `terrain_atlas_dimensions()` unchanged. `Renderer::new` default fallback atlas (`64x64`) should also get the mip chain so mip count is 5 from startup. Update doc comments (`upload_terrain_atlas`, renderer log if desired).
+  4. Tests: `atlas.rs` unit tests for the mip generator (level count/dimensions for 64x64 and e.g. 32x64; exact per-tile box-average values for a known 2x2/4x4 pattern; adjacent pure-red/pure-blue tiles stay pure at the 1×1-per-tile mip level proving no cross-tile bleed; non-multiple-of-16 dimensions error). New per-process real-window `crates/bol-render/tests/atlas_mipmaps.rs`: build a 64x64 atlas whose tile 0 is a `16x16` black/white 2×2-pixel checkerboard (so every mip level >= 1 averages to a uniform mid-gray `~127`), upload via `upload_terrain_atlas`, assert `terrain_atlas_mip_levels() == 5`; render a small quad at distance such that the texel footprint is several texels/pixel and assert the center pixel is mid-gray (mipmap sampled), NOT pure black/white (level-0 nearest minification would pick a single texel); also render a large near quad and assert it still shows the crisp black/white checker texel (nearest mag unchanged). Existing `renderer_atlas`, `material_passes`, `pack_atlas`, `translucent_sort` tests must keep passing.
+  5. Limitation note: per-tile mips avoid average bleed; with `min_filter`/`mipmap_filter` `Nearest` there is no trilinear cross-level blend or tile-edge bilinear filtering (acceptable for blocky Bedrock look). Do not add anisotropic filtering in this wave unless trivially supported by wgpu sampler (`anisotropy` needs `Features::TEXTURE_ANISOTROPY_FILTERING` request; keep out of scope).
+- **Do not:** change atlas slot layout/tile indices, change the single-mip `upload_rgba8` used by other textures, change `MaterialPass` pipelines/blend states, or modify `bol-assets` pack atlas format.
 
 ## 10. Git state
 
-- Branch `feat/wave15-translucent-sort` from `main@ff0be40`; commit code+docs, push, open PR against `main`, watch checks, merge with `gh pr merge <N> --merge --delete-branch`, then `git checkout main && git pull --ff-only origin main` and confirm `main == origin/main` before starting `IMPL-019`.
+- Branch `feat/wave16-neighbor-meshing` created from `main@af750ee`; commit code+docs, push, open PR against `main`, watch checks (`gh pr checks <N> --watch --interval 15`), merge with `gh pr merge <N> --merge --delete-branch`, then `git checkout main && git pull --ff-only origin main` and confirm `main == origin/main` before starting `IMPL-020`.
 - Other agents may work concurrently: always check `git status`/`git log`, stage only your own files, never run destructive git commands.

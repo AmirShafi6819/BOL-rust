@@ -11,8 +11,10 @@
 //! (`BlockRenderLayer::Translucent`), so all three material passes are
 //! exercised. [`build_demo_scene`] places that clean-room subchunk in a
 //! `3x1x3` world grid at `16`-block spacing for world-space rendering and
-//! view-frustum culling. No proprietary assets or hand-authored quads are
-//! involved.
+//! view-frustum culling; each grid cell is meshed with its real horizontal
+//! [`SubChunkNeighbors`] so shared boundary faces hidden between adjacent
+//! subchunks are culled (`IMPL-019`). No proprietary assets or hand-authored
+//! quads are involved.
 
 use bol_mesh::mesher::{
     BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
@@ -156,6 +158,14 @@ pub fn build_demo_mesh() -> SubChunkMesh {
     mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve_block)
 }
 
+/// Builds the `3x1x3` horizontal grid of demo subchunk storages used to mesh
+/// [`build_demo_scene`], indexed `[iz][ix]` in ascending world Z/X (`-1, 0,
+/// +1` grid steps around [`DEMO_GRID_CENTER_ORIGIN`]).
+fn build_demo_grid_storages() -> Vec<Vec<PalettedStorage>> {
+    let side = (DEMO_GRID_RADIUS * 2 + 1) as usize;
+    vec![vec![build_demo_storage(); side]; side]
+}
+
 /// Builds the world-placed demo scene: a `3x1x3` horizontal grid of the
 /// clean-room demo subchunk, spaced `16` blocks apart, centered on
 /// [`DEMO_GRID_CENTER_ORIGIN`] (the subchunk containing the client's initial
@@ -165,24 +175,36 @@ pub fn build_demo_mesh() -> SubChunkMesh {
 /// the grid spans `48` blocks along X and Z and includes the original
 /// world-origin subchunk at `(0, 0, 0)`. The three subchunks at `z = 32..48`
 /// lie behind the initial camera and are expected to be view-frustum culled.
-/// Each entry carries the same deterministic subchunk geometry at its own
-/// world-space origin, ready for
+///
+/// Each grid cell is meshed with [`mesh_subchunk`] and its real horizontal
+/// [`SubChunkNeighbors`] (`west`/`east`/`north`/`south` when the adjacent cell
+/// exists in the `3x1x3` grid; no vertical neighbors because the grid is one
+/// subchunk tall). Because the demo terrain is solid across every horizontal
+/// boundary, this culls the hidden boundary faces between adjacent subchunks
+/// while keeping outer perimeter faces. Each entry is ready for
 /// [`bol_render::renderer::Renderer::upload_subchunk_meshes_placed`].
 #[must_use]
 pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
-    let mesh = build_demo_mesh();
-    let mut scene = Vec::new();
-    for dz in -DEMO_GRID_RADIUS..=DEMO_GRID_RADIUS {
-        for dx in -DEMO_GRID_RADIUS..=DEMO_GRID_RADIUS {
+    let side = (DEMO_GRID_RADIUS * 2 + 1) as usize;
+    let grid = build_demo_grid_storages();
+    let mut scene = Vec::with_capacity(side * side);
+    for (iz, dz) in (-DEMO_GRID_RADIUS..=DEMO_GRID_RADIUS).enumerate() {
+        for (ix, dx) in (-DEMO_GRID_RADIUS..=DEMO_GRID_RADIUS).enumerate() {
+            let center = &grid[iz][ix];
+            let neighbors = SubChunkNeighbors {
+                north: iz.checked_sub(1).map(|north| &grid[north][ix]),
+                south: grid.get(iz + 1).map(|row| &row[ix]),
+                west: ix.checked_sub(1).map(|west| &grid[iz][west]),
+                east: grid[iz].get(ix + 1),
+                ..SubChunkNeighbors::default()
+            };
+            let mesh = mesh_subchunk(center, neighbors, resolve_block);
             let origin = [
                 DEMO_GRID_CENTER_ORIGIN[0] + dx as f32 * SUBCHUNK_SIZE,
                 DEMO_GRID_CENTER_ORIGIN[1],
                 DEMO_GRID_CENTER_ORIGIN[2] + dz as f32 * SUBCHUNK_SIZE,
             ];
-            scene.push(PlacedSubChunk {
-                origin,
-                mesh: mesh.clone(),
-            });
+            scene.push(PlacedSubChunk { origin, mesh });
         }
     }
     scene
@@ -321,7 +343,6 @@ mod tests {
         assert_eq!(side, 3);
         assert_eq!(scene.len(), side * side);
 
-        let expected_mesh = build_demo_mesh();
         let mut origins: Vec<[f32; 3]> = scene.iter().map(|entry| entry.origin).collect();
         origins.sort_by(|a, b| a.partial_cmp(b).expect("finite origins"));
         origins.dedup();
@@ -351,7 +372,6 @@ mod tests {
         );
         assert!(scene.iter().any(|entry| entry.origin == [0.0, 0.0, 0.0]));
         for entry in &scene {
-            assert_eq!(entry.mesh, expected_mesh);
             assert!(!entry.mesh.opaque.vertices.is_empty());
             assert!(!entry.mesh.cutout.vertices.is_empty());
             assert!(!entry.mesh.translucent.vertices.is_empty());
@@ -371,6 +391,58 @@ mod tests {
             })
             .sum();
         assert_eq!(buckets, 27);
+    }
+
+    fn quad_count_by_bucket(mesh: &SubChunkMesh) -> (usize, usize, usize) {
+        let quads = |buffer: &bol_mesh::mesher::MeshBuffer| buffer.indices.len() / 6;
+        (
+            quads(&mesh.opaque),
+            quads(&mesh.cutout),
+            quads(&mesh.translucent),
+        )
+    }
+
+    #[test]
+    fn demo_scene_culls_cross_subchunk_boundary_faces() {
+        // Current demo terrain is opaque across all four vertical boundaries
+        // at y = 0..=5 (6 layers x 16 columns = 96 faces per shared side).
+        // The water pond and leaf canopy never touch a horizontal boundary, so
+        // only the opaque bucket shrinks; cutout/translucent stay unchanged.
+        const FACES_PER_SIDE: usize = 6 * 16;
+        let isolated = build_demo_mesh();
+        let (opaque_iso, cutout_iso, translucent_iso) = quad_count_by_bucket(&isolated);
+        assert!(opaque_iso > 0 && cutout_iso > 0 && translucent_iso > 0);
+
+        let scene = build_demo_scene();
+        assert_eq!(scene.len(), 9);
+        let mut total_scene_quads = 0usize;
+        let mut total_removed = 0usize;
+        for entry in &scene {
+            // Number of horizontal neighbors present in the 3x1x3 grid:
+            // corners have 2, edge centers 3, the center cell 4.
+            let has_neighbor_x = |x: f32| x == 0.0;
+            let has_neighbor_z = |z: f32| z != 0.0 && z != 32.0;
+            let horizontal_neighbors = 2
+                + usize::from(has_neighbor_x(entry.origin[0]))
+                + usize::from(has_neighbor_z(entry.origin[2]));
+            let (opaque, cutout, translucent) = quad_count_by_bucket(&entry.mesh);
+            let expected_removed = horizontal_neighbors * FACES_PER_SIDE;
+            assert_eq!(opaque, opaque_iso - expected_removed);
+            assert_eq!(cutout, cutout_iso);
+            assert_eq!(translucent, translucent_iso);
+            total_removed += expected_removed;
+            total_scene_quads += opaque + cutout + translucent;
+        }
+        // 4 corners x 2 sides + 4 edges x 3 sides + 1 center x 4 sides = 24
+        // culled boundary sides x 96 faces = 2304 removed quads.
+        assert_eq!(total_removed, 24 * FACES_PER_SIDE);
+        assert_eq!(total_scene_quads, 9 * isolated.quad_count() - total_removed);
+        assert_eq!(total_scene_quads, 9 * isolated.quad_count() - 2304);
+    }
+
+    #[test]
+    fn demo_scene_is_deterministic() {
+        assert_eq!(build_demo_scene(), build_demo_scene());
     }
 
     #[test]
