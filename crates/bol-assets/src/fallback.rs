@@ -1,0 +1,101 @@
+//! Built-in clean-room procedural `16x16` RGBA fallback tiles used when no
+//! user-supplied Bedrock resource pack is configured (`ADR-0007`).
+
+/// Standard fallback tile width and height in pixels.
+pub const FALLBACK_TILE_SIZE: usize = 16;
+
+/// `16x16` RGBA8 pixel buffer (`1024` bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaTile {
+    /// Row-major RGBA8 pixels (`16 * 16 * 4` bytes).
+    pub pixels: Vec<u8>,
+}
+
+impl RgbaTile {
+    /// Creates a solid-color tile.
+    #[must_use]
+    pub fn solid(rgba: [u8; 4]) -> Self {
+        let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
+        for _ in 0..(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE) {
+            pixels.extend_from_slice(&rgba);
+        }
+        Self { pixels }
+    }
+
+    /// Reads the RGBA pixel at `(x, y)`.
+    #[must_use]
+    pub fn pixel(&self, x: usize, y: usize) -> Option<[u8; 4]> {
+        if x >= FALLBACK_TILE_SIZE || y >= FALLBACK_TILE_SIZE {
+            return None;
+        }
+        let off = (y * FALLBACK_TILE_SIZE + x) * 4;
+        Some([
+            self.pixels[off],
+            self.pixels[off + 1],
+            self.pixels[off + 2],
+            self.pixels[off + 3],
+        ])
+    }
+}
+
+/// Generates the classic clean-room magenta/black checkerboard missing-texture tile.
+#[must_use]
+pub fn missing_texture_tile() -> RgbaTile {
+    let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
+    for y in 0..FALLBACK_TILE_SIZE {
+        for x in 0..FALLBACK_TILE_SIZE {
+            let magenta = ((x / 8) ^ (y / 8)) == 0;
+            let color = if magenta {
+                [0xF8, 0x00, 0xF8, 0xFF]
+            } else {
+                [0x10, 0x10, 0x10, 0xFF]
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    RgbaTile { pixels }
+}
+
+/// Generates a deterministic, subtly textured clean-room placeholder tile for a
+/// block identifier (e.g. `"minecraft:stone"`, `"minecraft:grass_block"`).
+#[must_use]
+pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
+    let base: [u8; 4] = match block_id {
+        "minecraft:stone" | "minecraft:cobblestone" => [0x7D, 0x7D, 0x7D, 0xFF],
+        "minecraft:dirt" => [0x86, 0x60, 0x43, 0xFF],
+        "minecraft:grass_block" => [0x5B, 0x9A, 0x3D, 0xFF],
+        "minecraft:oak_planks" | "minecraft:pale_oak_planks" => [0xB4, 0x93, 0x5E, 0xFF],
+        "minecraft:water" => [0x2C, 0x6E, 0xC8, 0xCC],
+        "minecraft:sand" => [0xDB, 0xCF, 0x9E, 0xFF],
+        "minecraft:bedrock" => [0x45, 0x45, 0x45, 0xFF],
+        _ => return missing_texture_tile(),
+    };
+    let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
+    for y in 0..FALLBACK_TILE_SIZE {
+        for x in 0..FALLBACK_TILE_SIZE {
+            // Subtle deterministic bevel/grain pattern (zero proprietary art).
+            let edge = x == 0 || y == 0 || x == 15 || y == 15;
+            let grain = (((x * 37) ^ (y * 17)) & 0x07) as i16 - 4;
+            let delta = if edge { -12 } else { grain * 2 };
+            let adj = |c: u8| (i16::from(c) + delta).clamp(0, 255) as u8;
+            pixels.extend_from_slice(&[adj(base[0]), adj(base[1]), adj(base[2]), base[3]]);
+        }
+    }
+    RgbaTile { pixels }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_tiles_have_exact_size_and_checker_pattern() {
+        let miss = missing_texture_tile();
+        assert_eq!(miss.pixels.len(), 1024);
+        assert_eq!(miss.pixel(0, 0), Some([0xF8, 0x00, 0xF8, 0xFF]));
+        assert_eq!(miss.pixel(8, 0), Some([0x10, 0x10, 0x10, 0xFF]));
+        let stone = generate_fallback_tile("minecraft:stone");
+        assert_eq!(stone.pixels.len(), 1024);
+        assert_ne!(stone.pixel(0, 0), stone.pixel(7, 7));
+    }
+}

@@ -62,6 +62,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bol-assets"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bol-auth"
 version = "0.1.0"
 dependencies = [
@@ -76,12 +84,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "bol-cli"
+version = "0.1.0"
+dependencies = [
+ "bol-core",
+ "bol-raknet",
+]
+
+[[package]]
 name = "bol-codec"
 version = "0.1.0"
 
 [[package]]
 name = "bol-core"
 version = "0.1.0"
+
+[[package]]
+name = "bol-mesh"
+version = "0.1.0"
+dependencies = [
+ "bol-world",
+]
 
 [[package]]
 name = "bol-nbt"

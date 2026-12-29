@@ -39,6 +39,18 @@
     "bol-session": {
       "layer": 2,
       "allowed_deps": ["bol-core", "bol-codec", "bol-raknet", "bol-protocol", "bol-auth"]
+    },
+    "bol-assets": {
+      "layer": 0,
+      "allowed_deps": []
+    },
+    "bol-mesh": {
+      "layer": 3,
+      "allowed_deps": ["bol-world"]
+    },
+    "bol-cli": {
+      "layer": 3,
+      "allowed_deps": ["bol-core", "bol-raknet"]
     }
   }
 }

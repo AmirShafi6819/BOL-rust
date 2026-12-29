@@ -1,0 +1,19 @@
+[package]
+name = "bol-cli"
+description = "Headless Linux CLI diagnostic and RakNet server ping probe for BOL-rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bol-cli"
+path = "src/main.rs"
+
+[dependencies]
+bol-core = { path = "../bol-core" }
+bol-raknet = { path = "../bol-raknet" }
+
+[lints]
+workspace = true

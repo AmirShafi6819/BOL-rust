@@ -33,8 +33,13 @@ impl RewindBuffer {
         }
     }
 
-    /// Records a newly simulated prediction frame.
+    /// Records a newly simulated prediction frame (ignores duplicate/non-monotonic ticks).
     pub fn record(&mut self, frame: HistoryFrame) {
+        if let Some(last) = self.frames.back()
+            && frame.tick <= last.tick
+        {
+            return;
+        }
         if self.frames.len() >= self.max_ticks {
             self.frames.pop_front();
         }

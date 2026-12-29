@@ -39,7 +39,7 @@ pub enum MiningOutcome {
 /// Computes Bedrock mining duration in 20-TPS ticks.
 #[must_use]
 pub fn compute_mining_ticks(ctx: MiningContext) -> MiningOutcome {
-    if ctx.hardness < 0.0 {
+    if !ctx.hardness.is_finite() || !ctx.tool_speed.is_finite() || ctx.hardness < 0.0 {
         return MiningOutcome::Unbreakable;
     }
     if ctx.hardness == 0.0 {

@@ -1,0 +1,15 @@
+[package]
+name = "bol-assets"
+description = "Clean-room Bedrock resource-pack metadata parsers, layered pack resolver, and procedural 16x16 fallback textures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
