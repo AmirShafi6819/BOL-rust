@@ -1,5 +1,5 @@
 //! Bedrock `Data3D` record codec (`0x2B`): 512-byte heightmap followed by 24
-//! paletted 3D biome sections (`IMPL-024`).
+//! paletted 3D biome sections (`IMPL-027`).
 //!
 //! Every structural decision below is verified against pinned in-source
 //! references, not guessed:
