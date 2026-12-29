@@ -182,6 +182,28 @@ impl WorldStore<StdFiles> {
     }
 }
 
+/// Bridges [`WorldStore`] into the raw record access chunk assembly needs
+/// (`IMPL-021`), so [`crate::chunk::load_chunk`]/[`crate::chunk::store_chunk`]
+/// work directly against a real LevelDB world.
+impl<F: Files> crate::chunk::ChunkRecordStore for WorldStore<F> {
+    fn get_record(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, crate::chunk::ChunkRecordError> {
+        self.get(key)
+            .map_err(|e| crate::chunk::ChunkRecordError(e.to_string()))
+    }
+
+    fn put_record(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), crate::chunk::ChunkRecordError> {
+        self.put(key, value)
+            .map_err(|e| crate::chunk::ChunkRecordError(e.to_string()))
+    }
+}
+
 impl WorldStore<MemFiles> {
     /// Opens a fresh in-memory database (tests only).
     pub fn open_in_memory() -> Result<Self, StorageError> {
@@ -332,6 +354,71 @@ mod tests {
             reopened.get(b"level_name").unwrap(),
             Some(b"My BOL World".to_vec())
         );
+        reopened.close(true).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end `IMPL-021` persistence: a full typed chunk column (version
+    /// `41`, `Data3D` with 24 biome sections, two SubChunks) is stored,
+    /// flushed, closed, reopened from disk, and reloaded byte-faithfully.
+    #[test]
+    fn full_chunk_column_roundtrips_on_disk() {
+        use crate::chunk::{self, CHUNK_VERSION_1_21_40, ChunkColumn};
+        use crate::data3d::{BIOME_SECTION_COUNT, BiomeSection, Data3D};
+        use crate::subchunk::{PaletteEntry, PalettedStorage, SubChunk};
+        use bol_core::{ChunkPos, DimensionId};
+        use bol_nbt::Tag;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bol-world-chunk-column-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut column = ChunkColumn::new(
+            CHUNK_VERSION_1_21_40,
+            ChunkPos::new(12, -34),
+            DimensionId::Overworld,
+        )
+        .expect("version 41");
+        let mut data3d = Data3D {
+            heightmap: [0i16; 256],
+            sections: vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+        };
+        data3d.heightmap[0] = -64;
+        data3d.sections[23] = BiomeSection::uniform(193);
+        column.data3d = Some(data3d);
+        // Disk subchunks use persistent NBT palette entries (v8, bpb 0).
+        let mut air_entry = std::collections::BTreeMap::new();
+        air_entry.insert("name".into(), Tag::String("minecraft:air".into()));
+        air_entry.insert("version".into(), Tag::Int(18_103_703));
+        let air = SubChunk {
+            version: 8,
+            subchunk_y: None,
+            layers: vec![PalettedStorage {
+                is_runtime: false,
+                bits_per_block: 0,
+                palette: vec![PaletteEntry::Persistent(air_entry)],
+                indices: vec![0; crate::subchunk::SUBCHUNK_VOLUME],
+            }],
+        };
+        column.set_subchunk(4, air.clone()).expect("slot 4");
+        column.set_subchunk(23, air).expect("slot 23");
+
+        {
+            let mut store = WorldStore::open_on_disk(&dir, true).expect("create on-disk store");
+            chunk::store_chunk(&mut store, &column).expect("store column");
+            store.flush().unwrap();
+            store.close(true).unwrap();
+        }
+
+        let mut reopened = WorldStore::open_on_disk(&dir, false).expect("reopen on-disk store");
+        let loaded = chunk::load_chunk(&mut reopened, column.pos, column.dimension)
+            .expect("load column")
+            .expect("column must exist after store");
+        assert_eq!(loaded, column);
+        assert_eq!(loaded.biome(0, 319, 0), Some(193));
         reopened.close(true).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
