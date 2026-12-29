@@ -333,7 +333,32 @@ impl ApplicationHandler for FrameApp {
 /// without one, winit's event loop creation itself fails and this returns
 /// [`WindowRenderError::EventLoop`].
 pub fn render_one_frame(width: u32, height: u32) -> Result<CapturedFrame, WindowRenderError> {
-    let event_loop = EventLoop::new().map_err(WindowRenderError::EventLoop)?;
+    render_one_frame_with_options(width, height, false)
+}
+
+/// Same as [`render_one_frame`], but with `allow_any_thread` controlling
+/// whether the event loop may be created off the process's main thread.
+///
+/// Production callers (a real `bol-client` binary) should always pass
+/// `false` and create the window from `main()`, per winit's documented
+/// cross-platform requirement. This exists only so the test suite -- which
+/// `cargo test` always runs on worker threads, never the real main thread --
+/// can still exercise the real windowing path on Linux via the X11/Wayland
+/// `any_thread` escape hatch, which upstream winit explicitly documents as
+/// intended for exactly this use case.
+pub fn render_one_frame_with_options(
+    width: u32,
+    height: u32,
+    allow_any_thread: bool,
+) -> Result<CapturedFrame, WindowRenderError> {
+    let mut builder = EventLoop::builder();
+    if allow_any_thread {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+        EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+    }
+    let event_loop = builder.build().map_err(WindowRenderError::EventLoop)?;
     let mut app = FrameApp::new(width, height);
     event_loop
         .run_app(&mut app)
@@ -355,7 +380,10 @@ mod tests {
 
         const W: u32 = 64;
         const H: u32 = 64;
-        let frame = match render_one_frame(W, H) {
+        // cargo test runs this on a worker thread, not the process's real
+        // main thread, so the any-thread escape hatch is required here (and
+        // only here -- see render_one_frame_with_options's doc comment).
+        let frame = match render_one_frame_with_options(W, H, true) {
             Ok(f) => f,
             Err(WindowRenderError::EventLoop(e)) => {
                 eprintln!("event loop unavailable ({e}); skipping");

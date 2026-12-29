@@ -1,0 +1,154 @@
+//! WGSL shader loading and compilation validation (`IMPL-006`).
+//!
+//! `wgpu`'s own `create_shader_module` does not return a `Result` -- shader
+//! errors surface asynchronously through the device's error scope / uncaptured
+//! error callback instead. This wraps that in a synchronous, testable
+//! `Result` by pushing a validation error scope around the call.
+
+/// A WGSL shader failed to parse or validate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderCompileError(pub String);
+
+impl std::fmt::Display for ShaderCompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WGSL shader compilation failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ShaderCompileError {}
+
+/// Compiles `source` as a WGSL shader module, surfacing any validation error
+/// synchronously instead of only through `wgpu`'s uncaptured-error callback.
+///
+/// # Errors
+///
+/// Returns [`ShaderCompileError`] if `source` fails to parse or validate.
+pub fn compile_wgsl(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+) -> Result<wgpu::ShaderModule, ShaderCompileError> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let error = pollster::block_on(scope.pop());
+    match error {
+        Some(e) => Err(ShaderCompileError(e.to_string())),
+        None => Ok(module),
+    }
+}
+
+/// The chunk-terrain shader: unpacks [`bol_mesh::PackedChunkVertex`]'s 3x
+/// `u32` words (see `crates/bol-mesh/src/vertex.rs` for the authoritative bit
+/// layout this must match), applies the camera `view_proj` transform,
+/// per-vertex AO darkening, biome tint, and block/sky light, then samples the
+/// bound texture.
+///
+/// Bit layout (must stay in lockstep with `bol-mesh`'s `PackedChunkVertex::pack`):
+/// - `word0`: `x:5 | y:5 | z:5 | normal:3 | ao:2 | uv:2 | block_light:4 | sky_light:4`
+/// - `word1`: `texture_layer_id:16 | flags:16`
+/// - `word2`: `r:8 | g:8 | b:8 | spare:8`
+pub const CHUNK_SHADER_SOURCE: &str = r#"
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+};
+@group(0) @binding(0)
+var<uniform> camera: CameraUniform;
+
+@group(1) @binding(0)
+var atlas_texture: texture_2d<f32>;
+@group(1) @binding(1)
+var atlas_sampler: sampler;
+
+struct VertexInput {
+    @location(0) word0: u32,
+    @location(1) word1: u32,
+    @location(2) word2: u32,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tint: vec3<f32>,
+    @location(1) light: f32,
+};
+
+fn ao_factor(ao_level: u32) -> f32 {
+    return 0.5 + 0.5 * (f32(ao_level) / 3.0);
+}
+
+@vertex
+fn vs_main(model: VertexInput) -> VertexOutput {
+    let x = f32(model.word0 & 0x1Fu);
+    let y = f32((model.word0 >> 5u) & 0x1Fu);
+    let z = f32((model.word0 >> 10u) & 0x1Fu);
+    let ao = (model.word0 >> 18u) & 0x03u;
+    let block_light = f32((model.word0 >> 22u) & 0x0Fu);
+    let sky_light = f32((model.word0 >> 26u) & 0x0Fu);
+
+    let r = f32(model.word2 & 0xFFu) / 255.0;
+    let g = f32((model.word2 >> 8u) & 0xFFu) / 255.0;
+    let b = f32((model.word2 >> 16u) & 0xFFu) / 255.0;
+
+    let world_pos = vec3<f32>(x, y, z);
+
+    var out: VertexOutput;
+    out.clip_position = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    out.tint = vec3<f32>(r, g, b);
+    out.light = ao_factor(ao) * max(block_light, sky_light) / 15.0;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let sampled = textureSample(atlas_texture, atlas_sampler, vec2<f32>(0.5, 0.5));
+    let lit = sampled.rgb * in.tint * max(in.light, 0.05);
+    return vec4<f32>(lit, sampled.a);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_chunk_shader_compiles_without_error() {
+        let Some((device, _queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        let result = compile_wgsl(&device, "chunk shader test", CHUNK_SHADER_SOURCE);
+        assert!(result.is_ok(), "chunk shader must compile: {result:?}");
+    }
+
+    #[test]
+    fn malformed_wgsl_source_is_rejected_with_a_clear_error() {
+        let Some((device, _queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        let broken = "this is not valid WGSL at all {{{";
+        let result = compile_wgsl(&device, "broken shader test", broken);
+        assert!(result.is_err(), "malformed WGSL must be rejected");
+    }
+
+    #[test]
+    fn offscreen_triangle_shader_still_compiles_for_regression_safety() {
+        let Some((device, _queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        let source = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+        assert!(compile_wgsl(&device, "regression shader test", source).is_ok());
+    }
+}

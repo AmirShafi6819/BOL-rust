@@ -10,8 +10,14 @@
 //! exposes it, so the same policy stays correct on a host where Vulkan *is*
 //! the hardware path.
 
+pub mod camera;
 pub mod device;
+pub mod mesh_upload;
 pub mod offscreen;
+pub mod shader;
+#[cfg(test)]
+mod test_support;
+pub mod texture;
 pub mod window;
 
 /// A graphics backend/API that `wgpu` can use to talk to a device.

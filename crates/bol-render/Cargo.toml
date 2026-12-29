@@ -12,6 +12,16 @@ repository.workspace = true
 # it back when bol-render starts consuming bol-core types (e.g. for surface
 # config tied to TargetVersion).
 wgpu = "31"
+# bol-mesh's PackedChunkVertex/SubChunkMesh types are the renderer's only
+# input for chunk geometry (ADR-0004 rendering blueprint); bol-render only
+# reads them and uploads GPU buffers, it does not duplicate meshing logic.
+bol-mesh = { path = "../bol-mesh" }
+# Small, dependency-light, widely used in the wgpu ecosystem for exactly this
+# (camera/view/projection matrices); avoids hand-rolling 4x4 matrix math.
+glam = "0.30"
+# Safe POD byte-casting for uniform buffers (camera matrices) uploaded to the
+# GPU; avoids any unsafe transmutation in a crate where unsafe_code = forbid.
+bytemuck = { version = "1", features = ["derive"] }
 # wgpu 31's Instance methods (enumerate_adapters, request_adapter, request_device)
 # are async. pollster is a minimal block_on-only executor (no reactor, no I/O
 # driver) used to bridge those into bol-render's synchronous API, so this does
