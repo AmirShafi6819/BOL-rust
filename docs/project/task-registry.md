@@ -15,7 +15,7 @@ Allowed statuses:
 | `RES-006` | Rendering & Linux | `wgpu` GL+Vulkan, assets, UI, audio & low-RAM Linux stack | `AGT-RES-006` | report | `VERIFIED` | `ENV-001` | ADR-0004, ADR-0007 |
 | `RES-007` | Gameplay & Physics | Bedrock `f32` movement, `0.5625` step, Haste/Fatigue, `PlayerAuthInput` | `AGT-RES-007` | report | `VERIFIED` | `ENV-001` | `bol-core::physics` + `evidence-ledger.md` |
 | `RES-008` | Inventory & Entities | `ItemStackRequest`/`Response`, `CraftingData`, actors, combat | `AGT-RES-008` | report | `VERIFIED` | `ENV-001` | Consolidated in `system-taxonomy.md` |
-| `RES-009` | UI / Commands | Ore UI vs JSON UI, forms, commands, `§0`–`§v`, `.lang`, PUA glyphs | `AGT-RES-009` | report | `VERIFIED` | `ENV-001` | `bol-text` + ADR-0007 |
+| `RES-009` | UI & Commands | Ore UI vs JSON UI, forms, commands, `§0`–`§v`, `.lang`, PUA glyphs | `AGT-RES-009` | report | `VERIFIED` | `ENV-001` | `bol-text` + ADR-0007 |
 | `ARCH-001` | Architecture | Workspace architecture, 7 ADRs, `layers.json` & CI guards | `ORCH-00` | `arch/wave1-kb-and-workspace` | `READY_FOR_INTEGRATION` | `RES-001`..`RES-009` | `check_layers.py` & `check_public_tree.py` OK |
 | `TAX-001` | Reverse Engineering | Living recursive system taxonomy + open unknowns backlog | `ORCH-00` | `arch/wave1-kb-and-workspace` | `READY_FOR_INTEGRATION` | `RES-001`..`RES-009` | `docs/research/system-taxonomy.md` |
 | `IMPL-001` | Core Foundation | 6 headless safe-Rust crates (`core`, `codec`, `nbt`, `raknet`, `text`, `world`) | `ORCH-00` | `arch/wave1-kb-and-workspace` | `READY_FOR_INTEGRATION` | `ARCH-001` | Reviewed by `REV-001`; all fixes applied & tested |
