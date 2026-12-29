@@ -15,6 +15,7 @@ pub mod device;
 pub mod mesh_upload;
 pub mod offscreen;
 pub mod pipeline;
+pub mod renderer;
 pub mod shader;
 #[cfg(test)]
 mod test_support;
