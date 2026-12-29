@@ -25,6 +25,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 const WINDOW_WIDTH: u32 = 128;
 const WINDOW_HEIGHT: u32 = 128;
 const PACK_CYAN: [u8; 4] = [0, 220, 220, 255];
+const PACK_OVERRIDE_MAGENTA: [u8; 4] = [230, 20, 200, 255];
 
 fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
@@ -194,6 +195,10 @@ fn is_cyan(px: [u8; 4]) -> bool {
     px[0] < 60 && px[1] > 160 && px[2] > 160
 }
 
+fn is_magenta(px: [u8; 4]) -> bool {
+    px[0] > 180 && px[1] < 90 && px[2] > 150
+}
+
 fn is_sand_fallback(px: [u8; 4]) -> bool {
     // Clean-room sand tile is warm pale yellow (R >= G >= B, both high),
     // unlike the cyan pack stone texture.
@@ -284,6 +289,41 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     assert!(
         !is_cyan(sand_px),
         "sand fallback must not pick up the pack stone cyan"
+    );
+
+    // Layered stack: an override pack (stone magenta, no JSON) over the base
+    // pack (stone cyan + terrain_texture.json) must win for stone. This is the
+    // real-window proof that multi-pack priority resolution reaches the GPU.
+    let override_dir = pack_root.join("override-pack");
+    std::fs::create_dir_all(override_dir.join("textures/blocks")).expect("create override dir");
+    std::fs::write(
+        override_dir.join("textures/blocks/stone.png"),
+        encode_solid_rgba_png(16, 16, PACK_OVERRIDE_MAGENTA),
+    )
+    .expect("write override stone");
+    let stack = bol_assets::PackStack::new(vec![
+        bol_assets::PackLayer::from_dir("override", &override_dir)
+            .map_err(|e| format!("override layer failed: {e}"))?,
+        bol_assets::PackLayer::from_dir("base", pack_root)
+            .map_err(|e| format!("base layer failed: {e}"))?,
+    ]);
+    let layered = bol_assets::build_pack_atlas_from_stack(&stack)
+        .map_err(|e| format!("layered atlas build failed: {e}"))?;
+    assert_eq!(
+        layered.tile_pixel(TILE_STONE, 0, 0),
+        Some(PACK_OVERRIDE_MAGENTA)
+    );
+    renderer
+        .upload_terrain_atlas(layered.width, layered.height, &layered.rgba)
+        .map_err(|e| format!("layered atlas upload failed: {e}"))?;
+    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_STONE));
+    let frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("layered stone capture failed: {e}"))?;
+    let override_px = center_pixel(&frame);
+    assert!(
+        is_magenta(override_px),
+        "override pack stone PNG magenta must win on screen, got {override_px:?}"
     );
 
     Ok(())

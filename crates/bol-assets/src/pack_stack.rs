@@ -1,8 +1,30 @@
-//! Path-traversal-safe layered resource-pack resolver.
+//! Path-traversal-safe layered resource-pack resolver (`IMPL-009`, `IMPL-020`).
+//!
+//! A [`PackStack`] is an ordered list of [`PackLayer`]s, index `0` highest
+//! priority. Layers can be:
+//! - metadata-only entry lists ([`PackLayer::from_entries`], compatibility),
+//! - directory-backed packs ([`PackLayer::from_dir`], canonical root
+//!   confinement + symlink escape rejection at read time), or
+//! - in-memory archives ([`PackLayer::from_archive`] /
+//!   [`PackLayer::from_archive_bytes`] / [`PackLayer::from_archive_file`],
+//!   parsed by [`crate::archive::PackArchive`]).
+//!
+//! [`PackStack::read`] / [`PackStack::read_bounded`] resolve a relative asset
+//! path to the bytes from the highest-priority layer providing it.
 
-use crate::{AssetError, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+use crate::archive::PackArchive;
+use crate::{AssetError, Result};
+
+/// Maximum number of files indexed in one directory-backed pack layer.
+pub const MAX_PACK_LAYER_FILES: usize = 4096;
+/// Default per-file read cap for [`PackLayer::read`] / [`PackStack::read`]
+/// (`64 MiB`, matching the archive decompression cap).
+pub const MAX_PACK_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Validates and normalizes a relative asset path, rejecting absolute paths,
 /// backslashes, colons (Windows drive prefixes), percent-encoding, control bytes,
@@ -38,17 +60,41 @@ pub fn normalize_relative_asset_path(raw: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// One in-memory indexed pack layer (user-supplied directory or archive).
+#[derive(Debug, Clone)]
+enum LayerSource {
+    MetadataOnly {
+        files: HashSet<PathBuf>,
+    },
+    Directory {
+        root: PathBuf,
+        files: HashSet<PathBuf>,
+    },
+    Memory {
+        files: BTreeMap<PathBuf, Vec<u8>>,
+    },
+}
+
+/// One resource-pack layer (metadata-only list, user directory, or in-memory
+/// archive).
 #[derive(Debug, Clone)]
 pub struct PackLayer {
     /// Pack display name.
     pub name: String,
-    /// Normalized relative asset paths present in this layer.
-    files: HashSet<PathBuf>,
+    source: LayerSource,
 }
 
 impl PackLayer {
-    /// Creates a pack layer from an iterator of relative asset paths, validating each path.
+    /// Creates a metadata-only pack layer from an iterator of relative asset
+    /// paths, validating each path.
+    ///
+    /// This layer participates in [`PackStack::resolve`] (priority lookup) but
+    /// provides no bytes to [`PackLayer::read`] / [`PackStack::read`], which
+    /// report `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetError::UnsafePath`] if any entry contains traversal,
+    /// an absolute prefix, or other rejected path syntax.
     pub fn from_entries(
         name: impl Into<String>,
         entries: impl IntoIterator<Item = impl AsRef<str>>,
@@ -59,15 +105,248 @@ impl PackLayer {
         }
         Ok(Self {
             name: name.into(),
-            files,
+            source: LayerSource::MetadataOnly { files },
         })
+    }
+
+    /// Opens a user-supplied resource-pack directory as a layer.
+    ///
+    /// The directory is canonicalized once; files are indexed up to
+    /// [`MAX_PACK_LAYER_FILES`]. Reading a requested asset re-checks canonical
+    /// containment so symlinks escaping the pack root return
+    /// [`AssetError::UnsafePath`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetError::Io`] if the directory cannot be accessed/read or
+    /// is not a directory, exceeds the file-index cap, and
+    /// [`AssetError::UnsafePath`] for non-UTF-8 or unsafe file names.
+    pub fn from_dir(name: impl Into<String>, pack_dir: &Path) -> Result<Self> {
+        let root = std::fs::canonicalize(pack_dir).map_err(|e| {
+            AssetError::Io(format!(
+                "cannot access resource pack directory {}: {e}",
+                pack_dir.display()
+            ))
+        })?;
+        let metadata = std::fs::metadata(&root).map_err(|e| {
+            AssetError::Io(format!("cannot stat resource pack {}: {e}", root.display()))
+        })?;
+        if !metadata.is_dir() {
+            return Err(AssetError::Io(format!(
+                "resource pack path {} is not a directory",
+                root.display()
+            )));
+        }
+        let mut files = HashSet::new();
+        index_directory(&root, Path::new(""), &mut files)?;
+        Ok(Self {
+            name: name.into(),
+            source: LayerSource::Directory { root, files },
+        })
+    }
+
+    /// Creates an in-memory layer from an already parsed archive.
+    #[must_use]
+    pub fn from_archive(name: impl Into<String>, archive: PackArchive) -> Self {
+        Self {
+            name: name.into(),
+            source: LayerSource::Memory {
+                files: archive.into_entries(),
+            },
+        }
+    }
+
+    /// Parses an in-memory `.mcpack`/`.zip` byte slice and wraps it as a layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`PackArchive::parse`].
+    pub fn from_archive_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self> {
+        let archive = PackArchive::parse(bytes)?;
+        Ok(Self::from_archive(name, archive))
+    }
+
+    /// Reads and parses a `.mcpack`/`.zip` file from disk into an in-memory
+    /// layer (nothing is extracted to disk).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`PackArchive::from_file`].
+    pub fn from_archive_file(name: impl Into<String>, path: &Path) -> Result<Self> {
+        let archive = PackArchive::from_file(path)?;
+        Ok(Self::from_archive(name, archive))
     }
 
     /// Returns `true` if this layer provides the normalized asset path.
     #[must_use]
     pub fn contains(&self, normalized: &Path) -> bool {
-        self.files.contains(normalized)
+        match &self.source {
+            LayerSource::MetadataOnly { files } | LayerSource::Directory { files, .. } => {
+                files.contains(normalized)
+            }
+            LayerSource::Memory { files } => files.contains_key(normalized),
+        }
     }
+
+    /// Number of indexed entries in this layer.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        match &self.source {
+            LayerSource::MetadataOnly { files } | LayerSource::Directory { files, .. } => {
+                files.len()
+            }
+            LayerSource::Memory { files } => files.len(),
+        }
+    }
+
+    /// Reads a raw relative asset path from this layer, bounded to
+    /// [`MAX_PACK_FILE_BYTES`].
+    ///
+    /// Returns `Ok(None)` when this layer does not provide the path (or is a
+    /// metadata-only layer).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetError::UnsafePath`] for traversal paths or directory
+    /// symlinks escaping the pack root, [`AssetError::Io`] for read failures
+    /// or files larger than the cap.
+    pub fn read(&self, raw_path: &str) -> Result<Option<Vec<u8>>> {
+        self.read_bounded(raw_path, MAX_PACK_FILE_BYTES)
+    }
+
+    /// Like [`PackLayer::read`] but enforces an explicit per-file byte cap.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`PackLayer::read`]; files exceeding `max_bytes` return
+    /// [`AssetError::Io`].
+    pub fn read_bounded(&self, raw_path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let normalized = normalize_relative_asset_path(raw_path)?;
+        self.read_normalized_bounded(&normalized, max_bytes)
+    }
+
+    fn read_normalized_bounded(
+        &self,
+        normalized: &Path,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        match &self.source {
+            LayerSource::MetadataOnly { .. } => Ok(None),
+            LayerSource::Memory { files } => match files.get(normalized) {
+                Some(bytes) => {
+                    if bytes.len() > max_bytes {
+                        return Err(AssetError::Io(format!(
+                            "pack file {} exceeds size cap ({max_bytes} bytes)",
+                            normalized.display()
+                        )));
+                    }
+                    Ok(Some(bytes.clone()))
+                }
+                None => Ok(None),
+            },
+            LayerSource::Directory { root, files } => {
+                if !files.contains(normalized) {
+                    return Ok(None);
+                }
+                let candidate = root.join(normalized);
+                let canonical = match std::fs::canonicalize(&candidate) {
+                    Ok(path) => path,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => {
+                        return Err(AssetError::Io(format!(
+                            "cannot access pack asset {}: {e}",
+                            candidate.display()
+                        )));
+                    }
+                };
+                if !canonical.starts_with(root) {
+                    return Err(AssetError::UnsafePath(format!(
+                        "pack asset {} resolves outside resource pack root",
+                        normalized.display()
+                    )));
+                }
+                let metadata = std::fs::metadata(&canonical).map_err(|e| {
+                    AssetError::Io(format!(
+                        "cannot stat pack asset {}: {e}",
+                        canonical.display()
+                    ))
+                })?;
+                if !metadata.is_file() {
+                    return Err(AssetError::Io(format!(
+                        "pack asset {} is not a regular file",
+                        normalized.display()
+                    )));
+                }
+                read_file_bounded(&canonical, max_bytes).map(Some)
+            }
+        }
+    }
+}
+
+fn index_directory(root: &Path, relative: &Path, files: &mut HashSet<PathBuf>) -> Result<()> {
+    let dir_path = if relative.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&dir_path).map_err(|e| {
+        AssetError::Io(format!(
+            "cannot read resource pack directory {}: {e}",
+            dir_path.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| {
+            AssetError::Io(format!(
+                "cannot read resource pack directory entry in {}: {e}",
+                dir_path.display()
+            ))
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let rel = relative.join(entry.file_name());
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| AssetError::UnsafePath(rel.to_string_lossy().into_owned()))?;
+        let normalized = normalize_relative_asset_path(rel_str)?;
+        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|e| {
+            AssetError::Io(format!(
+                "cannot stat resource pack entry {}: {e}",
+                entry.path().display()
+            ))
+        })?;
+        if metadata.is_dir() {
+            index_directory(root, &rel, files)?;
+        } else {
+            if files.len() >= MAX_PACK_LAYER_FILES {
+                return Err(AssetError::Io(format!(
+                    "resource pack {} exceeds file count cap ({MAX_PACK_LAYER_FILES})",
+                    root.display()
+                )));
+            }
+            files.insert(normalized);
+        }
+    }
+    Ok(())
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)
+        .map_err(|e| AssetError::Io(format!("cannot open pack file {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| AssetError::Io(format!("cannot read pack file {}: {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(AssetError::Io(format!(
+            "pack file {} exceeds size cap ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Ordered resource-pack stack (index `0` has highest priority).
@@ -83,7 +362,29 @@ impl PackStack {
         Self { layers }
     }
 
+    /// Returns the layers in priority order (highest priority first).
+    #[must_use]
+    pub fn layers(&self) -> &[PackLayer] {
+        &self.layers
+    }
+
+    /// Number of layers in this stack.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Returns `true` if the stack has no layers.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
     /// Resolves `raw_path` to the highest-priority layer providing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetError::UnsafePath`] if `raw_path` fails normalization.
     pub fn resolve(&self, raw_path: &str) -> Result<Option<&str>> {
         let norm = normalize_relative_asset_path(raw_path)?;
         Ok(self
@@ -92,11 +393,132 @@ impl PackStack {
             .find(|l| l.contains(&norm))
             .map(|l| l.name.as_str()))
     }
+
+    /// Reads `raw_path` from the highest-priority layer providing bytes for
+    /// it, bounded to [`MAX_PACK_FILE_BYTES`].
+    ///
+    /// Metadata-only layers ([`PackLayer::from_entries`]) participate in
+    /// [`PackStack::resolve`] but are transparently skipped when bytes are
+    /// needed, so a lower layer with real contents can still supply the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetError::UnsafePath`] for unsafe paths or escaping
+    /// symlinks, and [`AssetError::Io`] for read failures or oversized files.
+    pub fn read(&self, raw_path: &str) -> Result<Option<Vec<u8>>> {
+        self.read_bounded(raw_path, MAX_PACK_FILE_BYTES)
+    }
+
+    /// Like [`PackStack::read`] but enforces an explicit per-file byte cap.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`PackStack::read`]; files exceeding `max_bytes` return
+    /// [`AssetError::Io`].
+    pub fn read_bounded(&self, raw_path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let norm = normalize_relative_asset_path(raw_path)?;
+        for layer in &self.layers {
+            if !layer.contains(&norm) {
+                continue;
+            }
+            if let Some(bytes) = layer.read_normalized_bounded(&norm, max_bytes)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::png::crc32;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        root: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "bol-assets-stack-{name}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("create temp dir");
+            Self { root }
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(path, bytes).expect("write temp file");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, contents) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(contents);
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(contents);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
 
     #[test]
     fn resolves_by_priority_and_blocks_path_traversal() {
@@ -113,5 +535,117 @@ mod tests {
         assert!(stack.resolve("../secret.key").is_err());
         assert!(stack.resolve("/etc/passwd").is_err());
         assert!(stack.resolve("a\\b.png").is_err());
+        // Metadata-only layers do not supply bytes.
+        assert_eq!(stack.read("texts/en_US.lang").unwrap(), None);
+    }
+
+    #[test]
+    fn directory_layers_read_with_priority_and_caps() {
+        let top = TempDir::new("top");
+        top.write("textures/blocks/stone.png", b"override-stone");
+        let base = TempDir::new("base");
+        base.write("textures/blocks/stone.png", b"base-stone");
+        base.write("textures/blocks/sand.png", b"base-sand");
+
+        let stack = PackStack::new(vec![
+            PackLayer::from_dir("override", &top.root).unwrap(),
+            PackLayer::from_dir("base", &base.root).unwrap(),
+        ]);
+        assert_eq!(stack.len(), 2);
+        assert!(!stack.is_empty());
+        assert_eq!(
+            stack.read("textures/blocks/stone.png").unwrap().as_deref(),
+            Some(&b"override-stone"[..])
+        );
+        assert_eq!(
+            stack.read("textures/blocks/sand.png").unwrap().as_deref(),
+            Some(&b"base-sand"[..])
+        );
+        assert_eq!(stack.read("textures/blocks/dirt.png").unwrap(), None);
+        assert!(matches!(
+            stack.read("../escape.png").unwrap_err(),
+            AssetError::UnsafePath(_)
+        ));
+        assert!(matches!(
+            stack
+                .read_bounded("textures/blocks/stone.png", 4)
+                .unwrap_err(),
+            AssetError::Io(_)
+        ));
+        assert_eq!(
+            stack.resolve("textures/blocks/sand.png").unwrap(),
+            Some("base")
+        );
+        assert_eq!(stack.resolve("missing.png").unwrap(), None);
+    }
+
+    #[test]
+    fn directory_layer_rejects_symlink_escape_on_read() {
+        #[cfg(unix)]
+        {
+            let pack = TempDir::new("symlink-pack");
+            let outside = TempDir::new("symlink-outside");
+            outside.write("secret.png", b"secret");
+            std::fs::create_dir_all(pack.root.join("textures/blocks")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.root.join("secret.png"),
+                pack.root.join("textures/blocks/stone.png"),
+            )
+            .expect("create symlink");
+            let layer = PackLayer::from_dir("escape", &pack.root).expect("indexes directory");
+            let err = layer.read("textures/blocks/stone.png").unwrap_err();
+            assert!(matches!(err, AssetError::UnsafePath(_)), "got {err:?}");
+        }
+    }
+
+    #[test]
+    fn archive_layers_resolve_in_memory_and_follow_priority() {
+        let archive_bytes = store_zip(&[
+            ("textures/blocks/stone.png", b"archive-stone"),
+            ("texts/en_US.lang", b"lang"),
+        ]);
+        let layer = PackLayer::from_archive_bytes("mcpack", &archive_bytes).unwrap();
+        let base = TempDir::new("base-under-archive");
+        base.write("textures/blocks/stone.png", b"dir-stone");
+        base.write("textures/blocks/sand.png", b"dir-sand");
+        let stack = PackStack::new(vec![
+            layer,
+            PackLayer::from_dir("base", &base.root).unwrap(),
+        ]);
+        assert_eq!(stack.layers()[0].entry_count(), 2);
+        assert_eq!(
+            stack.read("textures/blocks/stone.png").unwrap().as_deref(),
+            Some(&b"archive-stone"[..])
+        );
+        assert_eq!(
+            stack.read("textures/blocks/sand.png").unwrap().as_deref(),
+            Some(&b"dir-sand"[..])
+        );
+        assert_eq!(
+            stack.read("texts/en_US.lang").unwrap().as_deref(),
+            Some(&b"lang"[..])
+        );
+        assert_eq!(stack.resolve("texts/en_US.lang").unwrap(), Some("mcpack"));
+
+        // Malformed archives are rejected when constructing the layer.
+        assert!(matches!(
+            PackLayer::from_archive_bytes("bad", b"not a zip").unwrap_err(),
+            AssetError::Archive(_)
+        ));
+    }
+
+    #[test]
+    fn missing_directory_and_non_directory_errors() {
+        let dir = TempDir::new("not-dir");
+        let file = dir.root.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(matches!(
+            PackLayer::from_dir("file", &file).unwrap_err(),
+            AssetError::Io(_)
+        ));
+        assert!(matches!(
+            PackLayer::from_dir("missing", &dir.root.join("nope")).unwrap_err(),
+            AssetError::Io(_)
+        ));
     }
 }

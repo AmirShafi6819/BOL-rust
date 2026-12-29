@@ -94,6 +94,29 @@ fn client_binary_help_and_bad_args_need_no_window() {
         pack_stderr.contains("--pack-dir requires a directory"),
         "expected --pack-dir usage error, got:\n{pack_stderr}"
     );
+
+    let missing_file = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .arg("--pack-file")
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(!missing_file.status.success());
+    let file_stderr = String::from_utf8_lossy(&missing_file.stderr);
+    assert!(
+        file_stderr.contains("--pack-file requires an archive path"),
+        "expected --pack-file usage error, got:\n{file_stderr}"
+    );
+    for flag in ["--pack-dir", "--pack-file"] {
+        let empty = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+            .args([flag, ""])
+            .output()
+            .expect("bol-client binary must spawn");
+        assert!(!empty.status.success(), "empty {flag} must be rejected");
+        let empty_stderr = String::from_utf8_lossy(&empty.stderr);
+        assert!(
+            empty_stderr.contains("non-empty path"),
+            "expected empty-path error for {flag}, got:\n{empty_stderr}"
+        );
+    }
 }
 
 struct TempPackDir {
@@ -176,4 +199,156 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         stderr.contains("asset pack error:"),
         "expected clear asset pack error on stderr, got:\n{stderr}"
     );
+
+    // Repeatable --pack-dir: both layers are indexed in command-line priority
+    // order (first flag highest), and the top layer's terrain JSON is used.
+    let top = TempPackDir::new("top-layer");
+    top.write(
+        "textures/terrain_texture.json",
+        br#"{"texture_data":{"stone":{"textures":"textures/blocks/stone"}}}"#,
+    );
+    let lower = TempPackDir::new("lower-layer");
+    lower.write("textures/terrain_texture.json", br#"{"texture_data":{}}"#);
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-dir"])
+        .arg(&top.root)
+        .args(["--pack-dir"])
+        .arg(&lower.root)
+        .args(["--frames", "2"])
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "layered --pack-dir failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("pack layer 1: dir") && stdout.contains("pack layer 2: dir"),
+        "expected per-layer logs in priority order, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("pack atlas from 2 layer(s)"),
+        "expected layered atlas log, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
+        "expected top-layer JSON with missing PNG to fall back all tiles, got:\n{stdout}"
+    );
+
+    // --pack-file: in-memory STORE zip archive with terrain_texture.json.
+    let archive_dir = TempPackDir::new("archive-file");
+    let archive_path = archive_dir.root.join("pack.mcpack");
+    let zip_bytes = store_zip(&[("textures/terrain_texture.json", br#"{"texture_data":{}}"#)]);
+    std::fs::write(&archive_path, &zip_bytes).expect("write synthetic mcpack");
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-file"])
+        .arg(&archive_path)
+        .args(["--frames", "2"])
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bol-client --pack-file failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("pack layer 1: archive"),
+        "expected archive layer log, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
+        "expected archive terrain JSON to load with all fallback tiles, got:\n{stdout}"
+    );
+
+    // Malformed archive is rejected with a clear asset-pack error.
+    let bad_archive = archive_dir.root.join("bad.mcpack");
+    std::fs::write(&bad_archive, b"not a zip archive").expect("write bad archive");
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-file"])
+        .arg(&bad_archive)
+        .args(["--frames", "1"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !output.status.success(),
+        "malformed archive must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("asset pack error:") && stderr.contains("archive"),
+        "expected clear archive error on stderr, got:\n{stderr}"
+    );
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Builds a minimal single-disk STORE-only ZIP archive for smoke tests.
+fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, contents) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32(contents);
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(contents);
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }

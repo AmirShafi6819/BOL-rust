@@ -1,23 +1,26 @@
-//! Resource-pack terrain atlas builder (`IMPL-017`).
+//! Resource-pack terrain atlas builder (`IMPL-017`, layered resolution in
+//! `IMPL-020`).
 //!
-//! Given a user-supplied Bedrock resource-pack directory, resolves
-//! `textures/terrain_texture.json` plus its referenced PNG textures (safely
-//! confined to the pack root, bounded read sizes, pure-Rust PNG decode), and
+//! Given a [`PackStack`] of user-supplied pack layers (directories and/or
+//! in-memory `.mcpack`/`.zip` archives), resolves
+//! `textures/terrain_texture.json` plus its referenced PNG textures through
+//! the stack's priority order (bounded read sizes, pure-Rust PNG decode), and
 //! composes a `4x4` grid of `16x16` tiles (`64x64` RGBA8) matching the
 //! `bol-render` atlas slot layout: slot `0` and unused slots are the
 //! clean-room missing-texture checkerboard, and each catalog block slot is
-//! either the pack PNG resampled with nearest-neighbor filtering to `16x16`
-//! (top frame of an animated vertical strip, or the full square resized when
-//! an HD pack uses larger textures) or the clean-room procedural fallback tile
-//! for that block. Every fallback is reported with a reason; path traversal or
-//! symlink escapes are hard errors, never silently skipped.
+//! either the highest-priority pack PNG resampled with nearest-neighbor
+//! filtering to `16x16` (top frame of an animated vertical strip, or the full
+//! square resized when an HD pack uses larger textures) or the clean-room
+//! procedural fallback tile for that block. Every fallback is reported with a
+//! reason; path traversal or symlink escapes are hard errors, never silently
+//! skipped.
 
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::fallback::{FALLBACK_TILE_SIZE, generate_fallback_tile, missing_texture_tile};
-use crate::pack_stack::normalize_relative_asset_path;
+use crate::pack_stack::{PackLayer, PackStack, normalize_relative_asset_path};
 use crate::png::{MAX_PNG_BYTES, PngImage, decode_png};
 use crate::terrain::{MAX_ASSET_JSON_BYTES, TerrainTextureAtlasMap};
 use crate::{AssetError, Result};
@@ -128,15 +131,39 @@ impl PackAtlas {
     }
 }
 
-/// Builds the terrain atlas from a user-supplied resource-pack directory.
+/// Builds the terrain atlas from a single user-supplied resource-pack
+/// directory.
 ///
-/// Reads `<pack_root>/textures/terrain_texture.json` (bounded to
-/// [`MAX_ASSET_JSON_BYTES`]), resolves the [`PACK_ATLAS_BLOCK_ALIASES`] block
-/// aliases to their first texture path, loads each `*.png` (bounded to
-/// [`MAX_PNG_BYTES`]) and decodes it with [`decode_png`], resampling with
-/// nearest-neighbor filtering to `16x16` (animated vertical strips use their
-/// top square frame). The pack root, `terrain_texture.json`, and every loaded
-/// PNG are canonicalized and confined under the pack root; escapes return
+/// Convenience wrapper equivalent to a one-layer [`build_pack_atlas_from_stack`]
+/// with [`PackLayer::from_dir`].
+///
+/// # Errors
+///
+/// Same as [`build_pack_atlas_from_stack`], plus [`AssetError::Io`] if
+/// `pack_dir` cannot be accessed or is not a directory.
+pub fn build_pack_atlas_from_dir(pack_dir: &Path) -> Result<PackAtlas> {
+    let name = pack_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("pack")
+        .to_owned();
+    let layer = PackLayer::from_dir(name, pack_dir)?;
+    build_pack_atlas_from_stack(&PackStack::new(vec![layer]))
+}
+
+/// Builds the terrain atlas from an ordered [`PackStack`] of directories
+/// and/or in-memory archives (index `0` highest priority).
+///
+/// Reads `textures/terrain_texture.json` (bounded to [`MAX_ASSET_JSON_BYTES`])
+/// from the highest-priority layer providing it, resolves the
+/// [`PACK_ATLAS_BLOCK_ALIASES`] block aliases to their first texture path,
+/// and loads each `*.png` (bounded to [`MAX_PNG_BYTES`]) through the stack so
+/// an override layer's texture wins over a lower-priority base pack even when
+/// the JSON itself came from the base pack. Each PNG is decoded with
+/// [`decode_png`] and resampled with nearest-neighbor filtering to `16x16`
+/// (animated vertical strips use their top square frame). Directory layers
+/// enforce canonical root confinement; escapes return
 /// [`AssetError::UnsafePath`]. Missing aliases, missing files, or malformed
 /// PNGs fall back per block to [`generate_fallback_tile`] and are recorded in
 /// [`PackAtlas::fallbacks`]; a missing/malformed `terrain_texture.json` or a
@@ -144,38 +171,24 @@ impl PackAtlas {
 ///
 /// # Errors
 ///
-/// Returns [`AssetError::Io`] if the pack directory or
-/// `textures/terrain_texture.json` cannot be read, [`AssetError::Json`] if
-/// the JSON is malformed, [`AssetError::UnsafePath`] for traversal or root
-/// escapes, and [`AssetError::Png`] only for internal invariant failures
-/// (per-texture decode errors are recorded as per-block fallbacks).
-pub fn build_pack_atlas_from_dir(pack_dir: &Path) -> Result<PackAtlas> {
-    let root = std::fs::canonicalize(pack_dir).map_err(|e| {
-        AssetError::Io(format!(
-            "cannot access resource pack directory {}: {e}",
-            pack_dir.display()
-        ))
-    })?;
-    let metadata = std::fs::metadata(&root).map_err(|e| {
-        AssetError::Io(format!("cannot stat resource pack {}: {e}", root.display()))
-    })?;
-    if !metadata.is_dir() {
-        return Err(AssetError::Io(format!(
-            "resource pack path {} is not a directory",
-            root.display()
-        )));
-    }
-
-    let json_rel = normalize_relative_asset_path("textures/terrain_texture.json")?;
-    let json_path = resolve_confined_file(&root, &json_rel)?;
-    let json_bytes = read_bounded(&json_path, MAX_ASSET_JSON_BYTES)?;
+/// Returns [`AssetError::Io`] if `textures/terrain_texture.json` is missing
+/// or unreadable, [`AssetError::Json`] if the JSON is malformed,
+/// [`AssetError::UnsafePath`] for traversal or root escapes, and
+/// [`AssetError::Png`] only for internal invariant failures (per-texture
+/// decode errors are recorded as per-block fallbacks).
+pub fn build_pack_atlas_from_stack(stack: &PackStack) -> Result<PackAtlas> {
+    let json_bytes = stack
+        .read_bounded("textures/terrain_texture.json", MAX_ASSET_JSON_BYTES)?
+        .ok_or_else(|| {
+            AssetError::Io("required pack file textures/terrain_texture.json not found".to_owned())
+        })?;
     let json_text = String::from_utf8(json_bytes)
         .map_err(|e| AssetError::Json(format!("terrain_texture.json is not UTF-8: {e}")))?;
     let terrain_map = TerrainTextureAtlasMap::parse_json(&json_text)?;
-    build_atlas(&root, &terrain_map)
+    build_atlas(stack, &terrain_map)
 }
 
-fn build_atlas(root: &Path, terrain_map: &TerrainTextureAtlasMap) -> Result<PackAtlas> {
+fn build_atlas(stack: &PackStack, terrain_map: &TerrainTextureAtlasMap) -> Result<PackAtlas> {
     let mut rgba = vec![0u8; (PACK_ATLAS_WIDTH * PACK_ATLAS_HEIGHT * 4) as usize];
     let missing = missing_texture_tile();
     for slot in 0..(PACK_ATLAS_COLUMNS * PACK_ATLAS_ROWS) as u16 {
@@ -196,20 +209,17 @@ fn build_atlas(root: &Path, terrain_map: &TerrainTextureAtlasMap) -> Result<Pack
                 format!("{texture_path}.png")
             };
             match normalize_relative_asset_path(&png_path_str) {
-                Ok(rel) => match resolve_confined_file_optional(root, &rel)? {
-                    Some(full_path) => {
-                        let bytes = read_bounded(&full_path, MAX_PNG_BYTES)?;
-                        match decode_png(&bytes) {
-                            Ok(image) => {
-                                blit_resampled_tile(&mut rgba, slot, &image);
-                                loaded = true;
-                            }
-                            Err(e) => {
-                                failure_reason =
-                                    Some(format!("alias '{alias}' -> {}: {e}", png_path_str));
-                            }
+                Ok(_) => match stack.read_bounded(&png_path_str, MAX_PNG_BYTES)? {
+                    Some(bytes) => match decode_png(&bytes) {
+                        Ok(image) => {
+                            blit_resampled_tile(&mut rgba, slot, &image);
+                            loaded = true;
                         }
-                    }
+                        Err(e) => {
+                            failure_reason =
+                                Some(format!("alias '{alias}' -> {}: {e}", png_path_str));
+                        }
+                    },
                     None => {
                         failure_reason = Some(format!(
                             "alias '{alias}' -> {}: file not found",
@@ -262,64 +272,6 @@ fn find_alias_texture<'a>(
         }
     }
     None
-}
-
-/// Resolves `rel` under `root`, requiring the canonical target to exist as a
-/// regular file inside `root`. Missing file -> `Ok(None)`; escape ->
-/// `Err(UnsafePath)`; other metadata errors -> `Err(Io)`.
-fn resolve_confined_file_optional(root: &Path, rel: &Path) -> Result<Option<PathBuf>> {
-    let candidate = root.join(rel);
-    let canonical = match std::fs::canonicalize(&candidate) {
-        Ok(path) => path,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(AssetError::Io(format!(
-                "cannot access pack asset {}: {e}",
-                candidate.display()
-            )));
-        }
-    };
-    if !canonical.starts_with(root) {
-        return Err(AssetError::UnsafePath(format!(
-            "pack asset {} resolves outside resource pack root",
-            rel.display()
-        )));
-    }
-    let metadata = std::fs::metadata(&canonical).map_err(|e| {
-        AssetError::Io(format!(
-            "cannot stat pack asset {}: {e}",
-            canonical.display()
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(AssetError::Io(format!(
-            "pack asset {} is not a regular file",
-            rel.display()
-        )));
-    }
-    Ok(Some(canonical))
-}
-
-fn resolve_confined_file(root: &Path, rel: &Path) -> Result<PathBuf> {
-    resolve_confined_file_optional(root, rel)?
-        .ok_or_else(|| AssetError::Io(format!("required pack file {} not found", rel.display())))
-}
-
-fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    let file = File::open(path)
-        .map_err(|e| AssetError::Io(format!("cannot open pack file {}: {e}", path.display())))?;
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| AssetError::Io(format!("cannot read pack file {}: {e}", path.display())))?;
-    if bytes.len() > max_bytes {
-        return Err(AssetError::Io(format!(
-            "pack file {} exceeds size cap ({max_bytes} bytes)",
-            path.display()
-        )));
-    }
-    Ok(bytes)
 }
 
 fn blit_tile(atlas: &mut [u8], tile_index: u16, tile_rgba: &[u8]) {
@@ -570,6 +522,127 @@ mod tests {
             let err = build_pack_atlas_from_dir(&pack.root).unwrap_err();
             assert!(matches!(err, AssetError::UnsafePath(_)), "got {err:?}");
         }
+    }
+
+    fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, contents) in entries {
+            let offset = out.len() as u32;
+            let crc = crate::png::crc32(contents);
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(contents);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(contents.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn layered_stack_prefers_higher_priority_texture_and_json() {
+        let base = TempPack::new("layer-base");
+        let base_color = [200, 10, 10, 255];
+        let base_sand = [40, 50, 60, 255];
+        base.write(
+            "textures/terrain_texture.json",
+            br#"{"texture_data":{
+                "stone":{"textures":"textures/blocks/stone"},
+                "sand":{"textures":"textures/blocks/sand"}
+            }}"#,
+        );
+        base.write("textures/blocks/stone.png", &solid_png(16, 16, base_color));
+        base.write("textures/blocks/sand.png", &solid_png(16, 16, base_sand));
+
+        // Override layer only provides the stone PNG (no JSON): the base
+        // pack's terrain_texture.json still resolves, but the override
+        // texture wins for stone while sand stays from base.
+        let over = TempPack::new("layer-over");
+        let over_color = [10, 220, 200, 255];
+        over.write("textures/blocks/stone.png", &solid_png(16, 16, over_color));
+        let stack = PackStack::new(vec![
+            PackLayer::from_dir("override", &over.root).unwrap(),
+            PackLayer::from_dir("base", &base.root).unwrap(),
+        ]);
+        let atlas = build_pack_atlas_from_stack(&stack).expect("layered stack builds");
+        assert_eq!(atlas.pack_blocks, vec!["minecraft:stone", "minecraft:sand"]);
+        assert_eq!(atlas.tile_pixel(1, 0, 0), Some(over_color));
+        assert_eq!(atlas.tile_pixel(8, 0, 0), Some(base_sand));
+
+        // Override JSON mapping stone to a different texture path wins as well.
+        let over_json = TempPack::new("layer-over-json");
+        over_json.write(
+            "textures/terrain_texture.json",
+            br#"{"texture_data":{"stone":{"textures":"textures/blocks/override_stone"}}}"#,
+        );
+        over_json.write(
+            "textures/blocks/override_stone.png",
+            &solid_png(16, 16, [1, 2, 3, 255]),
+        );
+        let stack = PackStack::new(vec![
+            PackLayer::from_dir("override-of-json", &over_json.root).unwrap(),
+            PackLayer::from_dir("base", &base.root).unwrap(),
+        ]);
+        let atlas = build_pack_atlas_from_stack(&stack).expect("json override builds");
+        assert_eq!(atlas.tile_pixel(1, 0, 0), Some([1, 2, 3, 255]));
+        // Base JSON aliases are not merged: sand falls back to procedural.
+        assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
+        assert_eq!(atlas.fallback_tile_count(), 9);
+    }
+
+    #[test]
+    fn archive_layer_builds_atlas_in_memory() {
+        let json = br#"{"texture_data":{"stone":{"textures":"textures/blocks/stone"}}}"#;
+        let stone_color = [90, 180, 30, 255];
+        let stone_png = solid_png(16, 16, stone_color);
+        let zip = store_zip(&[
+            ("textures/terrain_texture.json", json.as_slice()),
+            ("textures/blocks/stone.png", stone_png.as_slice()),
+        ]);
+        let layer = PackLayer::from_archive_bytes("stone.mcpack", &zip).unwrap();
+        let stack = PackStack::new(vec![layer]);
+        let atlas = build_pack_atlas_from_stack(&stack).expect("archive pack builds");
+        assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
+        assert_eq!(atlas.tile_pixel(1, 5, 5), Some(stone_color));
+        assert_eq!(atlas.fallback_tile_count(), 9);
     }
 
     #[test]

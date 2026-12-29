@@ -4,6 +4,7 @@
 //!
 //! No proprietary Minecraft assets, fonts, or sounds are bundled in this crate.
 
+pub mod archive;
 pub mod fallback;
 pub mod manifest;
 pub mod pack_atlas;
@@ -11,13 +12,16 @@ pub mod pack_stack;
 pub mod png;
 pub mod terrain;
 
+pub use archive::{
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_UNCOMPRESSED_BYTES, PackArchive,
+};
 pub use fallback::{FALLBACK_TILE_SIZE, RgbaTile, generate_fallback_tile, missing_texture_tile};
 pub use manifest::{PackHeader, PackManifest, PackModule};
 pub use pack_atlas::{
     PACK_ATLAS_BLOCK_ALIASES, PACK_ATLAS_HEIGHT, PACK_ATLAS_WIDTH, PackAtlas, PackAtlasFallback,
-    build_pack_atlas_from_dir,
+    build_pack_atlas_from_dir, build_pack_atlas_from_stack,
 };
-pub use pack_stack::{PackLayer, PackStack, normalize_relative_asset_path};
+pub use pack_stack::{MAX_PACK_LAYER_FILES, PackLayer, PackStack, normalize_relative_asset_path};
 pub use png::{MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImage, decode_png};
 pub use terrain::{FlipbookEntry, TerrainTextureAtlasMap, parse_blocks_sound_map};
 
@@ -39,6 +43,8 @@ pub enum AssetError {
     Png(String),
     /// Filesystem I/O or pack-root validation error.
     Io(String),
+    /// Malformed, oversized, encrypted, or unsupported resource-pack archive.
+    Archive(String),
 }
 
 impl fmt::Display for AssetError {
@@ -49,6 +55,7 @@ impl fmt::Display for AssetError {
             Self::InvalidManifest(msg) => write!(f, "invalid pack manifest: {msg}"),
             Self::Png(msg) => write!(f, "PNG texture error: {msg}"),
             Self::Io(msg) => write!(f, "asset I/O error: {msg}"),
+            Self::Archive(msg) => write!(f, "asset archive error: {msg}"),
         }
     }
 }
