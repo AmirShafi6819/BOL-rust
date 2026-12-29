@@ -120,7 +120,7 @@ impl ApplicationHandler for FrameApp {
             Err(e) => return self.fail(event_loop, WindowRenderError::Window(e)),
         };
 
-        let mut renderer = match Renderer::new(window.clone()) {
+        let mut renderer = match Renderer::new(window.clone(), event_loop.owned_display_handle()) {
             Ok(r) => r,
             Err(e) => return self.fail(event_loop, e.into()),
         };

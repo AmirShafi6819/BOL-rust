@@ -15,16 +15,20 @@ use std::sync::Arc;
 use bol_mesh::mesher::MeshBuffer;
 use wgpu::util::DeviceExt;
 use wgpu::{
-    Color, CompositeAlphaMode, Device, Instance, PresentMode, Queue, RequestAdapterOptions,
-    Surface, SurfaceConfiguration, TextureFormat, TextureUsages,
+    Color, CompositeAlphaMode, Device, Instance, PresentMode, Queue, Surface, SurfaceConfiguration,
+    TextureFormat, TextureUsages,
 };
+use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
+use crate::AdapterSummary;
 use crate::camera::{Camera, CameraUniform};
 use crate::device::request_device;
 use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
-use crate::pipeline::{ChunkPipeline, PipelineError};
-use crate::texture::{GpuTexture, TextureUploadError, create_depth_texture, upload_rgba8};
+use crate::pipeline::{BlitPipeline, ChunkPipeline, PipelineError};
+use crate::texture::{
+    GpuTexture, TextureUploadError, create_color_target, create_depth_texture, upload_rgba8,
+};
 
 /// Clear color used behind rendered geometry (also the value the smoke tests
 /// assert at pixels geometry does not cover).
@@ -44,8 +48,12 @@ pub enum RendererError {
     NoCompatibleAdapter,
     /// The compatible adapter could not produce a device/queue.
     Device(wgpu::RequestDeviceError),
-    /// The chunk render pipeline failed to build (e.g. shader validation).
+    /// A render pipeline (chunk or presentation blit) failed to build (e.g.
+    /// shader validation).
     Pipeline(PipelineError),
+    /// No texture format supports the offscreen scene target's required
+    /// usages (render attachment + copy source + texture binding).
+    NoSceneFormat,
     /// The built-in placeholder texture failed to upload (only possible on
     /// an internal invariant violation: a 1x1 RGBA8 buffer is always valid).
     Texture(TextureUploadError),
@@ -65,7 +73,10 @@ impl std::fmt::Display for RendererError {
             Self::Surface(e) => write!(f, "surface creation failed: {e}"),
             Self::NoCompatibleAdapter => write!(f, "no adapter was compatible with the surface"),
             Self::Device(e) => write!(f, "device request failed: {e}"),
-            Self::Pipeline(e) => write!(f, "chunk pipeline build failed: {e}"),
+            Self::Pipeline(e) => write!(f, "render pipeline build failed: {e}"),
+            Self::NoSceneFormat => {
+                write!(f, "no texture format supports the offscreen scene target")
+            }
             Self::Texture(e) => write!(f, "placeholder texture upload failed: {e}"),
             Self::AcquireFrame(reason) => {
                 write!(f, "could not acquire a surface texture: {reason}")
@@ -87,6 +98,32 @@ fn padded_bytes_per_row(width: u32) -> u32 {
     let unpadded = width * 4;
     let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     unpadded.div_ceil(alignment) * alignment
+}
+
+/// Render usages required of the offscreen scene target: rendered into,
+/// sampled by the presentation blit, and copied out for frame capture.
+fn scene_target_usages() -> TextureUsages {
+    TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING
+}
+
+/// Picks the first color format (preferring the surface format so the blit
+/// round-trip is color-space consistent) that supports the scene target's
+/// required usages on `adapter`.
+fn select_scene_format(adapter: &wgpu::Adapter, preferred: TextureFormat) -> Option<TextureFormat> {
+    let required = scene_target_usages();
+    let candidates = [
+        preferred,
+        TextureFormat::Rgba8UnormSrgb,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Bgra8Unorm,
+    ];
+    candidates.into_iter().find(|format| {
+        adapter
+            .get_texture_format_features(*format)
+            .allowed_usages
+            .contains(required)
+    })
 }
 
 /// Tightly-packed pixel bytes read back from a rendered frame.
@@ -113,10 +150,16 @@ pub struct Renderer {
     window: Arc<Window>,
     _instance: Instance,
     surface: Surface<'static>,
+    adapter_summary: AdapterSummary,
+    adapter_name: String,
     device: Device,
     queue: Queue,
     config: SurfaceConfiguration,
     pipeline: ChunkPipeline,
+    blit_pipeline: BlitPipeline,
+    _blit_sampler: wgpu::Sampler,
+    scene_texture: GpuTexture,
+    blit_bind_group: wgpu::BindGroup,
     depth_texture: GpuTexture,
     camera: Camera,
     camera_buffer: wgpu::Buffer,
@@ -128,28 +171,52 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Creates a renderer bound to `window`: creates the surface, selects a
-    /// compatible adapter, requests the device/queue, configures the surface
-    /// for the window's current inner size, builds the chunk pipeline and
-    /// depth buffer, and installs a 1x1 white placeholder texture.
+    /// Creates a renderer bound to `window` and the event loop's
+    /// `display_handle` (obtained from
+    /// [`winit::event_loop::ActiveEventLoop::owned_display_handle`]): creates
+    /// the surface, selects the best compatible adapter under ADR-0004's
+    /// hardware-over-software policy, requests the device/queue, configures
+    /// the surface for the window's current inner size, builds the chunk
+    /// pipeline and depth buffer, and installs a 1x1 white placeholder
+    /// texture.
+    ///
+    /// The display handle is required by `wgpu` 31 for GL/EGL presentation
+    /// (especially on Wayland); omitting it makes the hardware GL adapter
+    /// report the surface as unsupported and silently falls back to a
+    /// software rasterizer.
     ///
     /// # Errors
     ///
     /// Returns [`RendererError`] if any of the surface/adapter/device/
     /// pipeline setup steps fail.
-    pub fn new(window: Arc<Window>) -> Result<Self, RendererError> {
-        let instance = Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    pub fn new(
+        window: Arc<Window>,
+        display_handle: OwnedDisplayHandle,
+    ) -> Result<Self, RendererError> {
+        let instance = Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+            display_handle,
+        )));
         let surface = instance
             .create_surface(window.clone())
             .map_err(RendererError::Surface)?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::default(),
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|_| RendererError::NoCompatibleAdapter)?;
+        // ADR-0004: enumerate all adapters, keep those compatible with this
+        // surface, and apply the hardware-over-software policy rather than
+        // letting `request_adapter` pick an arbitrary backend (which on the
+        // reference host prefers software Vulkan over hardware GL).
+        let compatible: Vec<_> = crate::enumerate_adapters(&instance)
+            .into_iter()
+            .filter(|(adapter, _)| adapter.is_surface_supported(&surface))
+            .collect();
+        let summaries: Vec<_> = compatible.iter().map(|(_, summary)| *summary).collect();
+        let best_summary =
+            crate::select_best_adapter(&summaries).ok_or(RendererError::NoCompatibleAdapter)?;
+        let adapter = compatible
+            .into_iter()
+            .find(|(_, summary)| *summary == best_summary)
+            .map(|(adapter, _)| adapter)
+            .ok_or(RendererError::NoCompatibleAdapter)?;
+        let adapter_name = adapter.get_info().name;
 
         let (device, queue) =
             request_device(&adapter, "bol-render window device").map_err(RendererError::Device)?;
@@ -160,6 +227,8 @@ impl Renderer {
             .first()
             .copied()
             .unwrap_or(TextureFormat::Bgra8UnormSrgb);
+        let scene_format =
+            select_scene_format(&adapter, format).ok_or(RendererError::NoSceneFormat)?;
 
         // A minimized/not-yet-sized window may report 0 in either dimension;
         // wgpu requires a non-zero surface configuration, so clamp to 1 and
@@ -169,7 +238,9 @@ impl Renderer {
         let height = size.height.max(1);
 
         let config = SurfaceConfiguration {
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            // GL swapchain surfaces support render-attachment only; readback
+            // happens on the offscreen scene target, never on the surface.
+            usage: TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
@@ -190,6 +261,20 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let pipeline = ChunkPipeline::new(&device, format).map_err(RendererError::Pipeline)?;
+        let blit_pipeline = BlitPipeline::new(&device, format).map_err(RendererError::Pipeline)?;
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bol-render scene blit sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let scene_texture = create_color_target(&device, scene_format, width, height);
+        let blit_bind_group =
+            blit_pipeline.create_texture_bind_group(&device, &scene_texture.view, &blit_sampler);
         let depth_texture = create_depth_texture(&device, width, height);
 
         let camera = Camera::new(width as f32 / height as f32);
@@ -225,10 +310,16 @@ impl Renderer {
             window,
             _instance: instance,
             surface,
+            adapter_summary: best_summary,
+            adapter_name,
             device,
             queue,
             config,
             pipeline,
+            blit_pipeline,
+            _blit_sampler: blit_sampler,
+            scene_texture,
+            blit_bind_group,
             depth_texture,
             camera,
             camera_buffer,
@@ -255,6 +346,20 @@ impl Renderer {
     #[must_use]
     pub fn height(&self) -> u32 {
         self.config.height
+    }
+
+    /// Which backend/device type was selected (ADR-0004 hardware-over-software
+    /// policy); usable by the client to log the active graphics device.
+    #[must_use]
+    pub fn adapter_summary(&self) -> AdapterSummary {
+        self.adapter_summary
+    }
+
+    /// Human-readable name of the selected graphics adapter (for startup
+    /// diagnostics/logging).
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
     }
 
     /// The surface color format this renderer was configured with.
@@ -314,6 +419,13 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        let scene_format = self.scene_texture.format;
+        self.scene_texture = create_color_target(&self.device, scene_format, width, height);
+        self.blit_bind_group = self.blit_pipeline.create_texture_bind_group(
+            &self.device,
+            &self.scene_texture.view,
+            &self._blit_sampler,
+        );
         self.depth_texture = create_depth_texture(&self.device, width, height);
         self.camera.resize(width, height);
     }
@@ -377,9 +489,9 @@ impl Renderer {
             });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bol-render window pass"),
+                label: Some("bol-render scene pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.scene_texture.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(CLEAR_COLOR),
@@ -409,6 +521,31 @@ impl Renderer {
             }
         }
 
+        // Present the offscreen scene target onto the surface with a
+        // fullscreen triangle. This keeps the surface render-attachment-only
+        // (GL-compatible) while readback happens on the scene target.
+        {
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bol-render blit pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_pipeline(&self.blit_pipeline.pipeline);
+            blit_pass.set_bind_group(0, &self.blit_bind_group, &[]);
+            blit_pass.draw(0..3, 0..1);
+        }
+
         let readback = if capture {
             let width = self.config.width;
             let height = self.config.height;
@@ -421,7 +558,7 @@ impl Renderer {
             });
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &frame.texture,
+                    texture: &self.scene_texture.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -486,7 +623,7 @@ impl Renderer {
             Some(CapturedFrame {
                 width: self.config.width,
                 height: self.config.height,
-                format: self.config.format,
+                format: self.scene_texture.format,
                 pixels,
             })
         } else {

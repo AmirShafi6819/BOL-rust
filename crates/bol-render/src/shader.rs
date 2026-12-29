@@ -108,9 +108,49 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Fullscreen blit shader: samples the offscreen scene color target and
+/// presents it to the surface. Kept in a separate module/const from the chunk
+/// shader so the scene pass and the presentation pass stay independent.
+pub const BLIT_SHADER_SOURCE: &str = r#"
+@group(0) @binding(0)
+var scene_texture: texture_2d<f32>;
+@group(0) @binding(1)
+var scene_sampler: sampler;
+
+struct BlitOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> BlitOutput {
+    let x = f32((vertex_index << 1u) & 2u);
+    let y = f32(vertex_index & 2u);
+    var out: BlitOutput;
+    out.clip_position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+@fragment
+fn fs_main(in: BlitOutput) -> @location(0) vec4<f32> {
+    return textureSample(scene_texture, scene_sampler, in.uv);
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_blit_shader_compiles_without_error() {
+        let Some((device, _queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        let result = compile_wgsl(&device, "blit shader test", BLIT_SHADER_SOURCE);
+        assert!(result.is_ok(), "blit shader must compile: {result:?}");
+    }
 
     #[test]
     fn valid_chunk_shader_compiles_without_error() {

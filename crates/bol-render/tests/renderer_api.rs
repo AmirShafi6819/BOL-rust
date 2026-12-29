@@ -69,7 +69,7 @@ impl ApplicationHandler for Harness {
             }
         };
         self.window = Some(window.clone());
-        let mut renderer = match Renderer::new(window) {
+        let mut renderer = match Renderer::new(window, event_loop.owned_display_handle()) {
             Ok(r) => r,
             Err(e) => {
                 self.frames = Some(Err(format!("renderer init: {e}")));
@@ -89,6 +89,12 @@ fn drive_renderer(renderer: &mut Renderer) -> Result<Vec<CapturedFrame>, String>
     assert!(renderer.width() >= 1 && renderer.height() >= 1);
     assert_eq!(renderer.mesh_count(), 0);
     assert!(renderer.window().inner_size().width >= 1);
+    assert!(!renderer.adapter_name().is_empty());
+    eprintln!(
+        "selected adapter: name={:?} summary={:?}",
+        renderer.adapter_name(),
+        renderer.adapter_summary()
+    );
 
     // 1. Lit quad facing the camera.
     let mut camera = *renderer.camera();
