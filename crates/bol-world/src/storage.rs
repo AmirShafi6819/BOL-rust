@@ -183,7 +183,7 @@ impl WorldStore<StdFiles> {
 }
 
 /// Bridges [`WorldStore`] into the raw record access chunk assembly needs
-/// (`IMPL-018`), so [`crate::chunk::load_chunk`]/[`crate::chunk::store_chunk`]
+/// (`IMPL-020`), so [`crate::chunk::load_chunk`]/[`crate::chunk::store_chunk`]
 /// work directly against a real LevelDB world.
 impl<F: Files> crate::chunk::ChunkRecordStore for WorldStore<F> {
     fn get_record(
@@ -359,7 +359,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// End-to-end `IMPL-018` persistence: a full typed chunk column (version
+    /// End-to-end `IMPL-020` persistence: a full typed chunk column (version
     /// `41`, `Data3D` with 24 biome sections, two SubChunks) is stored,
     /// flushed, closed, reopened from disk, and reloaded byte-faithfully.
     #[test]

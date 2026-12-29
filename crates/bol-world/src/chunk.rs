@@ -1,4 +1,4 @@
-//! Bedrock chunk column assembly (`IMPL-018`): loads and stores a complete
+//! Bedrock chunk column assembly (`IMPL-020`): loads and stores a complete
 //! chunk column (version record + `Data3D` + subchunks) through a raw
 //! key/value record store, and answers world-space block/biome queries.
 //!
