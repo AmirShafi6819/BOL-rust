@@ -12,8 +12,10 @@
 //!   [`bol_world`] paletted storage and meshed with
 //!   [`bol_mesh::mesher::mesh_subchunk`] using `bol-render` atlas tile
 //!   indices, placed as a `3x1x3` world-space subchunk grid for
-//!   view-frustum-culled rendering, with an optional `--pack-dir` user
-//!   resource pack PNG atlas loaded through `bol-assets`.
+//!   view-frustum-culled rendering, with optional repeatable `--pack-dir` /
+//!   `--pack-file` resource-pack layers (directories or in-memory
+//!   `.mcpack`/`.zip` archives, first flag highest priority) resolved into a
+//!   PNG terrain atlas through `bol-assets`.
 
 pub mod app;
 pub mod camera_controller;

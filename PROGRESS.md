@@ -219,3 +219,18 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Demo tests: scene meshes are no longer nine clones; `demo_scene_is_neighbor_aware` proves strictly less opaque geometry than `9 x build_demo_mesh()`, center cell (4 neighbors) culls more than corner (2), all cells keep all three buckets, scene deterministic.
 - Docs synced: task registry IMPL-019 row + IMPL-006 refresh, parity SYS-08, evidence EV-031, UNK-012 counts, HANDOVER rewritten for Wave 16.
 - Gates: rustc parse pass on both touched files, <= 100 cols; `check_layers.py` (15 crates) + `check_public_tree.py` OK; no dependency changes; fmt/clippy/workspace tests + real-window runs run on CI/GPU hosts.
+
+## 2026-12-29 — Wave 17 (IMPL-020) in progress: PackStack layering + archive extraction
+
+- Branch `feat/wave17-pack-stack` from `main@7d988b5` (PR #29 neighbor-aware meshing merged).
+- `bol-assets`: new bounded in-memory `.mcpack`/`.zip` reader `archive.rs` (`PackArchive::parse/from_file`, STORE+DEFLATE, CRC/header validation, 64 MiB/512 entry/64 MiB decompressed caps, rejects encryption/ZIP64/multi-disk/traversal/duplicates; `AssetError::Archive`). `pack_stack.rs`: real `PackLayer::from_dir` (canonical confinement + symlink rejection), `from_archive`/`from_archive_bytes`/`from_archive_file`, `PackStack::{read,read_bounded}` with priority; `from_entries` kept metadata-only. `pack_atlas.rs`: `build_pack_atlas_from_stack`, `build_pack_atlas_from_dir` delegates. `bol-assets` unit tests 15 -> 27.
+- `bol-client`: `PackSource::{Dir,Archive}`, `AppConfig.pack_sources: Vec<PackSource>` (first flag = highest priority), repeatable `--pack-dir`/`--pack-file`, layered loads logged; client unit 24.
+- Next: run_smoke layered/archive tests + real-window override render test, full gates, docs sync, commit/PR/merge.
+
+## 2026-12-29 — IMPL-020 implementation complete (pre-commit)
+
+- `bol-assets`: new `archive.rs` bounded pure-Rust STORE/DEFLATE ZIP reader (`PackArchive::parse/from_file`; 64 MiB input, 512 entries, 64 MiB decompressed caps; CRC/size/header checks; rejects traversal/encryption/multi-disk/ZIP64/duplicates; `AssetError::Archive`). `pack_stack.rs`: `PackLayer::{from_dir,from_archive,from_archive_bytes,from_archive_file,read,read_bounded,entry_count}`, `PackStack::{read,read_bounded,layers,len,is_empty}` with priority; `from_entries` metadata-only unchanged; directory symlink escapes hard `UnsafePath`. `pack_atlas.rs`: `build_pack_atlas_from_stack` + `from_dir` wrapper, layered override priority. `bol-assets` unit 15 -> 27.
+- `bol-client`: `PackSource::{Dir,Archive}`, `AppConfig.pack_sources`, repeatable `--pack-dir`/`--pack-file` (first flag highest priority), per-layer + atlas logs, layered load errors via `ClientError::Assets`; unit 24 + integration 3 = 27. Real-window `pack_atlas.rs` extended with override-pack magenta stone over base-pack cyan stone; `run_smoke.rs` covers layered dirs, synthetic STORE `.mcpack`, malformed archive, missing/empty flags.
+- Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-assets 27; bol-render 36 lib + 8 integration = 44; bol-client 27; bol-mesh 8); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (18/27 buckets drawn, 9 culled).
+- Docs synced: task-registry `IMPL-020` + `IMPL-006`, parity `SYS-08`/`SYS-09`, evidence `EV-032`, UNK-012 counts, HANDOVER (next `IMPL-021` tile-safe atlas mip chain + shader explicit LOD).
+- Next: commit, push, PR, checks, merge; then start `IMPL-021` on fresh branch.
