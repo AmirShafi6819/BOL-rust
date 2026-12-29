@@ -485,8 +485,8 @@ mod tests {
             ChunkColumn::new(42, ChunkPos::new(0, 0), DimensionId::Overworld),
             Err(ChunkError::UnsupportedChunkVersion(42))
         ));
-        ChunkColumn::new(40, ChunkPos::new(0, 0), DimensionId::Overworld).is_ok();
-        ChunkColumn::new(41, ChunkPos::new(0, 0), DimensionId::Overworld).is_ok();
+        assert!(ChunkColumn::new(40, ChunkPos::new(0, 0), DimensionId::Overworld).is_ok());
+        assert!(ChunkColumn::new(41, ChunkPos::new(0, 0), DimensionId::Overworld).is_ok());
     }
 
     #[test]
