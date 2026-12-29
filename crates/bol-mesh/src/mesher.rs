@@ -613,7 +613,10 @@ mod tests {
                 tinted: false,
                 emissive_light: 0,
                 face_tint_overrides: FaceTintOverrides {
-                    top: Some(FaceTintSpec { tint_rgb: [124, 189, 107], tinted: true }),
+                    top: Some(FaceTintSpec {
+                        tint_rgb: [124, 189, 107],
+                        tinted: true,
+                    }),
                     bottom: None,
                     sides: None,
                 },
