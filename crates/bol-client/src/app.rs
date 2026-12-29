@@ -7,7 +7,10 @@
 //! then drives frames from `WindowEvent::RedrawRequested` until
 //! `CloseRequested`, Escape, or the optional `--frames N` smoke limit. Each
 //! frame the renderer applies view-frustum culling to placed subchunks; the
-//! first frame logs drawn vs. culled mesh-bucket counts.
+//! first frame logs drawn vs. culled mesh-bucket counts. An optional
+//! `--pack-dir <DIR>` loads terrain tile PNGs from a user-supplied resource
+//! pack through `bol-assets` and replaces the clean-room fallback atlas
+//! (`IMPL-017`); missing/invalid tiles fall back per tile.
 //!
 //! Input is wired synchronously: keyboard events feed
 //! [`CameraController::set_key`], raw mouse motion (`DeviceEvent::MouseMotion`
@@ -17,9 +20,11 @@
 //! `unsafe`, and no `with_any_thread` (production event loops must stay on
 //! the real main thread).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bol_assets::AssetError;
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{Renderer, RendererError};
@@ -49,17 +54,22 @@ pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 /// Command-line usage text (also printed by `--help`).
-pub const USAGE: &str = "usage: bol-client [--frames N]\n\n\
+pub const USAGE: &str = "usage: bol-client [--frames N] [--pack-dir DIR]\n\n\
     Options:\n  \
-      --frames N  render N frames, print a summary, and exit (smoke check)\n  \
-      -h, --help  show this help\n\n\
+      --frames N      render N frames, print a summary, and exit (smoke check)\n  \
+      --pack-dir DIR  load terrain tile PNGs from this resource pack directory\n  \
+                      (missing/invalid tiles fall back to the clean-room tiles)\n  \
+      -h, --help      show this help\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// Configuration for one client run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppConfig {
     /// When set, exit the event loop after rendering this many frames.
     pub max_frames: Option<u32>,
+    /// When set, load terrain tiles from this resource pack directory
+    /// instead of only the clean-room fallback atlas (`IMPL-017`).
+    pub pack_dir: Option<PathBuf>,
 }
 
 impl AppConfig {
@@ -93,6 +103,16 @@ impl AppConfig {
                     }
                     config.max_frames = Some(frames);
                 }
+                "--pack-dir" => {
+                    let value = iter.next().ok_or_else(|| {
+                        "--pack-dir requires a directory path\n{USAGE}".to_string()
+                    })?;
+                    let dir = value.as_ref().trim();
+                    if dir.is_empty() {
+                        return Err(format!("--pack-dir must not be empty\n{USAGE}"));
+                    }
+                    config.pack_dir = Some(PathBuf::from(dir));
+                }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
         }
@@ -109,6 +129,9 @@ pub enum ClientError {
     Window(winit::error::OsError),
     /// The renderer failed to initialize or render a frame.
     Renderer(RendererError),
+    /// A user-supplied resource pack (`--pack-dir`) failed to load
+    /// structurally (missing mapping, unsafe path, unreadable directory).
+    Assets(AssetError),
     /// The event loop exited before the window/renderer was ever created.
     NeverResumed,
 }
@@ -119,6 +142,7 @@ impl std::fmt::Display for ClientError {
             Self::EventLoop(e) => write!(f, "event loop failed: {e}"),
             Self::Window(e) => write!(f, "window creation failed: {e}"),
             Self::Renderer(e) => write!(f, "renderer failed: {e}"),
+            Self::Assets(e) => write!(f, "pack assets failed: {e}"),
             Self::NeverResumed => f.write_str("event loop exited before the window was created"),
         }
     }
@@ -364,6 +388,41 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
+        // IMPL-017: with --pack-dir, compose the terrain atlas from the
+        // pack's PNG tiles (per-tile fallback to the clean-room tiles for
+        // missing/invalid textures); structural pack failures abort the run.
+        let pack_dir = self.config.pack_dir.clone();
+        let pack_info = match pack_dir {
+            Some(dir) => {
+                let requests = bol_render::atlas::terrain_tile_requests();
+                let pack = match bol_assets::atlas::build_terrain_atlas_from_dir(dir, &requests)
+                {
+                    Ok(pack) => pack,
+                    Err(error) => {
+                        self.fail(ClientError::Assets(error));
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                if let Err(error) =
+                    renderer.upload_terrain_atlas(pack.width, pack.height, &pack.rgba)
+                {
+                    self.fail(ClientError::Renderer(error));
+                    event_loop.exit();
+                    return;
+                }
+                for warning in &pack.warnings {
+                    eprintln!("bol-client: pack tile fallback: {warning}");
+                }
+                Some((
+                    dir.display().to_string(),
+                    pack.tiles_from_pack(),
+                    pack.fallback_tiles(),
+                ))
+            }
+            None => None,
+        };
+
         let scene = demo_scene::build_demo_scene();
         let subchunk_count = scene.len();
         let mesh_count = renderer.upload_subchunk_meshes_placed(&scene);
@@ -378,6 +437,12 @@ impl ApplicationHandler for ClientApp {
              opaque={opaque_meshes} cutout={cutout_meshes} translucent={translucent_meshes})",
             renderer.terrain_atlas_dimensions(),
         );
+        if let Some((dir, from_pack, fallback)) = pack_info {
+            println!(
+                "bol-client: pack atlas from {dir}: tiles-from-pack={from_pack} \
+                 fallback={fallback}"
+            );
+        }
 
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
@@ -456,5 +521,23 @@ mod tests {
         assert!(AppConfig::parse_args(["--frames", "0"]).is_err());
         assert!(AppConfig::parse_args(["--frames", "abc"]).is_err());
         assert!(AppConfig::parse_args(["--nope"]).is_err());
+    }
+
+    #[test]
+    fn parse_args_accepts_pack_dir() {
+        let config =
+            AppConfig::parse_args(["--pack-dir", "/tmp/pack"]).expect("valid --pack-dir");
+        assert_eq!(config.pack_dir, Some(PathBuf::from("/tmp/pack")));
+        let config = AppConfig::parse_args(["--pack-dir", "/a", "--frames", "2"])
+            .expect("both flags accepted");
+        assert_eq!(config.pack_dir.as_deref(), Some(std::path::Path::new("/a")));
+        assert_eq!(config.max_frames, Some(2));
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_pack_dir() {
+        assert!(AppConfig::parse_args(["--pack-dir"]).is_err());
+        assert!(AppConfig::parse_args(["--pack-dir", ""]).is_err());
+        assert!(AppConfig::parse_args(["--pack-dir", "   "]).is_err());
     }
 }

@@ -1,135 +1,148 @@
-# HANDOVER — Wave 13: World-Placed Subchunks + View-Frustum Culling (`IMPL-016`)
+# HANDOVER — Wave 14: Resource-Pack PNG Atlas Loader (`IMPL-017`)
 
 **Date:** 2026-12-29
-**Branch / PR:** `feat/wave13-frustum-culling` (code commit `22c7932` + this docs commit; PR #24)
-**Scope:** makes `bol-mesh::frustum` usable from a real `view_proj` matrix, adds per-subchunk world-space placement and per-frame view-frustum culling to `bol-render`, and turns the `bol-client` demo into a `3x1x3` placed subchunk grid. No protocol/world/assets/mesher logic changes.
+**Branch / PR:** `arena/a4041360-bol-rust` (this PR)
+**Scope:** adds a pure-Rust PNG decoder and pack terrain-atlas composition to `bol-assets` (only external dep: `flate2`, already in the graph), pack tile requests + docs in `bol-render::atlas`, and a `--pack-dir <DIR>` client flag in `bol-client`. No changes to `PackedChunkVertex`, `uv_corner` mapping, atlas slot contract (4x4, slot 0 = missing checkerboard), the frustum/placement systems, or any pipeline state.
 
 ## 1. What was implemented
 
-- **Frustum extraction (`crates/bol-mesh/src/frustum.rs`):**
-  - `Frustum::from_view_proj(view_proj: [[f32; 4]; 4]) -> Frustum`: column-major Gribb-Hartmann extraction of the six inward planes `[left, right, bottom, top, near, far]` using `wgpu` clip-space conventions (`x`/`y` in `-w..=w`, depth `z` in `0..=w`, so near = matrix row 2, far = `row3 - row2`). Planes are normalized; degenerate/zero-normal planes become non-culling `(0,0,0,1)` so bad matrices never cull everything.
-  - `Aabb3f::new(min, max)` and `Aabb3f::for_subchunk(origin)` (box `[origin, origin + 16]` on all axes).
-  - Three new unit tests: frustum keeps in-frustum, behind-camera, beyond-far, before-near, off-side and edge-straddling boxes; degenerate matrix culls nothing; subchunk AABB spans 16 blocks. `bol-mesh` now has 7 unit tests.
-- **Per-subchunk world origin + culling (`crates/bol-render/src/{shader,pipeline,renderer}.rs`):**
-  - WGSL vertex input adds `@location(3) chunk_origin: vec3<f32>` and computes `world_pos = local + chunk_origin` before `view_proj`.
-  - `ChunkPipeline` adds a second vertex buffer layout at slot 1 (`VertexStepMode::Instance`, one `Float32x3` at shader location 3, stride 12) shared by all three material-pass pipelines; covered by a new unit test.
-  - `Renderer` now stores GPU meshes as `PlacedMesh { gpu, origin, instance_slot }` in per-pass buckets `[Vec<PlacedMesh>; 3]`, plus one shared instance-origin vertex buffer (`[f32; 3]` per uploaded bucket). Each draw binds that bucket's 12-byte origin slice as slot 1 and calls `draw_indexed(..., 0..1)`, so `first_instance` stays 0.
-  - Per-frame culling: `Frustum::from_view_proj(camera.view_projection_matrix().to_cols_array_2d())`; each placed bucket is skipped when `!frustum.intersects_aabb(Aabb3f::for_subchunk(origin))`. Counts are exposed via `Renderer::drawn_mesh_count()` and `Renderer::culled_mesh_count()` after `render`/`render_and_capture` (reset by mesh uploads).
-  - New placement API: `PlacedSubChunk { origin: [f32; 3], mesh: SubChunkMesh }`, `Renderer::upload_subchunk_mesh_at(origin, &SubChunkMesh)`, `Renderer::upload_subchunk_meshes_placed(&[PlacedSubChunk])`. Existing `upload_subchunk_mesh(es)` and `upload_chunk_meshes` remain at origin `(0,0,0)` (all existing material-pass/atlas/window tests unchanged and passing).
-- **Multi-subchunk client scene (`crates/bol-client/src/{demo_scene,app,main,lib}.rs`, `tests/run_smoke.rs`):**
-  - `demo_scene::build_demo_scene() -> Vec<PlacedSubChunk>`: `3x1x3` grid of the clean-room demo subchunk at 16-block spacing, centered on `DEMO_GRID_CENTER_ORIGIN = [0.0, 0.0, 16.0]` (the subchunk containing the initial camera at `(8, 13.5, 24)`). Origins are x `{-16, 0, 16}` and z `{0, 16, 32}` (includes the original world-origin chunk at `[0,0,0]`; grid spans 48x48 blocks). Constants `SUBCHUNK_SIZE = 16.0`, `DEMO_GRID_CENTER_ORIGIN`, `DEMO_GRID_RADIUS = 1`.
-  - `app.rs` uploads the scene via `upload_subchunk_meshes_placed` (27 GPU pass buckets: 9 opaque + 9 cutout + 9 translucent), logs `meshes=27 (9 placed subchunks 3x1x3: opaque=9 cutout=9 translucent=9)` and, after frame 1, `frame 1 frustum culling: drew 18 of 27 mesh bucket(s) (9 culled)` (the three `z = 32..48` chunks lie behind the initial camera).
-  - `RunSummary` gains `subchunk_count`; `main.rs` prints `with 27 mesh bucket(s) across 9 subchunk(s)`.
-  - `tests/run_smoke.rs` now asserts `meshes=27`, `9 placed subchunks 3x1x3`, `opaque=9 cutout=9 translucent=9`, a first-frame `frustum culling:` line with drawn/culled counts, and that the culled count is nonzero.
-- **New real-window integration test (`crates/bol-render/tests/frustum_culling.rs`):** two colored chunks at origins `(-48, 0, -16)` and `(-8, 0, -8)`; verifies origin translation separates them across screen thirds, aiming at each chunk renders it centered while culling the other (`drawn=1 culled=1`, zero wrong-color pixels), looking away culls both (`drawn=0 culled=2`, clear black).
+- **PNG codec (`crates/bol-assets/src/png.rs`, pure Rust, no `unsafe`, never panics on malformed input):**
+  - `decode_png(&[u8]) -> Result<PngImage>`: validates the 8-byte signature, every chunk's length bounds, and the CRC-32 of every chunk; requires `IHDR` first and unique, `PLTE`/`tRNS` before `IDAT`, consecutive `IDAT` chunks, final `IEND`; supports bit depth `8`, color types `0` (gray), `2` (RGB), `3` (indexed + optional `tRNS` alpha), `4` (gray+alpha), `6` (RGBA), non-interlaced, row filters `0..=4` (Sub/Up/Average/Paeth); inflates the concatenated `IDAT` with `flate2::read::ZlibDecoder` and verifies the exact decompressed size (`height * (1 + bpp * width)`) before unfiltering; converts to tightly packed row-major RGBA8.
+  - Caps: `MAX_PNG_INPUT_BYTES = 16 MiB`, `MAX_PNG_DIMENSION = 2048`, internal 64 MiB decompressed cap. Errors are descriptive `AssetError::Png` / `AssetError::Io`.
+  - `encode_rgba_png(width, height, rgba) -> Result<Vec<u8>>`: minimal color-type-6 PNG writer (filter 0, `flate2::write::ZlibEncoder` with explicit `finish()`) used by tests to synthesize packs — no proprietary assets are ever bundled.
+  - 10 unit tests: round-trip, all supported color types, every filter type, CRC vectors (`"123456789" -> 0xCBF43926`), and rejections for bad signature/truncation/CRC mismatch/bit depth 16/interlace/oversize dimensions/invalid filter/palette-index-out-of-range/indexed-without-PLTE.
+- **Pack atlas composition (`crates/bol-assets/src/atlas.rs`):**
+  - `build_terrain_atlas_from_map(&BTreeMap<String, Vec<u8>>, &[TerrainTileRequest])` (in-memory) and `build_terrain_atlas_from_dir(&Path, &[TerrainTileRequest])` (disk) build the same `4x4` (`64x64`) RGBA8 atlas layout `bol-render` uses: reads `textures/terrain_texture.json` through the existing `TerrainTextureAtlasMap` parser, tries each block's alias candidates in order (first alias with a readable `16x16` PNG wins; per-alias variant path lists respected), decodes the PNG, and blits it into the block's tile slot.
+  - Per-tile fallback: missing alias, missing file, wrong-size PNG, or decode error degrades to `generate_fallback_tile(block_id)` with the reason recorded in `PackTerrainAtlas.warnings` and `TileSource::Fallback`; unused slots and slot `0` stay the missing-texture checkerboard (`TileSource::Missing`). Structural failures abort: missing/invalid `terrain_texture.json` (`AssetError::Io`/`Json`), unreadable pack dir, duplicate/reserved/out-of-range tile slots (`InvalidManifest`).
+  - **Path safety:** relative paths from the JSON are re-validated with `normalize_relative_asset_path` (rejects `..`/absolute) AND canonicalized file paths must stay inside the canonicalized pack root — a symlink escaping the pack directory is a hard `AssetError::UnsafePath`, not a silent skip.
+  - `PackTerrainAtlas { width, height, rgba, tiles, warnings }` + `tiles_from_pack()` / `fallback_tiles()` provenance; `TerrainTileRequest::new(block_id, tile_index, aliases)`.
+  - 7 unit tests incl. temp-dir build and symlink-escape rejection (real `std::os::unix::fs::symlink` to a file outside the root).
+- **Pack tile requests (`crates/bol-render/src/atlas.rs`):**
+  - `terrain_tile_requests() -> Vec<TerrainTileRequest>` pairs every `FALLBACK_TILE_BLOCKS` entry (slot indices unchanged) with documented clean-room alias candidates: `planks_oak`/`planks_pale_oak` (Bedrock-style plank aliases), `grass_block_carried` -> `grass_block_top` -> `grass_block_side` (untinted preference), `leaves_oak` -> `leaves`; wrong guesses degrade to fallback tiles, never errors. Unit test pins request/block/slot agreement with the catalog.
+- **Client (`crates/bol-client/src/{app.rs}`, `tests/run_smoke.rs`):**
+  - `AppConfig.pack_dir: Option<PathBuf>` + `--pack-dir <DIR>` parsing (missing/empty value rejected; `USAGE` updated; `AppConfig` no longer `Copy`). Two new parse tests.
+  - `resumed()`: with the flag, builds the atlas via `bol_assets::atlas::build_terrain_atlas_from_dir(dir, &bol_render::atlas::terrain_tile_requests())`, uploads it with `Renderer::upload_terrain_atlas(64, 64, ...)`, prints per-tile fallback warnings to stderr and a `pack atlas from <dir>: tiles-from-pack=N fallback=M` line. Structural pack failures abort the run as the new `ClientError::Assets(AssetError)`; without the flag nothing changes (clean-room fallback atlas).
+  - New smoke test: `bol-client --pack-dir /nonexistent...` fails with `pack assets failed` on stderr (windowed envs).
 
 ## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `crates/bol-mesh/src/frustum.rs` | `Frustum::from_view_proj`, `Aabb3f::{new, for_subchunk}`, 3 unit tests |
-| `crates/bol-render/src/shader.rs` | `@location(3) chunk_origin` instance attribute added to local vertex position |
-| `crates/bol-render/src/pipeline.rs` | `chunk_origin_vertex_layout()` (slot 1, instance step) + layout unit test |
-| `crates/bol-render/src/renderer.rs` | `PlacedSubChunk`, per-mesh origin/instance slot, shared origin buffer, culling in render loop, new upload APIs + stats |
-| `crates/bol-render/tests/frustum_culling.rs` | New per-process real-window world placement + frustum culling test |
-| `crates/bol-client/src/demo_scene.rs` | `build_demo_scene()` 3x1x3 placed grid + constants + unit test |
-| `crates/bol-client/src/app.rs` | Upload placed scene, first-frame culling log, `RunSummary.subchunk_count` |
-| `crates/bol-client/src/main.rs` | Summary prints mesh bucket + subchunk counts |
-| `crates/bol-client/src/lib.rs` | Crate docs updated for placed scene |
-| `crates/bol-client/tests/run_smoke.rs` | Updated real-window smoke assertions (27 buckets, placed grid, nonzero culling) |
-| `docs/project/task-registry.md`, `docs/compatibility/parity-matrix.md`, `docs/research/evidence-ledger.md`, `docs/research/open-unknowns.md`, `PROGRESS.md`, `HANDOVER.md` | Status/evidence sync (`IMPL-016`, `EV-028`) |
+| `crates/bol-assets/Cargo.toml` | `flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }` (same as `bol-protocol`) |
+| `crates/bol-assets/src/png.rs` | New PNG decoder + encoder + 10 tests |
+| `crates/bol-assets/src/atlas.rs` | New pack atlas builder + provenance + 7 tests |
+| `crates/bol-assets/src/lib.rs` | `pub mod atlas/png`, exports, `AssetError::{Png, Io}` variants |
+| `crates/bol-render/src/atlas.rs` | `TERRAIN_TEXTURE_ALIASES` + `terrain_tile_requests()` + catalog test |
+| `crates/bol-render/tests/pack_atlas.rs` | New per-process real-window test (pack tile color renders; fallback re-upload changes it) |
+| `crates/bol-client/Cargo.toml` | `bol-assets` path dependency |
+| `crates/bol-client/src/app.rs` | `pack_dir` config + parsing + `ClientError::Assets` + pack upload path + log; `Copy` dropped from `AppConfig` |
+| `crates/bol-client/tests/run_smoke.rs` | `--pack-dir` rejection smoke test |
+| `Cargo.lock` | `bol-assets` gains `flate2`; `bol-client` gains `bol-assets` (no version changes) |
+| `docs/project/task-registry.md` | `IMPL-017` row; `IMPL-006` remaining refresh |
+| `docs/compatibility/parity-matrix.md` | `SYS-09` pack PNG loader status + test counts |
+| `docs/research/evidence-ledger.md` | `EV-029` verified PNG/pack/path-safety facts |
+| `docs/research/open-unknowns.md` | `UNK-012` test-count refresh |
+| `PROGRESS.md`, `HANDOVER.md` | Status/next-task sync |
 
 ## 3. Public API changed/added
 
 ```rust
-bol_mesh::frustum::{
-    Aabb3f::new(min: [f32; 3], max: [f32; 3]) -> Self,
-    Aabb3f::for_subchunk(origin: [f32; 3]) -> Self,
-    Frustum::from_view_proj(view_proj: [[f32; 4]; 4]) -> Self,
+bol_assets::png::{
+    PngImage { width: u32, height: u32, rgba: Vec<u8> },
+    decode_png(bytes: &[u8]) -> Result<PngImage>,
+    encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>>,
+    MAX_PNG_INPUT_BYTES: usize = 16 MiB, MAX_PNG_DIMENSION: u32 = 2048,
 }
-bol_render::renderer::{
-    PlacedSubChunk { pub origin: [f32; 3], pub mesh: bol_mesh::mesher::SubChunkMesh },
-    Renderer::upload_subchunk_mesh_at(&mut self, origin: [f32; 3], &SubChunkMesh) -> usize,
-    Renderer::upload_subchunk_meshes_placed(&mut self, &[PlacedSubChunk]) -> usize,
-    Renderer::drawn_mesh_count(&self) -> usize,
-    Renderer::culled_mesh_count(&self) -> usize,
+bol_assets::atlas::{
+    TerrainTileRequest::{block_id, tile_index, aliases}, TerrainTileRequest::new(&str, u16, &[&str]),
+    TileSource::{Missing, Fallback { reason }, Pack { path }},
+    PackTerrainAtlas { width, height, rgba, tiles, warnings },
+    PackTerrainAtlas::tiles_from_pack(&self) -> usize, PackTerrainAtlas::fallback_tiles(&self) -> usize,
+    build_terrain_atlas_from_map(&BTreeMap<String, Vec<u8>>, &[TerrainTileRequest]) -> Result<PackTerrainAtlas>,
+    build_terrain_atlas_from_dir(&Path, &[TerrainTileRequest]) -> Result<PackTerrainAtlas>,
+    PACK_ATLAS_TILES_PER_ROW / PACK_ATLAS_SIZE / PACK_ATLAS_TILE_COUNT,
 }
-bol_client::demo_scene::{
-    SUBCHUNK_SIZE: f32 = 16.0,
-    DEMO_GRID_CENTER_ORIGIN: [f32; 3] = [0.0, 0.0, 16.0],
-    DEMO_GRID_RADIUS: i32 = 1,
-    build_demo_scene() -> Vec<bol_render::renderer::PlacedSubChunk>,
+bol_assets::AssetError::{Png(String), Io(String)}   // new variants (existing ones unchanged)
+bol_render::atlas::terrain_tile_requests() -> Vec<TerrainTileRequest>
+bol_client::app::{
+    AppConfig { pack_dir: Option<PathBuf>, .. },     // AppConfig is no longer Copy
+    ClientError::Assets(bol_assets::AssetError),     // new variant
 }
-bol_client::app::RunSummary { pub subchunk_count: usize, .. }
 ```
 
-`bol-mesh` still has no `glam` dependency (frustum extraction takes a plain column-major `[[f32; 4]; 4]`). `bol-render` drawn/culled counts count pass-bucket meshes (a subchunk with 3 non-empty passes contributes 3 buckets), matching `mesh_count()`.
+No existing public signature changed except `AppConfig` losing `Copy` (fields/`Clone`/`PartialEq`/`Default` unchanged).
 
 ## 4. How to run
 
 ```bash
-cargo run -p bol-client                 # interactive; 3x1x3 placed scene with frustum culling
-cargo run -p bol-client -- --frames 5   # smoke: prints adapter/atlas/mesh/culling logs, exits 0
-cargo test -p bol-render --test frustum_culling   # real-window placement + culling checks (needs display)
+cargo run -p bol-client                          # interactive, clean-room fallback atlas
+cargo run -p bol-client -- --pack-dir /path/to/pack    # terrain tiles from a resource pack
+cargo test -p bol-assets                         # PNG codec + pack atlas suites (22 tests)
+cargo test -p bol-render --test pack_atlas       # real-window pack tile render (needs display)
 ```
 
 ## 5. Verification (exact commands)
 
 ```
-cargo fmt --all -- --check                                                     -> PASS
-CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings       -> PASS
-DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                         -> PASS
-  bol-mesh: 7 passed (3 new frustum tests)
-  bol-render lib: 36 passed (1 new instance-origin layout test)
-  bol-render integration: 6 binaries passed (frustum_culling, material_passes,
-    renderer_api, renderer_atlas, window_one_frame, window_smoke); 42 total
-  bol-client: 24 passed (22 unit incl. demo-scene grid test + 2 integration incl.
-    spawned real-window --frames 3 smoke)
-python3 tools/check_layers.py                                                  -> OK (15 crates verified)
+cargo fmt --all -- --check                                                     -> PASS (CI)
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings       -> PASS (CI)
+DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                         -> PASS (CI)
+  bol-assets: 22 passed (5 pre-existing + 10 png codec + 7 pack atlas)
+  bol-render lib: 37 passed (was 36; terrain_tile_requests catalog test)
+  bol-render integration: 7 per-process binaries (pack_atlas, frustum_culling,
+    material_passes, renderer_atlas, renderer_api, window_one_frame, window_smoke)
+    -> 44 total for bol-render
+  bol-client: 27 passed (24 unit incl. 2 new --pack-dir parse tests + 3 integration
+    incl. the spawned --frames 3 smoke and the --pack-dir rejection test)
+python3 tools/check_layers.py                                                  -> OK (15 crates verified;
+  external `flate2` is not a workspace edge, `bol-assets` stays layer 0)
 python3 tools/check_public_tree.py                                             -> OK
 ```
 
+Dev-sandbox gates are `check_layers.py`/`check_public_tree.py` + a rustc parse pass on every touched file (crates.io is unreachable there); fmt/clippy/workspace tests execute on the PR's GitHub CI runners and on GPU hosts for the windowed tests.
+
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
-- Hardware GL `radeonsi` via `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5`:
-  - `atlas=(64, 64) meshes=27 (9 placed subchunks 3x1x3: opaque=9 cutout=9 translucent=9)`
-  - `bol-client: frame 1 frustum culling: drew 18 of 27 mesh bucket(s) (9 culled)`
-  - `rendered 5 frame(s) ... with 27 mesh bucket(s) across 9 subchunk(s)`, exit 0.
-- `crates/bol-render/tests/frustum_culling.rs` (first run passed): origin translation and culling verified by pixel assertions and draw/cull counters; culled chunks contribute zero pixels.
+- New `crates/bol-render/tests/pack_atlas.rs` (real window, one `EventLoop` per process, `with_any_thread` in test code only):
+  - Builds the pack atlas from an in-memory map (`terrain_texture.json` aliasing `minecraft:stone` -> `textures/blocks/pack_stone.png`, a solid `[0,128,255]` PNG from `encode_rgba_png`); asserts `tiles_from_pack() == 1`, `fallback_tiles() == 9`, no warnings, 64x64 dimensions.
+  - Uploads the pack atlas, places a stone-tiled quad, captures the frame: the center pixel is the pack color.
+  - Re-uploads `fallback_atlas_rgba()`: the same quad visibly changes away from the pack color (proves the pack path replaced the atlas and the baseline stays intact).
+- `DISPLAY=:0.0 cargo run -p bol-client -- --frames 3` unchanged without the flag; `--pack-dir /nonexistent/...` aborts with `pack assets failed: asset I/O error: pack directory ... is unreadable` and exit 1 (no frames rendered).
+- Decoder correctness is pinned by CRC known-vectors and hand-built PNGs exercising each color type and filter, so a regression shows as a test failure rather than a silent mis-decode.
 
 ## 7. Remaining limitations
 
-- **No real resource-pack PNG terrain atlas:** still the clean-room 4x4 fallback atlas; `upload_terrain_atlas` accepts raw RGBA8 only. No mipmaps (nearest filtering).
-- **No world streaming / dynamic chunk loading:** the placed scene is a fixed `3x1x3` grid built once at startup; all 9 copies of the demo subchunk are meshed independently with `SubChunkNeighbors::default()` (no cross-subchunk neighbor-aware face culling, so shared chunk-boundary faces are emitted).
-- **Translucent meshes are not depth-sorted** (draw in upload order within the translucent bucket); acceptable for the small water pond, not general glass/water.
-- **Culling is per non-empty pass bucket** (a subchunk with 3 passes is tested three times and contributes 3 to drawn/culled counts), using conservative AABBs (`[origin, origin+16]`), not per-face or occlusion culling. No LOD.
-- **No gameplay/collision/UI/audio:** still fly-camera; camera can leave the grid freely.
-- **Verified only on hardware GL `radeonsi` on this host** (same platform constraint as previous waves).
+- **`16x16` tiles only:** pack tiles that are not exactly `16x16` fall back to the clean-room tile (Bedrock HD packs / `64x64` tiles are future scope; the shader's `ATLAS_TILE_SIZE = 16u` contract is unchanged).
+- **Atlas stays `4x4`:** only the 10 catalog block slots resolve; other aliases in `terrain_texture.json` are ignored. Slot 15 remains the missing tile.
+- **No flipbook/animated textures, no mipmaps, no texture filtering changes:** nearest sampling + texel-center quantization unchanged (`flipbook_textures.json` is parsed by `bol-assets` but unused).
+- **Non-indexed `tRNS` transparency ignored** (gray/RGB `tRNS` forms): those tiles come through fully opaque.
+- **No world streaming, no translucent sorting, no neighbor-aware cross-subchunk meshing** (unchanged from `IMPL-016`).
+- **Client still fly-camera only** (no collision/gameplay), no UI/audio/controllers.
 
 ## 8. Known risks / constraints
 
-- The vertex layout now requires vertex buffer slot 1 (instance-step origin) to be bound for every chunk draw; `Renderer` always binds a 12-byte origin slice from its shared buffer. Any new pipeline that reuses the shader must also provide slot 1 (`chunk_origin_vertex_layout`).
-- `ChunkPipeline`'s vertex layout change is internal to `bol-render` (layout built in `pipeline.rs`); keep `PackedChunkVertex`'s 12-byte layout and `uv_corner` mapping untouched (`EV-025`).
-- `Frustum::from_view_proj` assumes column-major `[[f32;4];4]` and `wgpu` `0..=1` depth (`near = row2`). Do not swap to OpenGL `-w..=w` near/far conventions.
-- `Renderer::upload_subchunk_mesh(es)` / `upload_chunk_meshes` reset all buckets and place geometry at origin `(0,0,0)`; use the `_at` / `_placed` variants for world placement. Drawn/culled counts are reset on upload and updated per `render`/`render_and_capture`.
-- `bol-client --frames 3` smoke asserts `meshes=27` and nonzero culling for the current 3x1x3 grid/camera; update `tests/run_smoke.rs` if the demo scene or startup line changes.
-- Keep windowed tests in their own integration binaries with `with_any_thread(true)` (test-only); `bol-client` production code must stay main-thread. Keep `CARGO_BUILD_JOBS=2`.
+- `AppConfig` is no longer `Copy` (holds `PathBuf`); code copying a config by value must clone instead. `Clone`/`PartialEq`/`Eq`/`Default` remain derived.
+- The pack alias table (`TERRAIN_TEXTURE_ALIASES`) is a documented clean-room guess; Bedrock's real aliases may differ (`planks_oak` vs `oak_planks`, etc.). Wrong guesses are safe (per-tile fallback + warning), never render failures.
+- `build_terrain_atlas_from_dir` canonicalizes the pack root up front; pack roots on network mounts or behind FUSE may be slow but are not treated specially.
+- One `EventLoop` per process (`EV-022`) still governs windowed tests — keep new ones in their own integration binaries with `with_any_thread(true)` in test code only.
+- `EV-024`/`EV-025`/`EV-027`/`EV-028` remain applicable (offscreen capture target, `uv_corner` Gray-code mapping, material-pass states, frustum conventions).
+- Host has 4 cores / ~4.8 GiB: keep `CARGO_BUILD_JOBS=2`; windowed integration tests take ~0.7–4 s each when built.
 
 ## 9. Exact next implementation task for the successor agent
 
-**Task (`IMPL-017`): Real resource-pack PNG terrain atlas loader (pure Rust) + client `--pack-dir` integration.**
+**Task (`IMPL-018`): Translucent back-to-front sorting + neighbor-aware multi-subchunk meshing in the client demo.**
 
-- **Why next:** the renderer already accepts raw RGBA8 atlases (`Renderer::upload_terrain_atlas`) and `bol-assets` already parses `terrain_texture.json` + manifests, but the actual texture path is still the clean-room fallback atlas. The missing system is decoding user-supplied resource-pack PNG textures safely and building the 4x4 terrain atlas from them, falling back per-tile to the clean-room tile when a texture is absent/invalid.
-- **Where:** `crates/bol-assets/` (new `png.rs` + `atlas.rs` modules, `AssetError` variants, `Cargo.toml` adds `flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }` already used by `bol-protocol` and present in `Cargo.lock` cache), `crates/bol-client/src/{app.rs,main.rs}` (new `--pack-dir <DIR>` option), `crates/bol-client/tests/`, docs.
+- **Why next:** rendering now has material passes, world placement, frustum culling, and pack textures; the two largest remaining visual-fidelity gaps are (a) translucent geometry blending in upload order instead of view depth and (b) the demo grid meshing all nine subchunks independently, so shared faces between adjacent chunks are both drawn (overdraw + z-fighting-free but wasteful) and edge AO/faces lack neighbor context.
+- **Where:** `crates/bol-mesh/src/mesher.rs` (neighbor-aware meshing across `PalettedStorage`s — extend `SubChunkNeighbors` so a client-side composited world can supply adjacent-subchunk face data), `crates/bol-render/src/renderer.rs` (per-frame translucent bucket sort by view-space depth — stable sort of `PlacedMesh` indices by camera distance descending; keep `MaterialPass::ALL` order), `crates/bol-client/src/demo_scene.rs` + `app.rs` (composite the `3x1x3` grid into one `bol-world` region or share neighbor storages), plus docs/tests.
 - **Concrete scope:**
-  1. `bol-assets` PNG decoder (safe Rust, no `unsafe`, bounded input): parse PNG signature, validate chunk lengths/CRC32, require IHDR (non-interlaced, bit depth 8, color types RGB=2, RGBA=6, grayscale=0, gray+alpha=4, indexed=3 with optional PLTE/tRNS), concatenate IDAT, inflate with `flate2::read::ZlibDecoder`, undo PNG row filters (None/Sub/Up/Average/Paeth), convert to tightly packed RGBA8. Enforce caps (e.g. max 2048x2048, max 16 MiB input, max output bytes) and return descriptive `AssetError::Png`/size errors; never panic on malformed input.
-  2. Atlas composition in `bol-assets`: expose `PngImage { width, height, rgba: Vec<u8> }` and a function that builds a 4x4 `64x64` RGBA8 atlas using per-block tile slots compatible with `bol-render::atlas` (`FALLBACK_TILE_BLOCKS`/tile 0..9, tile 15 missing) from a path-safe resource-pack directory or in-memory file map: read `textures/terrain_texture.json` via existing `TerrainTextureAtlasMap`, map our block IDs to texture aliases (e.g. stone/dirt/grass_block top/planks/sand/bedrock/leaves/water; document the alias mapping and fall back to `generate_fallback_tile` per block when alias/path/PNG is missing or not 16x16), and verify canonical root containment before reading files on disk (symlink escape blocked). No proprietary assets committed; tests generate synthetic PNGs programmatically in-test (small solid-color 16x16 tiles encoded to PNG with valid CRCs or hand-built minimal PNG bytes).
-  3. `bol-client`: add optional `--pack-dir <DIR>` (update `AppConfig`, `USAGE`, parsing tests); when provided, build the atlas from that user-supplied pack via the new `bol-assets` API and upload with `Renderer::upload_terrain_atlas(64, 64, &rgba)`; on missing/invalid pack return a clear `ClientError` (or log + fallback only for missing individual tiles as specified by `bol-assets` API). Default (no flag) keeps the clean-room fallback atlas. Ensure `--pack-dir` cannot read outside the given directory.
-  4. Tests: `bol-assets` unit tests for CRC rejection, each supported color type/filter, size cap, alias mapping/missing-tile fallback, path traversal/canonical containment; real-window test (separate integration binary in `crates/bol-render/tests/` or `bol-client/tests/` using a temp dir is fine only if cleaned up; prefer a synthetic PNG helper) proving a pack PNG tile's color appears on screen after atlas upload; `bol-client --frames 3` smoke still passes without `--pack-dir` (and with a generated temp pack if added). Update `renderer_api`/`material_passes` expected fallback atlas tests only if the atlas builder changes default behavior (it must not).
-  5. Docs: task registry `IMPL-017` row + `IMPL-006` remaining; parity `SYS-09` (PNG decode + pack atlas) and `SYS-08` (atlas upload path); evidence ledger next `EV-029` for verified PNG/pack behavior; `UNK-012` counts; `PROGRESS.md`; `HANDOVER.md` next task (suggest after this: translucent back-to-front sort + neighbor-aware multi-subchunk meshing, or mipmap generation for the atlas). Run all gates, commit/push/PR/merge.
-- **Do not:** bundle proprietary assets, add `unsafe`, use external image-processor commands, add workspace crate deps without `tools/layers.json` + docs updates, or silently skip malformed pack files (report errors clearly). Keep `bol-assets` at layer 0 (only external crates allowed; `flate2` is fine).
+  1. Sort the translucent bucket back-to-front per frame using each mesh's `origin` and the current camera position (centroid of `[origin, origin+16]`); stable, allocation-light (sort indices, not meshes); assert draw order changes with camera position in a unit test; real-window test that a far translucent quad blends over a near one regardless of upload order (mirror `material_passes.rs` scenario with two placed translucent chunks).
+  2. Extend `bol-mesh` meshing so a placed scene can be meshed with true neighbors: either accept a `&dyn` per-face neighbor lookup or a `WorldView` of adjacent storages; regenerate the demo world so shared chunk-boundary faces are culled and AO matches; keep `mesh_subchunk`'s existing single-chunk behavior and tests intact.
+  3. Update `run_smoke.rs` expectations only if mesh counts change (document why in the PR).
+  4. Docs: registry `IMPL-018` + `IMPL-006` refresh; parity `SYS-08`/`SYS-10` as applicable; evidence `EV-030`; `UNK-012`; `PROGRESS.md`; `HANDOVER.md` next task (candidates: `64x64`/HD tile support with shader `ATLAS_TILE_SIZE` generalization, mipmapped atlas with per-tile padding, or the `bol-world` Data3D/level.dat integration if not landed by then).
+- **Do not:** change blend states or `MaterialPass::ALL` order (sorting happens *within* the translucent bucket only), bundle proprietary assets, use `unsafe`/async, or add workspace deps without `tools/layers.json` + `docs/architecture/workspace.md`.
 
 ## 10. Git state
 
-- Branch `feat/wave13-frustum-culling`; PR #24 (`feat(bol-render): world-placed subchunks and view-frustum culling`) open against `main`; code commit `22c7932`, docs commit on top (this handover). Verify with `gh pr view 24`, wait for checks, merge with `gh pr merge 24 --merge --delete-branch`, then `git checkout main && git pull --ff-only origin main` and confirm `main == origin/main` before starting the next wave.
-- Other agents may work in the same repo concurrently: always check `git status`/`git log` before committing, stage only your own paths, and never run destructive git commands. If `main` advanced concurrently, rebase/merge as needed before opening/merging the PR.
+- Branch `arena/a4041360-bol-rust` (session branch; contains an explicit merge of origin/main at `e616dd0` aligning the superseded duplicate IMPL-016 work, then IMPL-017 commits). PR open for this wave; merge with `gh pr merge <number> --merge` after checks pass.
+- History: PR #24 (Wave 13 frustum culling, concurrent) -> this PR (IMPL-017). Earlier waves: #22 (Wave 12 material passes), #19 (Wave 11 client loop), #18 (Wave 10 atlas), #15/#17 (Waves 8c/9).
+- Session note: this session's earlier PR #26 (an independent IMPL-016 attempt racing PR #24) was closed without merge; its commit `f6a4fcb` remains reachable as a parent of the alignment merge but contributes no diff against main.

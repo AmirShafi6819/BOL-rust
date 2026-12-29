@@ -84,3 +84,31 @@ fn client_binary_help_and_bad_args_need_no_window() {
         "expected usage error, got:\n{bad_stderr}"
     );
 }
+
+#[test]
+fn client_binary_rejects_missing_pack_dir_with_clear_error() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    // The pack is loaded after renderer init, so this needs a display; it
+    // must fail with the asset error surfaced through `ClientError::Assets`
+    // and never render frames.
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--frames", "1", "--pack-dir", "/nonexistent-bol-pack-dir"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !output.status.success(),
+        "missing pack directory must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pack assets failed"),
+        "expected ClientError::Assets report, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("unreadable"),
+        "expected the underlying directory failure, got:\n{stderr}"
+    );
+}
