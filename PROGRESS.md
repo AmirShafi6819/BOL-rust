@@ -176,3 +176,10 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Hardware GL smoke `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5`: radeonsi, atlas 64x64, meshes=27, drew 18 of 27 (9 culled), rendered 5 frames.
 - All workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-mesh 7, bol-render 36 lib + 6 integration = 42, bol-client 22 lib + 2 integration = 24), check_layers, check_public_tree.
 - Next: docs sync (task registry IMPL-016, parity SYS-08, evidence EV-028, UNK-012 counts, HANDOVER next task IMPL-017), commit, push, PR, merge.
+
+## 2026-12-29 — IMPL-016 code PR #24 opened, docs synced
+
+- Code commit `22c7932` pushed to `feat/wave13-frustum-culling`; PR #24 opened.
+- Docs synced: task registry IMPL-016 row + IMPL-006 remaining; parity SYS-08 (counts 42/24, placed subchunks + frustum culling, remaining limitations); evidence EV-028; UNK-012 counts.
+- Remaining: rewrite HANDOVER.md for Wave 13 with next task IMPL-017, commit docs, wait PR #24 checks, merge, verify main == origin/main.
+- HANDOVER.md rewritten for Wave 13 with next task IMPL-017 (pure-Rust PNG decoder + resource-pack terrain atlas loader + `--pack-dir`).
