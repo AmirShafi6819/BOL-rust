@@ -121,7 +121,7 @@ DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         ->
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
 - Real-window layered render (`bol-render/tests/pack_atlas.rs`): single pack cyan stone renders; clean-room sand fallback renders; then layered stack [override dir with magenta stone only, base dir with cyan stone + JSON] builds a layered atlas with `TILE_STONE = magenta` and the magenta override renders on the actual GL framebuffer.
-- Real-window client smoke: default `--frames 3` unchanged (27 buckets, culling log); single empty pack unchanged (`pack atlas from "<dir>": 0 tile(s) from pack, 10 fallback tile(s)`); repeatable `--pack-dir` logs both layers and `pack atlas from 2 layer(s)`; `--pack-file` synthetic STORE archive logs archive layer and loads its terrain JSON; malformed pack/archive abort with `asset pack error:`.
+- Real-window client smoke: default `--frames 3` unchanged (27 buckets, culling log); single empty pack unchanged (`pack atlas from "<dir>": 0 tile(s) from pack, 10 fallback tile(s)`); repeatable `--pack-dir` logs both layers and `pack atlas from 2 layer(s)`; `--pack-file` synthetic STORE archive logs archive layer and loads its terrain JSON; malformed pack/archive aborts with `asset pack error:`.
 
 ## 7. Remaining limitations
 
@@ -169,3 +169,38 @@ DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         ->
 
 - Branch `feat/wave17-pack-stack` created from `main@7d988b5` (PR #29 neighbor-aware meshing merged; `main == origin/main` at branch start). Working tree contains the `IMPL-020` code + docs changes to commit and push, then open PR against `main`, watch `gh pr checks <N> --watch --interval 15`, merge with `gh pr merge <N> --merge --delete-branch`, sync `main` (`git checkout main && git pull --ff-only origin main`), verify `main == origin/main` before starting `IMPL-021`.
 - Other agents may push concurrently: check `git status`/`git log`/`git fetch origin` before pushing/merging; stage only this task's files; never run destructive git commands. Open PRs may exist elsewhere (#25 bol-world Data3D, #23 client capture/benchmark, #21 protocol packets).
+
+---
+
+# Wave 12b addendum — `bol-world` Data3D biomes + full chunk assembly (`IMPL-021`)
+
+**Date:** 2026-12-30 (parallel wave touching only `bol-world` + docs; zero code overlap with merged waves 12–17 and open PRs #21/#23/#25/#32 — but see the PR #25 note below)
+**Branch:** `feat/wave12b-world-data3d-chunk-assembly`
+
+## Why
+
+IMPL-005's second half ("`Data3D` biome decoder not yet started") was the documented unfinished system, and `bol-world` was untouched by the in-flight rendering/protocol waves when this work started. It was chosen deliberately to avoid conflicts while completing a real subsystem.
+
+## What was implemented
+
+- **`crates/bol-world/src/data3d.rs`** — full `Data3D` (`0x2B`) codec: 512-byte heightmap + **24** paletted 3D biome sections. `BiomeSection` supports the verified on-disk form: header `bpb << 1`, `u32 LE` no-overflow YZX words (same packing as block storage), `i32 LE` palette count omitted iff `bpb == 0` (single entry still present, zero words), `127` sentinel (clone previous section; both `0xFE`/`0xFF` header encodings decode). Strict decode (truncation, bad bpb, palette bounds, sentinel misuse, trailing bytes, wrong section count all named errors); encode never emits the sentinel. `Data3D::biome(x, world_y, z)` maps the full `-64..=319` column. 16 unit tests including byte-exact hand-built records.
+- **`crates/bol-world/src/chunk.rs`** — `ChunkColumn` (version 40/41 gated, `Data3D`, 24 optional SubChunk slots) with world-space `block`/`biome`/`heightmap` queries; `load_chunk`/`store_chunk` generic over a new `ChunkRecordStore` trait (map-backed in tests, `WorldStore` under `leveldb-storage`); legacy `0x76` version and pre-1.18 `Data2D` surfaced as named errors; `decode_digp_actors` for `i64 LE` actor id lists. 13 unit tests.
+- **`storage.rs`** — `impl ChunkRecordStore for WorldStore<F>` + a real on-disk full-column roundtrip test (store, flush, close, reopen, reload equal).
+
+## Evidence (`EV-033`, resolves `UNK-005`, half of `UNK-006`)
+
+All format facts verified against pinned sources (same method as `VER-004`): `pmmp/PocketMine-MP@5.23.3` (`composer.json` pins `bedrock-data ~2.15.0+bedrock-1.21.50`) `LevelDB.php` for section counts/palette/sentinel/serialization; `pmmp/ext-chunkutils2` `PalettedBlockArray.h` for the YZX axis order and word packing (biomes go through the same `fromData` as blocks — no transposition); `PM@5.44.3` `ChunkVersion.php` for version byte `41`. Heightmap index order remains the one uninterpreted piece (PM discards it on read); noted in `UNK-005` residue.
+
+## Verification
+
+`cargo test -p bol-world` 29/29 (default) and 36/36 (`--features leveldb-storage`, including the on-disk LevelDB roundtrip); workspace `fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, `check_layers.py` (15 crates), `check_public_tree.py` — all PASS, re-verified on top of `main@725c8d1` after the second ID renumber.
+
+## ID history + concurrent-work notes
+
+- This wave was drafted as `IMPL-018`/`EV-030` and renumbered twice as concurrent waves landed: wave 15 (translucent sort, PR #28, merged) took `IMPL-018`/`EV-030`; wave 16 (neighbor-aware meshing, PR #29, merged) took `IMPL-019`/`EV-031`; wave 17 (pack stack, PR #31, merged) took `IMPL-020`/`EV-032`. Final IDs: `IMPL-021`/`EV-033`. Next free IDs for successors at the time of writing: `IMPL-022`, `EV-034` (note: open PR #32 currently claims the already-merged `IMPL-020` and will need its own renumber).
+- Open PR #25 (`feat/wave13-world-data3d-leveldat`, forked from pre-wave-13 main) independently implements a smaller `data3d.rs` (single `0xFF` inherit-header constant, up-to-32 sections, section-local biome query) plus a `level_dat.rs` this wave does not include. If both are kept, merge this PR first (current with main, superset Data3D, adds chunk column assembly) and rebase PR #25 to contribute its `level_dat.rs` + cross-format integration tests, dropping its `data3d.rs` in favor of this one.
+
+## Next tasks this unblocks
+
+- Render a real saved world: `load_chunk` + per-subchunk `bol-mesh` meshing + `upload_subchunk_meshes_placed` (world placement already landed in `IMPL-016`); remaining work is wiring `load_chunk` output into the client scene plus a `level.dat`-driven spawn position.
+- `level.dat` parsing (8-byte header + LE NBT, `EV-009`) as its own small task — PR #25 already has a `level_dat.rs` to harvest; `UNK-006` remainder (header version 10 vs 3, tag `0x41` semantics) still needs a live save.
