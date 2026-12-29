@@ -1,124 +1,97 @@
-# HANDOVER — Wave 19: Per-Face Block Texture Layers + Upright Side Textures (`IMPL-022`)
+# HANDOVER — Wave 22: Dynamic Horizontal Subchunk-Window Streaming (`IMPL-025`)
 
-**Date:** 2026-12-29
-**Branch / PR:** `feat/wave19-per-face-tiles` (from `main@93f2d96`; PR TBD)
-**Scope:** `grass_block` now uses three distinct atlas tiles (grass top on `Up`, dirt on `Down`, dirt-with-turf side tile on the four horizontal faces) in `bol-assets`, `bol-mesh`, `bol-render` and `bol-client`; the atlas gained clean-room side tile slot `11` and pack aliases `grass_side`/`grass_block_side`; the chunk shader maps uploaded image row `0` to the top of side faces (fixing a pre-existing vertical mirror for side textures). No dependency changes; all other block tiles and slots `0..=10` unchanged.
+**Date:** 2026-12-30
+**Branch / PR:** `feat/wave22-chunk-streaming` (from `main@4d8d2a6`; PR TBD)
+**Scope:** `bol-client` no longer renders a static `3x1x3` demo grid. A new `bol-client::streaming` module owns a horizontal subchunk window around the camera's floor-divided subchunk center, loads chunks through a caller-supplied loader, neighbor-meshes only loaded window cells, skips work while the center is unchanged, and re-uploads the whole placed mesh set through the existing `Renderer::upload_subchunk_meshes_placed` when the camera crosses a `16`-block boundary. `bol-client` uses radius `1` seeded at the initial camera position so the initial `3x1x3` scene and logs are unchanged. No dependency or `bol-render`/`bol-world`/`bol-mesh` production-code changes.
 
 ## 1. What was implemented
 
-- **Clean-room grass side fallback (`crates/bol-assets/src/fallback.rs`):**
-  - `generate_fallback_tile("minecraft:grass_block_side")` returns a `16x16` opaque tile with the standard dirt base `[0x86, 0x60, 0x43, 0xFF]`, the deterministic bevel/grain pattern, and a jagged green turf band (`[0x5B, 0x9A, 0x3D, 0xFF]`) in image rows `y < 3` plus a deterministic row-3 jag (`y == 3 && (x*5 + 1) % 7 < 4`). Existing block tiles are byte-identical.
-  - New unit test `grass_side_tile_has_green_turf_band_over_dirt`: top row (`7,0`) green-dominant, middle (`7,7`) and bottom (`7,15`) red-brown dirt-dominant, opaque alpha, top != bottom.
-- **Atlas slot 11 (`crates/bol-render/src/atlas.rs`):**
-  - New `pub const TILE_GRASS_SIDE: u16 = 11`.
-  - `FALLBACK_TILE_BLOCKS` grows from 10 to 11 entries with `("minecraft:grass_block_side", TILE_GRASS_SIDE)`.
-  - Default fallback atlas now fills slot 11 (col `3`, row `2`); existing slots `1..=10` unchanged (slot `0` missing checkerboard, `10` oak leaves cutout, unused `12..=15` stay missing-texture).
-  - Module docs and unit test updated: `tile_index_for_block("minecraft:grass_block_side") == 11`, `TILE_GRASS_SIDE == 11`, and slot 11's first pixel equals `generate_fallback_tile` output.
-- **Pack alias catalog (`crates/bol-assets/src/pack_atlas.rs`):**
-  - `PACK_ATLAS_BLOCK_ALIASES` grows from 10 to 11 entries, appending `("minecraft:grass_block_side", 11, &["grass_side", "grass_block_side"])`.
-  - Empty-pack fallback count goes `10 -> 11`; existing tests that asserted counts were updated (`8 -> 9`, `9 -> 10`, `10 -> 11`; "unused slots" check now `12..=15`).
-  - New test `grass_side_alias_resolves_to_slot_11_and_layers_override_it`: base pack JSON mapping `grass_top`/`dirt`/`grass_side` loads slots `4`/`3`/`11`; an override layer PNG for `grass_side` wins slot 11 while the base JSON and top tile stay; the secondary `grass_block_side` alias also maps to slot 11.
-  - Layered stack priority, top-layer JSON semantics, traversal/symlink hard errors, and per-block fallback reporting are unchanged.
-- **Face-aware mesher (`crates/bol-mesh/src/mesher.rs`, `vertex.rs`):**
-  - `BlockRenderInfo.texture_layer: u16` is replaced by `pub face_texture_layers: [u16; 6]`, indexed by `Face as usize` (`Down=0`, `Up=1`, `North=2`, `South=3`, `West=4`, `East=5`). `BlockRenderInfo::AIR` uses `[0; 6]`.
-  - Added `BlockRenderInfo::uniform(layer, texture_layer, tint_rgb, tinted, emissive_light)` and `pub const fn texture_layer_for_face(&self, face: Face) -> u16`.
-  - `mesh_subchunk` packs `info.texture_layer_for_face(face)` for each emitted face.
-  - Translucent same-material face culling now compares the touching face pair: `n_info.texture_layer_for_face(face.opposite()) == info.texture_layer_for_face(face)` (opaque culling unchanged).
-  - Added `Face::opposite()` and `PackedChunkVertex::face()` accessor (unpacks the 3-bit normal id).
-  - AO, diagonal flip, flags, tinting, material passes and vertex bit layout are unchanged.
-  - New/updated tests: `per_face_layers_select_top_side_and_bottom_tiles` (single block emits 24 vertices: `Down=3`, `Up=4`, all four sides `11`); `translucent_face_culling_compares_touching_face_layers` (side-by-side `10` quads because East/West both use tile 2; stacked `12` quads because lower Up=3 touches upper Down=2); `face_opposite_pairs_are_symmetric`; `packed_vertex_size_is_12_bytes_and_roundtrips` also checks `face()`. `bol-mesh` tests `8 -> 11`.
-- **Demo scene (`crates/bol-client/src/demo_scene.rs`):**
-  - `resolve_block` resolves `BLOCK_GRASS` (`minecraft:grass_block`) to `face_texture_layers = [TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, TILE_GRASS_SIDE, TILE_GRASS_SIDE, TILE_GRASS_SIDE]`; every other block uses `BlockRenderInfo::uniform(...)` with the same tile on all faces, white tint, untinted, emissive 0.
-  - Demo mesh layer-set assertion includes `TILE_GRASS_SIDE`; resolver test checks grass face lookup; new `grass_block_meshes_with_top_side_and_bottom_tiles` meshes one grass block with `resolve_block` and asserts each face's four vertices carry the expected tile. `bol-client` unit tests `24 -> 25` (25 unit + 3 integration = 28).
-  - `run_smoke` expected pack log updated to `0 tile(s) from pack, 11 fallback tile(s)` in all three scenarios.
-- **Upright side-texture V mapping (`crates/bol-render/src/shader.rs`):**
-  - A real-window probe rendered a tile whose image rows `0..7` were red and `8..15` blue on a South quad: screen-top pixels sampled the high (blue) rows, proving uploaded texture row 0 was landing at the bottom of side faces (WebGPU samples `v=0` from data row 0; `bol-mesh` top corners `2`/`3` had `v=1`).
-  - `vs_main` now computes `corner_v = select(1.0, 0.0, uv_corner >= 2u)`, so top-face vertices (`2`/`3`) sample image row 0 and bottom vertices (`0`/`1`) sample the last row. Side textures now render upright for both fallback tiles and user pack PNGs.
-  - Explicit mip LOD math is unaffected (`dpdx`/`dpdy` magnitudes unchanged). The shader docs describe the corner mapping/upright contract.
-  - `crates/bol-render/tests/renderer_atlas.rs` updated: missing-tile checks use `quad_with_corners(MISSING_TILE_INDEX, [0, 1, 2, 3])` (center samples the checkerboard); `uv_corner` color test expectations now reflect upright mapping: corner 0 (bottom-left) -> texel `(0,15)` white; 1 (bottom-right) -> `(15,15)` blue; 2 (top-right) -> `(15,0)` green; 3 (top-left) -> `(0,0)` red.
-- **Real-window per-face proof (`crates/bol-render/tests/pack_atlas.rs`, extended):**
-  - Added `encode_rgba_png(width, height, color_at)` helper (generalizes `encode_solid_rgba_png`) and `pixel_at(frame, x, y)` helper.
-  - New scenario builds a synthetic pack mapping `grass_top`/`dirt`/`grass_side` to `64x64` atlas slots `4`/`3`/`11`; `grass_side.png` has top 8 rows green `[40, 200, 40, 255]` and bottom 8 rows brown `[160, 90, 40, 255]` (rendered through sRGB output predicates).
-  - Asserts `pack_blocks == ["minecraft:dirt", "minecraft:grass_block", "minecraft:grass_block_side"]` and atlas pixels at `(TILE_DIRT,0,0)`, `(TILE_GRASS_BLOCK,0,0)`, `(TILE_GRASS_SIDE,0,0)`, `(TILE_GRASS_SIDE,15,15)`.
-  - Resolves tiles through `BlockRenderInfo::texture_layer_for_face(Face::South/Up/Down)`, uploads each quad, and asserts: side quad upper half green / lower half brown (upright), Up face green, Down face brown. Passes on hardware GL `radeonsi`.
-- **Tests / counts:** `bol-render` lib `41` + integration `9` = `50` (unchanged counts, tests extended); `bol-client` `25` unit + `3` integration = `28`; `bol-assets` `29`; `bol-mesh` `11`.
+- **New streaming module (`crates/bol-client/src/streaming.rs`):**
+  - `pub const DEFAULT_STREAM_RADIUS: i32 = 1;`
+  - `pub struct ChunkPos { pub x: i32, pub z: i32 }` with:
+    - `ChunkPos::from_world_position(Vec3) -> Self` using floor division (`-0.01 / 16` -> `-1`, `15.99` -> `0`, `16.0` -> `1`).
+    - `ChunkPos::origin(self) -> [f32; 3]` returning `[x as f32 * 16, 0.0, z as f32 * 16]` (single horizontal `y=0` render layer).
+  - `pub struct StreamUpdate { center, generation, loaded, added, removed, mesh_bucket_count }` — `generation` starts at `1` on the first update and increments per rebuild; `added`/`removed` diff the **actually loaded** coordinate sets (sparse loaders returning `None` are counted accurately); `mesh_bucket_count` counts non-empty opaque/cutout/translucent buffers.
+  - `pub struct ChunkStreamer` with:
+    - `new(horizontal_radius: i32)` (negative clamped to `0`), `horizontal_radius()`, `center() -> Option<ChunkPos>`, `generation() -> u64`, `scene() -> &[PlacedSubChunk]`.
+    - `update(&mut self, position: Vec3, load: impl FnMut(ChunkPos) -> Option<PalettedStorage>) -> Option<StreamUpdate>`:
+      - First update always establishes the center.
+      - Same center subchunk as previous update -> returns `None` immediately **without calling `load`** or re-meshing.
+      - Center change -> iterates the `(2r+1)^2` grid row-major (`dz` outer, `dx` inner), saturating coordinate offsets, calls `load` per cell, stores returned storages in deterministic order, diffs loaded coords against the previous loaded set for `added`/`removed`.
+      - Meshes every loaded cell via `bol_mesh::mesh_subchunk` with `SubChunkNeighbors` referencing only other **loaded** cells in the new window (`west`/`east`/`north`/`south`; `up`/`down` empty). Chunks outside the new window are never used as neighbors, so window-edge blocks regain exterior faces; adjacent loaded chunks still cull shared opaque boundary faces. Uses `demo_scene::resolve_block`.
+      - Replaces the stored scene atomically and returns the summary.
+- **Client integration (`crates/bol-client/src/app.rs`, `lib.rs`):**
+  - `ClientApp` holds `streamer: Option<ChunkStreamer>`.
+  - Startup creates `ChunkStreamer::new(DEFAULT_STREAM_RADIUS)`, calls `update(camera.position, |_| Some(demo_scene::build_demo_storage()))` (initial camera `(8, 13.5, 24)` -> center `(0, 1)`, `9` chunks, `27` buckets — identical to the previous `3x1x3` scene), uploads `streamer.scene()` through `upload_subchunk_meshes_placed`, and keeps the existing startup log line (`meshes=27 (9 placed subchunks 3x1x3: ...)`).
+  - Each frame after `controller.apply_movement`: calls `streamer.update(camera.position, |_| Some(demo_scene::build_demo_storage()))`; if it returns `Some(update)`, re-uploads `streamer.scene()` (replacing the renderer's placed mesh set), updates `mesh_count`/`subchunk_count`, and logs:
+    `bol-client: stream window -> chunk (x, z): N subchunk(s), M mesh bucket(s) (opaque=... cutout=... translucent=...; +A loaded, -R unloaded, generation G)`.
+  - `lib.rs` module docs list `streaming`; `demo_scene::build_demo_scene` remains for tests/compatibility.
+- **Real-window streamed replacement proof (`crates/bol-render/tests/frustum_culling.rs`, extended):**
+  - After the existing placement/culling/black-clear assertions, replaces the two-uploaded-chunk scene with a single shifted red chunk at origin `[8, 0, -8]` via `upload_subchunk_meshes_placed`, asserting returned upload count `1` and `renderer.mesh_count() == 1` (replace-not-append).
+  - Moves the camera to `(16, 8, 24)` looking at the new chunk and captures a real frame: `drawn_mesh_count() == 1`, `culled_mesh_count() == 0`, **zero green pixels** from the old window's chunk, red pixels present, and center pixel red. Passes on hardware GL `radeonsi`.
+- **Tests / counts:**
+  - `bol-client`: `29` lib unit tests (`25 -> 29`, 4 new streaming tests) + `3` integration = `32` total.
+    - New tests: floor division/origin/radius clamp; initial demo-window equality (`scene == build_demo_scene()`), same-center update returns `None` with zero loader calls, `+X` shift (`+3/-3`, origin set updated), negative-coordinate shift (`0, -1` window spans z `-32..=0`); loaded-neighbor-only boundary culling (two touching blocks -> 5 quads each, then removing the west chunk restores 6 quads on the east block); radius `0` (1 chunk/3 buckets) and radius `2` (25 chunks, `-32..=32` x span, empty storages -> 0 buckets).
+  - `bol-render`: `50` tests (`41` lib + `9` integration) — counts unchanged, `frustum_culling` extended with the streamed-replacement scenario.
+  - Full workspace (`bol-assets` 29, `bol-mesh` 11, etc.) all pass, 0 failures.
 
 ## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `crates/bol-assets/src/fallback.rs` | `minecraft:grass_block_side` clean-room tile + unit test |
-| `crates/bol-assets/src/pack_atlas.rs` | 11-entry alias table (slot 11), updated docs/counts, layered grass-side alias test |
-| `crates/bol-mesh/src/mesher.rs` | `face_texture_layers`, `uniform`, `texture_layer_for_face`, per-face emit + translucent pair culling, 2 new tests |
-| `crates/bol-mesh/src/vertex.rs` | `Face::opposite()`, `PackedChunkVertex::face()`, face symmetry test |
-| `crates/bol-mesh/src/lib.rs` | crate docs (per-face selection, face-pair culling) |
-| `crates/bol-client/src/demo_scene.rs` | per-face grass resolution, uniform helper, docs, resolver + mesher tests |
-| `crates/bol-client/tests/run_smoke.rs` | 11 fallback tile log expectation |
-| `crates/bol-render/src/atlas.rs` | `TILE_GRASS_SIDE = 11`, 11-entry `FALLBACK_TILE_BLOCKS`, docs/tests |
-| `crates/bol-render/src/shader.rs` | upright `corner_v` mapping + docs |
-| `crates/bol-render/tests/pack_atlas.rs` | synthetic grass per-face pack scenario (upright split side PNG + top/bottom faces) |
-| `crates/bol-render/tests/renderer_atlas.rs` | upright corner expectations + full-corner missing-tile check |
-| `docs/project/task-registry.md` | `IMPL-022` row; `IMPL-006` remaining refresh; `IMPL-021` merged PR #33 |
-| `docs/compatibility/parity-matrix.md` | `SYS-08`/`SYS-09` counts, per-face/upright description, limitations |
-| `docs/research/evidence-ledger.md` | `EV-034` |
-| `docs/research/open-unknowns.md` | `UNK-012` verification counts |
+| `crates/bol-client/src/streaming.rs` | New `ChunkPos`, `StreamUpdate`, `ChunkStreamer`, `DEFAULT_STREAM_RADIUS` + 4 unit tests |
+| `crates/bol-client/src/lib.rs` | Registers and documents `pub mod streaming`; crate docs updated |
+| `crates/bol-client/src/app.rs` | Creates/updates streamer, uploads initial streamed scene, rebuilds/replaces on chunk-boundary crossing, logs window shifts |
+| `crates/bol-render/tests/frustum_culling.rs` | Extends real-window test with streamed scene replacement (`uploaded=1`, old green pixels gone, new red chunk renders) |
+| `docs/project/task-registry.md` | New `IMPL-025` row; `IMPL-006` remaining/implemented summary refreshed |
+| `docs/compatibility/parity-matrix.md` | `SYS-08` counts (`bol-client` 32 = 29+3) + streaming description/limitations |
+| `docs/research/evidence-ledger.md` | `EV-037` (streaming window/replacement evidence) |
+| `docs/research/open-unknowns.md` | `UNK-012` test counts and streamed replacement note |
 | `HANDOVER.md`, `PROGRESS.md` | This handover + progress log |
 
-No changes to `bol-world`, dependencies, `Cargo.lock`, `tools/layers.json`, or architecture docs.
+No changes to `Cargo.toml`, `Cargo.lock`, `tools/layers.json`, `bol-world`, `bol-mesh`, `bol-assets`, or `bol-render/src`.
 
 ## 3. Public API changed/added
 
 ```rust
-// bol-assets::fallback (behavior)
-pub fn generate_fallback_tile(block_id: &str) -> RgbaTile; // supports "minecraft:grass_block_side"
+// bol-client::streaming (new module)
+pub const DEFAULT_STREAM_RADIUS: i32 = 1;
 
-// bol-assets::pack_atlas
-pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 11]; // was 10, + grass_block_side -> 11
-
-// bol-render::atlas
-pub const TILE_GRASS_SIDE: u16; // 11
-pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 11]; // was 10
-
-// bol-mesh::mesher
-pub struct BlockRenderInfo {
-    pub layer: BlockRenderLayer,
-    pub face_texture_layers: [u16; 6], // replaced `texture_layer: u16`
-    pub tint_rgb: [u8; 3],
-    pub tinted: bool,
-    pub emissive_light: u8,
-}
-impl BlockRenderInfo {
-    pub const AIR: Self;
-    pub const fn uniform(
-        layer: BlockRenderLayer,
-        texture_layer: u16,
-        tint_rgb: [u8; 3],
-        tinted: bool,
-        emissive_light: u8,
-    ) -> Self;
-    pub const fn texture_layer_for_face(&self, face: Face) -> u16;
+pub struct ChunkPos { pub x: i32, pub z: i32 }
+impl ChunkPos {
+    pub fn from_world_position(position: Vec3) -> Self;
+    pub fn origin(self) -> [f32; 3];
 }
 
-// bol-mesh::vertex
-impl Face {
-    pub const fn opposite(self) -> Self;
+pub struct StreamUpdate {
+    pub center: ChunkPos,
+    pub generation: u64,
+    pub loaded: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub mesh_bucket_count: usize,
 }
-impl PackedChunkVertex {
-    pub const fn face(self) -> Face;
+
+pub struct ChunkStreamer { /* private */ }
+impl ChunkStreamer {
+    pub fn new(horizontal_radius: i32) -> Self;
+    pub fn horizontal_radius(&self) -> i32;
+    pub fn center(&self) -> Option<ChunkPos>;
+    pub fn generation(&self) -> u64;
+    pub fn scene(&self) -> &[PlacedSubChunk];
+    pub fn update<F>(&mut self, position: Vec3, load: F) -> Option<StreamUpdate>
+    where F: FnMut(ChunkPos) -> Option<PalettedStorage>;
 }
 ```
 
-Breaking (in-tree only): `BlockRenderInfo` struct field `texture_layer` was replaced by `face_texture_layers`; any external struct literals need `face_texture_layers` or `BlockRenderInfo::uniform`. `bol-client` / `bol-mesh` tests were updated.
+No breaking changes to existing public APIs. The streamer depends only on crates `bol-client` already declared (`bol_mesh`, `bol_render`, `bol_world`, `glam`).
 
 ## 4. How to run
 
 ```bash
-cargo test -p bol-assets --lib                                   # 29 tests
-cargo test -p bol-mesh --lib                                     # 11 tests
-cargo test -p bol-client --lib                                   # 25 tests
-DISPLAY=:0.0 cargo test -p bol-client                            # 25 lib + 3 integration
-DISPLAY=:0.0 cargo test -p bol-render --test pack_atlas          # per-face/upright real-window test
-DISPLAY=:0.0 cargo test -p bol-render --test renderer_atlas      # upright corner mapping
+cargo test -p bol-client --lib                                   # 29 tests
+DISPLAY=:0.0 cargo test -p bol-client                            # 29 lib + 3 integration
+DISPLAY=:0.0 cargo test -p bol-render --test frustum_culling    # real-window streaming replacement + culling
 DISPLAY=:0.0 cargo test -p bol-render --all-targets              # 50/50
 DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5            # hardware GL client smoke
 DISPLAY=:0.0 cargo test --workspace
@@ -130,65 +103,54 @@ DISPLAY=:0.0 cargo test --workspace
 cargo fmt --all -- --check                                                    -> PASS
 CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings      -> PASS
 DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                        -> PASS
-  bol-render: 41 lib + 9 integration = 50
-  bol-client: 25 lib + 3 integration = 28
+  bol-render: 41 lib + 9 integration = 50 (frustum_culling extended)
+  bol-client: 29 lib + 3 integration = 32
   bol-assets: 29 lib
   bol-mesh: 11 lib
 python3 tools/check_layers.py                                                 -> OK (15 crates verified)
 python3 tools/check_public_tree.py                                            -> OK
-DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         -> exit 0
+DISPLAY=:0.0 cargo run -p bol-client -- --frames 5 (timeout 90)               -> exit 0
   radeonsi hardware GL, atlas=(64, 64), meshes=27, frame 1 drew 18/27 (9 culled)
 ```
 
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
-- Orientation probe (temporary real-window test, removed after): a `16x16` tile with red image rows `0..7` and blue rows `8..15` on a South quad showed screen y=52..60 blue and y=64..76 red — image row 0 was at the bottom of the face. After the `corner_v` fix, the permanent `pack_atlas` test renders a top-green/bottom-brown `grass_side` PNG and asserts green in the upper half and brown in the lower half (`pixel_at` at `center_y - 10` / `+ 10`), plus green Up face and brown Down face through `BlockRenderInfo::texture_layer_for_face`.
-- `renderer_atlas` corner-color test passes with upright mapping: constant-corner vertices sample `(0,15)` white for corner 0, `(15,15)` blue for corner 1, `(15,0)` green for corner 2, `(0,0)` red for corner 3. Missing tile center uses full-corner quad -> magenta checker center.
-- Existing real-window tests (`material_passes`, `frustum_culling`, `atlas_mipmaps`, `translucent_sort`, `renderer_api`, `window_one_frame`, `window_smoke`) and `bol-client` smokes pass unchanged (sRGB output predicates account for `[40,200,40]` displaying ~`[110,229,110]` and `[160,90,40]` displaying warm brown).
-- `bol-client --frames 5` renders the `3x1x3` demo grid on hardware GL with per-face grass meshing (27 buckets, 18 drawn / 9 culled).
+- Extended `frustum_culling` test executes on hardware GL `radeonsi` (backend `Gl`) via `DISPLAY=:0.0`; full workspace run also executed the spawned `bol-client --frames 3` real-window smoke and every other windowed integration binary in its own process.
+- The streamed replacement assertion checks GPU pixels, not just counters: after replacing the uploaded scene, the previous green chunk produces `0` green pixels, the shifted red chunk renders `> 20` red pixels, and the center ray hits the red chunk.
+- `bol-client` startup log on hardware GL is byte-for-byte behavior-compatible with the previous demo grid: `meshes=27 (9 placed subchunks 3x1x3: opaque=9 cutout=9 translucent=9)` and `frame 1 frustum culling: drew 18 of 27 mesh bucket(s) (9 culled)`.
 
 ## 7. Remaining limitations
 
-- **Per-face scope:** only `minecraft:grass_block` has distinct face tiles. All other blocks use one tile on all six faces; the atlas remains a fixed `4x4` grid with 12 catalog entries (`0..=11`).
-- **Tint:** grass/leaves are untinted (`tint_rgb = [255,255,255]`, `tinted = false`); no biome tint palette yet. The fallback grass/side tiles already carry baked green colors, so a future tint wave should decide whether fallback tiles become neutral gray or tint factors are normalized.
-- **Top/bottom orientation:** the upright V rule applies to all faces uniformly; `Up`/`Down` faces have no natural "up" so their texture rotation is unchanged/arbitrary as before (not normalized per face).
-- **Filtering/mips:** nearest filtering only; cutout alpha uses averaged mip alpha (from `IMPL-021`).
-- **Pack scope:** no `manifest.json` loading/validation in `PackLayer`/`PackStack` or client yet; fixed alias table; no per-face textures beyond grass; no entity/block model JSON.
-- **World scope:** fixed `3x1x3` demo grid, no streaming/dynamic chunks; translucent sorting per subchunk bucket only.
-- Verified only on hardware GL `radeonsi`; Vulkan not exercised.
+- **Single layer:** streaming is horizontal only (`y = 0`, one subchunk tall); no vertical chunk sections, world height, or LOD.
+- **Synchronous full-window rebuild:** a center-chunk change reloads and re-meshes every cell in the `(2r+1)^2` window on the main thread; unchanged chunks within an overlapping window are not reused from a cache, and there is no async/background loading or dirty-chunk tracking. Same-center frames are fully skipped.
+- **Demo loader:** the client loader is still `|_| Some(demo_scene::build_demo_storage())`; no `bol-world::WorldStore` (LevelDB) or network chunk source is wired into streaming yet, and no persistence/unloaded-chunk storage.
+- **Radius fixed at `1`:** `DEFAULT_STREAM_RADIUS` is not exposed as a CLI flag yet; `ChunkStreamer::new` supports other radii.
+- **Unmerged parallel waves:** this branch starts from `main@4d8d2a6`; earlier delivered PRs (manifest, Data3D, gameplay packets, capture flags, tint, cutout mipmaps) remain unmerged and are not depended on here. `docs/research/evidence-ledger.md` uses `EV-037` to avoid collisions with `EV-035`/`EV-036` on those branches; reconcile evidence/task IDs if those branch docs land later.
+- **Other known rendering gaps unchanged:** no linear/anisotropic filtering, translucent sorting per subchunk bucket only (not per triangle), fixed `4x4` atlas/12 catalog entries, no HUD/UI pass, no entity/block models.
 
 ## 8. Known risks / constraints
 
-- **`Face` index order is part of the public contract:** `face_texture_layers` is indexed by `Face as usize` (`Down=0, Up=1, North=2, South=3, West=4, East=5`); keep `Face::ALL` order and array comments in lockstep if adding faces.
-- **Translucent culling now depends on `face.opposite()`:** comparing touching face tiles is correct for per-face translucent blocks; uniform translucent blocks still cull identically. Keep `Face::opposite()` symmetric (unit tested).
-- **Upright V flip changes texture orientation globally:** any future test/code assuming image row 0 was at the bottom of a face must use the new upright convention. Do not revert `corner_v` without updating `renderer_atlas` corner expectations and `pack_atlas` split side test. The flip does not alter mip LOD math.
-- **Slot 11 must stay non-colliding:** `TILE_GRASS_SIDE = 11` maps to `col 3, row 2` in the 4x4 atlas; unused slots `12..=15` remain missing-texture. Do not renumber existing slots `1..=10`.
-- **Fallback grass-side orientation:** the generator places turf at image rows `0..=3` (image top); with upright V this renders at the top of side faces. If `corner_v` ever changes, update the fallback tile band or the unit test accordingly.
-- **Fallback count strings:** `bol-client` smoke asserts `0 tile(s) from pack, 11 fallback tile(s)`; adding another catalog entry requires updating `PACK_ATLAS_BLOCK_ALIASES`, `FALLBACK_TILE_BLOCKS`, `bol-assets` count assertions, `bol-render` fallback count tests (`pack_atlas.rs`), and `run_smoke.rs`.
-- Keep `CARGO_BUILD_JOBS=2` (4 cores / ~4.8 GiB RAM host). One `EventLoop` per process for windowed integration tests.
-- Stage only this task's files; check `git status`/`git log`/`gh pr list` before pushing/merging because concurrent agents may push to `main`.
+- **Coordinate floor division is a contract:** `ChunkPos::from_world_position` must keep using `f32::floor` (not `as i32` truncation) so negative coordinates map to the correct negative chunk; one unit test pins negative values.
+- **Loaded-neighbor-only meshing:** `ChunkStreamer::update` must only look up neighbors inside the newly loaded window; reusing the previous scene's chunks as meshers would cull boundary faces against invisible chunks. The loaded-neighbor test pins both culling when both chunks are present and face restoration when the neighbor leaves the window.
+- **`upload_subchunk_meshes_placed` replaces the whole placed set** (existing renderer behavior); calling it with the streamer's scene on every shift is intentional. Do not switch to an append-style API without adding explicit per-mesh removal.
+- **Same-center fast path must not call `load`:** it is relied on to avoid per-frame work while walking inside one chunk; the unit test asserts `loader_calls == 0`.
+- **No `unsafe`, no new dependencies, branch-only work, `CARGO_BUILD_JOBS=2`, one winit `EventLoop` per process.** Stage only this task's files; check `git status`/`gh pr list` before pushing because concurrent agents may push to `main`.
+- Windowed tests execute on hardware GL `radeonsi` (`DISPLAY=:0.0`); Vulkan not exercised.
 
 ## 9. Exact next implementation task for the successor agent
 
-**Task (`IMPL-023`): Manifest-driven pack metadata loading and validation in `PackLayer`/`PackStack` + client logging (`bol-assets` + `bol-client`, with real-window/CLI tests).**
+**Task (`IMPL-026`): Per-triangle back-to-front translucent sorting within a subchunk mesh (`bol-render`, with a real-window proof).**
 
-- **Why next:** `bol-assets::manifest::PackManifest` already parses/validates Bedrock `manifest.json` (`format_version` 1/2, UUID checks, `is_resource_pack()`), but `PackLayer` never loads `manifest.json` — pack layers are identified only by CLI label, there is no layer metadata or manifest validation at load time. This is the next remaining gap on the rendering/assets milestone (per the `IMPL-006` remaining list).
-- **`bol-assets::manifest`:** keep existing `PackManifest::parse_json` and add a bounded byte entry point if useful (e.g. `parse_bytes(&[u8]) -> Result<Self>` enforcing `MAX_MANIFEST_JSON_BYTES` and UTF-8; reuse existing error types `AssetError::InvalidManifest` / `AssetError::Json`). Optionally improve validation: require non-empty `header.name`, and at most/at least rules as appropriate. Do not change `PackHeader`/`PackModule`/`PackManifest` field names without updating existing manifest tests.
-- **`bol-assets::pack_stack`:**
-  - Add `manifest: Option<PackManifest>` to `PackLayer` and `pub fn manifest(&self) -> Option<&PackManifest>`.
-  - On `PackLayer::from_dir` and archive constructors (`from_archive`, `from_archive_bytes`, `from_archive_file`): after indexing/parsing the layer, read normalized `manifest.json` bounded to `MAX_MANIFEST_JSON_BYTES`; if absent -> `manifest = None` (backward compatible: all existing test packs and CLI smokes without a manifest must keep working); if present -> parse with `PackManifest::parse_json` and reject malformed manifests or manifests without a `"resources"` module (`!is_resource_pack()`) with a clear `AssetError::InvalidManifest(...)` (or `AssetError::Json` for JSON syntax errors; document the choice). Missing files return `Ok(None)` from `read_bounded` — use that.
-  - `PackLayer::from_archive` currently returns `Self` (infallible). Either change it to `Result<Self>` and update the few in-tree callers (`from_archive_bytes`/`from_archive_file` already return `Result`), or validate inside the fallible constructors after constructing and add a private `with_manifest` helper; pick the cleanest API and document it in handover. `LayerSource::MetadataOnly` layers have no bytes -> `manifest = None`.
-  - Keep canonical path confinement/symlink checks for `manifest.json` via the existing `read_normalized_bounded` path; `manifest.json` must be indexed like any file (directory `entry_count` increases if a pack adds it, and `MAX_PACK_LAYER_FILES` applies).
-- **`bol-client::app`:** when loading each `--pack-dir`/`--pack-file` layer, after `PackLayer` construction and the existing `pack layer N: ...` log, if `layer.manifest()` is `Some(m)`, log manifest metadata, e.g. `bol-client: pack layer N manifest: "name" version=major.minor.patch (format_version=F, uuid=..., resources=true)` — keep existing log lines unchanged so current smoke assertions still pass. Malformed/invalid manifests should fail with the existing clear `asset pack error: ...` path. Update `USAGE` only if behavior/options change (no new flags required).
-- **Tests:**
-  - `bol-assets`: directory layer with valid `manifest.json` exposes parsed manifest; layer without manifest has `None`; malformed JSON manifest -> error; valid JSON manifest missing resources module / bad UUID / unsupported `format_version` -> error; archive layer with manifest works; traversal/symlink manifest path still rejected; `PackStack` priority unchanged. Update `bol-assets` test counts/docs.
-  - `bol-client`: unit test for manifest log formatting helper if extracted; `run_smoke` add a `--pack-dir` with a valid `manifest.json` (plus existing terrain JSON/PNG) asserting the manifest log line and successful exit; a malformed manifest run fails with `asset pack error:` and manifest message. Keep existing no-manifest scenarios passing.
-  - Full gates: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace`; `python3 tools/check_layers.py`; `python3 tools/check_public_tree.py`; hardware GL `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5`.
-  - Docs sync: `IMPL-023` row + `IMPL-006` remaining (drop "without manifest-driven pack selection/validation" or narrow to "manifest metadata is validated/logged per layer; no automatic pack selection"); parity `SYS-09`; evidence next `EV-035`; `UNK-012` counts; new `HANDOVER.md`; `PROGRESS.md`.
-- **Do not:** make `manifest.json` mandatory for existing packs (would break current tests/smokes and simple packs), alter the 4x4 atlas layout/slots (`0..=11`), change per-face grass behavior or the upright V mapping, change CLI flags/priority order, add dependencies (serde/serde_json already present in `bol-assets`), or bundle proprietary pack files.
+- **Why next:** `IMPL-018` sorts translucent draw buckets farthest-first per subchunk AABB center, which still mis-orders overlapping translucent faces inside one subchunk mesh. This is the main remaining in-renderer correctness gap on the docs' limitation list and is independent of the unmerged pack/tint branches.
+- **Approach sketch:**
+  - Keep `MaterialPass::ALL` draw order and `Renderer::translucent_draw_order()` (bucket order) unchanged as the outer ordering; add an inner triangle ordering for each translucent placed mesh.
+  - Extract a pure, unit-testable sort helper (e.g. `sort_translucent_indices(vertices, indices, view_pos) -> Vec<u32>`) that groups each quad's 6 indices and orders quads back-to-front by squared distance from the camera to the quad center/centroid (deterministic tie-break by original quad index), preserving each quad's existing diagonal/flip winding so back-face culling stays intact.
+  - In `Renderer`, upload/maintain the sorted index buffer for translucent meshes per frame (or per-mesh dynamic index buffer written before draw when camera moves); do not disturb opaque/cutout static buffers or their batch path. Update `upload_subchunk_mesh*`/`upload_chunk_meshes` so translucent indices are still validated and stored on CPU for re-sorting.
+  - Add unit tests for the pure helper (two overlapping quads order flips with camera side, deterministic ties, non-multiple-of-6 index validation behavior) and a real-window `tests/translucent_sort.rs` extension with two overlapping translucent quads **in the same subchunk** whose per-bucket distance is identical: verify the pixel composite flips correctly when the camera moves around them, proving per-triangle ordering (existing bucket test uses two separate buckets and must keep passing).
+  - Keep `unsafe_code = "forbid"`, no new dependencies, and all existing gates (`fmt`, workspace clippy `-D warnings`, `DISPLAY=:0.0 cargo test --workspace`, `check_layers.py`, `check_public_tree.py`, hardware GL client smoke). Update task registry `IMPL-026` + `IMPL-006`/parity `SYS-08`, `EV-038`, `UNK-012` counts, `HANDOVER.md`, `PROGRESS.md`; push branch, open PR unmerged, run CI.
+- **Do not:** reorder opaque/cutout passes, change alpha discard/blend/depth semantics, merge unmerged PR branches, or depend on APIs from PRs #36-#42 while they remain unmerged.
 
 ## 10. Git state
 
-- Branch `feat/wave19-per-face-tiles` created from `main@93f2d96` (Wave 18 `IMPL-021` merged via PR #33; `main == origin/main` at branch start).
-- Working tree contains the uncommitted `IMPL-022` code + tests + docs: `crates/bol-assets/src/{fallback.rs,pack_atlas.rs}`, `crates/bol-mesh/src/{lib.rs,mesher.rs,vertex.rs}`, `crates/bol-client/src/demo_scene.rs`, `crates/bol-client/tests/run_smoke.rs`, `crates/bol-render/src/{atlas.rs,shader.rs}`, `crates/bol-render/tests/{pack_atlas.rs,renderer_atlas.rs}`, `docs/project/task-registry.md`, `docs/compatibility/parity-matrix.md`, `docs/research/evidence-ledger.md`, `docs/research/open-unknowns.md`, `PROGRESS.md`, `HANDOVER.md`.
-- Next steps: re-run full gates if any further edits, stage only these files, commit on `feat/wave19-per-face-tiles`, push, open PR against `main`, watch `gh pr checks <N> --watch --interval 15`, merge with `gh pr merge <N> --merge --delete-branch`, sync `main` (`git checkout main && git pull --ff-only origin main`), verify `main == origin/main` before starting `IMPL-023` on a fresh branch. Watch for concurrent agent pushes/PRs before merging; never run destructive git commands.
+- Branch `feat/wave22-chunk-streaming` created from `main@4d8d2a6` (`main == origin/main` at branch start); uncommitted task work includes `crates/bol-client/src/{streaming.rs,lib.rs,app.rs}`, `crates/bol-render/tests/frustum_culling.rs`, the five docs files above, `HANDOVER.md`, and `PROGRESS.md`.
+- Next steps: stage only these files, commit on `feat/wave22-chunk-streaming`, push, open PR against `main`, watch `gh pr checks <N> --watch --interval 15`; leave unmerged per user requirement. Do not touch `main` or other agents' branches.
