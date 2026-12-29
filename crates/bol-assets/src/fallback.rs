@@ -74,6 +74,28 @@ pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
     // Cutout foliage: deterministic transparent gaps (alpha 0) between opaque
     // leaf pixels so the cutout pipeline's alpha test produces visible holes.
     let cutout = block_id == "minecraft:oak_leaves";
+    // Grass side (`IMPL-022`): dirt body with a green top band, so the
+    // grass-block side face reads as "dirt with grass overhang" without any
+    // biome tint (only the top face carries the green tint).
+    if block_id == "minecraft:grass_side" {
+        let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
+        for y in 0..FALLBACK_TILE_SIZE {
+            for x in 0..FALLBACK_TILE_SIZE {
+                let band = y < 4 || (y == 4 && ((x * 7) & 0x03) < 2);
+                let base = if band {
+                    [0x5B, 0x9A, 0x3D, 0xFF]
+                } else {
+                    [0x86, 0x60, 0x43, 0xFF]
+                };
+                let edge = x == 0 || x == 15;
+                let grain = (((x * 37) ^ (y * 17)) & 0x07) as i16 - 4;
+                let delta = if edge { -12 } else { grain * 2 };
+                let adj = |c: u8| (i16::from(c) + delta).clamp(0, 255) as u8;
+                pixels.extend_from_slice(&[adj(base[0]), adj(base[1]), adj(base[2]), base[3]]);
+            }
+        }
+        return RgbaTile { pixels };
+    }
     let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
     for y in 0..FALLBACK_TILE_SIZE {
         for x in 0..FALLBACK_TILE_SIZE {
@@ -123,11 +145,33 @@ mod tests {
                 }
             }
         }
-        assert!(transparent > 0, "leaves tile must have transparent gaps");
+        assert!(
+            transparent > 0,
+            "leaves tile must have transparent gaps"
+        );
         assert!(opaque > 0, "leaves tile must have opaque leaf pixels");
         assert_eq!(
             transparent + opaque,
             FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE
         );
+    }
+
+    #[test]
+    fn grass_side_tile_has_green_band_over_dirt_body() {
+        let side = generate_fallback_tile("minecraft:grass_side");
+        assert_eq!(side.pixels.len(), FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
+        // Rows 0..3 are the grass band (green family), rows 6.. are dirt.
+        let band = side.pixel(8, 1).expect("band pixel");
+        let body = side.pixel(8, 8).expect("body pixel");
+        assert!(band[1] > band[0] && band[1] > band[2], "band is greenish: {band:?}");
+        assert!(body[0] > body[1] && body[0] > body[2], "body is dirt brown: {body:?}");
+        // The band/body boundary is deterministic: row 2 is always band, row 5 never.
+        assert_eq!(side.pixel(0, 2), side.pixel(15, 2));
+        assert_eq!(side.pixel(0, 5), side.pixel(15, 5));
+        // Distinct from both the grass top and plain dirt tiles.
+        let top = generate_fallback_tile("minecraft:grass_block");
+        let dirt = generate_fallback_tile("minecraft:dirt");
+        assert_ne!(side.pixels, top.pixels);
+        assert_ne!(side.pixels, dirt.pixels);
     }
 }

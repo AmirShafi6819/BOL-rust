@@ -251,7 +251,7 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     assert_eq!(atlas.width, 64);
     assert_eq!(atlas.height, 64);
     assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
-    assert_eq!(atlas.fallback_tile_count(), 9);
+    assert_eq!(atlas.fallback_tile_count(), 10);
     // The atlas builder places the pack PNG at bol-render's stone slot.
     assert_eq!(atlas.tile_pixel(TILE_STONE, 0, 0), Some(PACK_CYAN));
 

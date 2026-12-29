@@ -19,7 +19,8 @@
 //! hand-authored quads are involved.
 
 use bol_mesh::mesher::{
-    BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
+    BlockRenderInfo, BlockRenderLayer, FaceRenderOverrides, FaceRenderSpec, SubChunkMesh,
+    SubChunkNeighbors, mesh_subchunk,
 };
 use bol_render::atlas::tile_index_for_block;
 use bol_render::renderer::PlacedSubChunk;
@@ -116,6 +117,19 @@ pub fn build_demo_storage() -> PalettedStorage {
     }
 }
 
+/// Clean-room biome tint palette (`IMPL-022`). Packs cannot express tints in
+/// `terrain_texture.json`, so these are documented clean-room choices (real
+/// biome-driven tinting needs bol-world biome data, future work); the shader
+/// multiplies them into the sampled tile color.
+pub const GRASS_TINT_RGB: [u8; 3] = [124, 189, 107];
+
+/// Clean-room leaves biome tint (`IMPL-022`).
+pub const LEAVES_TINT_RGB: [u8; 3] = [96, 160, 84];
+
+/// Clean-room water biome tint (`IMPL-022`); matches the bol-mesh test water
+/// color.
+pub const WATER_TINT_RGB: [u8; 3] = [44, 110, 200];
+
 /// Resolves a demo palette entry to its render descriptor.
 ///
 /// Known runtime IDs map to their material layer and are textured with
@@ -123,6 +137,10 @@ pub fn build_demo_storage() -> PalettedStorage {
 /// [`BlockRenderLayer::Opaque`], oak leaves are [`BlockRenderLayer::Cutout`],
 /// and water is [`BlockRenderLayer::Translucent`]. Air, unknown runtime IDs,
 /// and persistent (NBT) entries are treated as [`BlockRenderInfo::AIR`].
+///
+/// `IMPL-022`: grass blocks map per face (tinted grass top, grass-side band
+/// tile on the sides, plain dirt below) and leaves/water carry clean-room
+/// biome tints.
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     let (block_id, layer) = match entry {
@@ -139,13 +157,51 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
         },
         PaletteEntry::Persistent(_) => return BlockRenderInfo::AIR,
     };
-    BlockRenderInfo {
+    let tile = tile_index_for_block(block_id);
+    let mut info = BlockRenderInfo {
         layer,
-        texture_layer: tile_index_for_block(block_id),
+        texture_layer: tile,
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
+        face_overrides: FaceRenderOverrides::default(),
+    };
+    match block_id {
+        "minecraft:grass_block" => {
+            // `IMPL-022` per-face mapping: tinted grass top, grass-side band
+            // tile on the four horizontal faces, plain dirt below. Only the
+            // top face stays tinted (the side band and dirt are pre-colored).
+            info.tint_rgb = GRASS_TINT_RGB;
+            info.tinted = true;
+            info.face_overrides = FaceRenderOverrides {
+                top: Some(FaceRenderSpec {
+                    texture_layer: tile,
+                    tint_rgb: GRASS_TINT_RGB,
+                    tinted: true,
+                }),
+                sides: Some(FaceRenderSpec {
+                    texture_layer: tile_index_for_block("minecraft:grass_side"),
+                    tint_rgb: [255, 255, 255],
+                    tinted: false,
+                }),
+                bottom: Some(FaceRenderSpec {
+                    texture_layer: tile_index_for_block("minecraft:dirt"),
+                    tint_rgb: [255, 255, 255],
+                    tinted: false,
+                }),
+            };
+        }
+        "minecraft:oak_leaves" => {
+            info.tint_rgb = LEAVES_TINT_RGB;
+            info.tinted = true;
+        }
+        "minecraft:water" => {
+            info.tint_rgb = WATER_TINT_RGB;
+            info.tinted = true;
+        }
+        _ => {}
     }
+    info
 }
 
 /// Builds the demo subchunk and returns its per-material-pass meshes
@@ -216,10 +272,10 @@ pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT};
+    use bol_mesh::vertex::{Face, FLAG_CUTOUT, FLAG_TRANSLUCENT};
     use bol_render::atlas::{
-        MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_OAK_LEAVES,
-        TILE_OAK_PLANKS, TILE_SAND, TILE_STONE, TILE_WATER,
+        MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE,
+        TILE_OAK_LEAVES, TILE_OAK_PLANKS, TILE_SAND, TILE_STONE, TILE_WATER,
     };
 
     const BLOCK_AIR: u16 = 0;
@@ -457,6 +513,7 @@ mod tests {
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
+                face_overrides: FaceRenderOverrides::default(),
             }
         );
         assert_eq!(
@@ -464,9 +521,10 @@ mod tests {
             BlockRenderInfo {
                 layer: BlockRenderLayer::Cutout,
                 texture_layer: TILE_OAK_LEAVES,
-                tint_rgb: [255, 255, 255],
-                tinted: false,
+                tint_rgb: LEAVES_TINT_RGB,
+                tinted: true,
                 emissive_light: 0,
+                face_overrides: FaceRenderOverrides::default(),
             }
         );
         assert_eq!(
@@ -474,9 +532,10 @@ mod tests {
             BlockRenderInfo {
                 layer: BlockRenderLayer::Translucent,
                 texture_layer: TILE_WATER,
-                tint_rgb: [255, 255, 255],
-                tinted: false,
+                tint_rgb: WATER_TINT_RGB,
+                tinted: true,
                 emissive_light: 0,
+                face_overrides: FaceRenderOverrides::default(),
             }
         );
         assert_eq!(
@@ -491,5 +550,31 @@ mod tests {
             resolve_block(&PaletteEntry::Persistent(Default::default())),
             BlockRenderInfo::AIR
         );
+    }
+
+    #[test]
+    fn resolver_maps_grass_block_per_face_with_tint_only_on_top() {
+        // `IMPL-022`: the grass block resolves per face — tinted grass top,
+        // untinted grass-side band tile on the four horizontal faces, and
+        // plain dirt below — from one palette entry.
+        let grass = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_GRASS)));
+        assert_eq!(grass.texture_layer, TILE_GRASS_BLOCK);
+        assert!(grass.tinted);
+        assert_eq!(grass.tint_rgb, GRASS_TINT_RGB);
+        let top = grass.face_spec(Face::Up);
+        assert_eq!(top.texture_layer, TILE_GRASS_BLOCK);
+        assert_eq!(top.tint_rgb, GRASS_TINT_RGB);
+        assert!(top.tinted);
+        let sides = grass.face_spec(Face::North);
+        assert_eq!(sides.texture_layer, TILE_GRASS_SIDE);
+        assert_eq!(sides.tint_rgb, [255, 255, 255]);
+        assert!(!sides.tinted);
+        assert_eq!(grass.face_spec(Face::South), sides);
+        assert_eq!(grass.face_spec(Face::West), sides);
+        assert_eq!(grass.face_spec(Face::East), sides);
+        let bottom = grass.face_spec(Face::Down);
+        assert_eq!(bottom.texture_layer, TILE_DIRT);
+        assert_eq!(bottom.tint_rgb, [255, 255, 255]);
+        assert!(!bottom.tinted);
     }
 }

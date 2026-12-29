@@ -176,7 +176,7 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         "expected pack atlas log in stdout, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
+        stdout.contains("0 tile(s) from pack, 11 fallback tile(s)"),
         "expected pack/fallback tile counts, got:\n{stdout}"
     );
     assert!(
@@ -233,7 +233,7 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         "expected layered atlas log, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
+        stdout.contains("0 tile(s) from pack, 11 fallback tile(s)"),
         "expected top-layer JSON with missing PNG to fall back all tiles, got:\n{stdout}"
     );
 
@@ -260,7 +260,7 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         "expected archive layer log, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
+        stdout.contains("0 tile(s) from pack, 11 fallback tile(s)"),
         "expected archive terrain JSON to load with all fallback tiles, got:\n{stdout}"
     );
 

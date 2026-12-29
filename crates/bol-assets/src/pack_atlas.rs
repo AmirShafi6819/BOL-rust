@@ -41,7 +41,7 @@ pub const PACK_ATLAS_HEIGHT: u32 = PACK_ATLAS_ROWS * PACK_ATLAS_TILE_SIZE;
 ///
 /// Slot indices match `bol-render::atlas` (`TILE_STONE = 1`, ...,
 /// `TILE_OAK_LEAVES = 10`); slot `0` is reserved for the missing-texture tile.
-pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 10] = [
+pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 11] = [
     ("minecraft:stone", 1, &["stone"]),
     ("minecraft:cobblestone", 2, &["cobblestone"]),
     ("minecraft:dirt", 3, &["dirt"]),
@@ -64,6 +64,11 @@ pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 10] = [
     ("minecraft:sand", 8, &["sand"]),
     ("minecraft:bedrock", 9, &["bedrock"]),
     ("minecraft:oak_leaves", 10, &["oak_leaves", "leaves_oak"]),
+    (
+        "minecraft:grass_side",
+        11,
+        &["grass_side", "grass_block_side"],
+    ),
 ];
 
 /// One catalog block that fell back to its clean-room procedural tile.
@@ -383,7 +388,7 @@ mod tests {
         assert_eq!(atlas.rgba.len(), 64 * 64 * 4);
         assert_eq!(atlas.pack_blocks, vec!["minecraft:stone", "minecraft:sand"]);
         assert_eq!(atlas.pack_tile_count(), 2);
-        assert_eq!(atlas.fallback_tile_count(), 8);
+        assert_eq!(atlas.fallback_tile_count(), 9);
 
         // Pack slots match bol-render layout: stone=slot 1, sand=slot 8.
         for ty in 0..16 {
@@ -473,7 +478,7 @@ mod tests {
         pack.write("textures/blocks/stone.png", b"definitely not a png");
         let atlas = build_pack_atlas_from_dir(&pack.root).expect("tile fallback");
         assert!(atlas.pack_blocks.is_empty());
-        assert_eq!(atlas.fallback_tile_count(), 10);
+        assert_eq!(atlas.fallback_tile_count(), 11);
         let stone = atlas
             .fallbacks
             .iter()
@@ -625,7 +630,7 @@ mod tests {
         assert_eq!(atlas.tile_pixel(1, 0, 0), Some([1, 2, 3, 255]));
         // Base JSON aliases are not merged: sand falls back to procedural.
         assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
-        assert_eq!(atlas.fallback_tile_count(), 9);
+        assert_eq!(atlas.fallback_tile_count(), 10);
     }
 
     #[test]
@@ -642,7 +647,7 @@ mod tests {
         let atlas = build_pack_atlas_from_stack(&stack).expect("archive pack builds");
         assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
         assert_eq!(atlas.tile_pixel(1, 5, 5), Some(stone_color));
-        assert_eq!(atlas.fallback_tile_count(), 9);
+        assert_eq!(atlas.fallback_tile_count(), 10);
     }
 
     #[test]
@@ -662,10 +667,51 @@ mod tests {
             let expected: RgbaTile = generate_fallback_tile(block_id);
             assert_eq!(atlas.tile_pixel(slot, 0, 0), expected.pixel(0, 0));
         }
-        // Unused catalog slots 11..=15 stay on the missing-texture tile.
+        // Slots 12..=15 stay on the missing-texture tile (slot 11 is the
+        // `IMPL-022` grass-side face tile, covered by the alias loop above).
         let missing = missing_texture_tile();
-        for slot in 11..=15 {
+        for slot in 12..=15 {
             assert_eq!(atlas.tile_pixel(slot, 0, 0), missing.pixel(0, 0));
         }
+    }
+
+    #[test]
+    fn grass_side_face_tile_resolves_from_pack_or_clean_room_fallback() {
+        // `IMPL-022`: the grass-side face tile is an 11th catalog entry so a
+        // pack can supply it per face (`grass_side`/`grass_block_side`).
+        let pack = TempPack::new("grassside");
+        let json = br#"{
+            "texture_data": {
+                "grass_top": {"textures": "textures/blocks/grass_top"},
+                "grass_side": {"textures": "textures/blocks/grass_side"}
+            }
+        }"#;
+        pack.write("textures/terrain_texture.json", json.as_bytes());
+        pack.write(
+            "textures/blocks/grass_top.png",
+            &solid_png(16, 16, [255, 255, 255, 255]),
+        );
+        pack.write(
+            "textures/blocks/grass_side.png",
+            &solid_png(16, 16, [255, 0, 0, 255]),
+        );
+        let atlas = build_pack_atlas_from_dir(&pack.root).unwrap();
+        assert_eq!(atlas.tile_pixel(4, 0, 0), Some([255, 255, 255, 255]));
+        assert_eq!(atlas.tile_pixel(11, 0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(atlas.fallback_tile_count(), 9);
+
+        // Without a pack `grass_side` alias the slot falls back to the
+        // clean-room procedural grass-side tile (green band over dirt).
+        let pack2 = TempPack::new("grassside-fallback");
+        let json2 = br#"{"texture_data":{"grass_top":{"textures":"textures/blocks/grass_top"}}}"#;
+        pack2.write("textures/terrain_texture.json", json2.as_bytes());
+        pack2.write(
+            "textures/blocks/grass_top.png",
+            &solid_png(16, 16, [255, 255, 255, 255]),
+        );
+        let atlas2 = build_pack_atlas_from_dir(&pack2.root).unwrap();
+        let side = generate_fallback_tile("minecraft:grass_side");
+        assert_eq!(atlas2.tile_pixel(11, 0, 0), side.pixel(0, 0));
+        assert_eq!(atlas2.fallback_tile_count(), 10);
     }
 }

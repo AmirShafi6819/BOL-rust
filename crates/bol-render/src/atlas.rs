@@ -57,8 +57,13 @@ pub const TILE_BEDROCK: u16 = 9;
 /// Layer index for `"minecraft:oak_leaves"` (cutout tile with alpha holes).
 pub const TILE_OAK_LEAVES: u16 = 10;
 
+/// `IMPL-022`: grass-block **side** face tile (dirt body with a green top
+/// band). The grass-block top face stays on [`TILE_GRASS_BLOCK`] (biome
+/// tinted), its bottom face maps to [`TILE_DIRT`].
+pub const TILE_GRASS_SIDE: u16 = 11;
+
 /// Block identifier -> fallback atlas tile index table.
-pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 10] = [
+pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 11] = [
     ("minecraft:stone", TILE_STONE),
     ("minecraft:cobblestone", TILE_COBBLESTONE),
     ("minecraft:dirt", TILE_DIRT),
@@ -69,6 +74,7 @@ pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 10] = [
     ("minecraft:sand", TILE_SAND),
     ("minecraft:bedrock", TILE_BEDROCK),
     ("minecraft:oak_leaves", TILE_OAK_LEAVES),
+    ("minecraft:grass_side", TILE_GRASS_SIDE),
 ];
 
 /// Resolves a block identifier (e.g. `"minecraft:stone"`) to its fallback
@@ -444,6 +450,30 @@ mod tests {
                 got: too_short.len(),
                 expected: 64 * 64 * 4
             }
+        );
+    }
+
+    #[test]
+    fn grass_side_face_tile_occupies_slot_11_in_fallback_atlas() {
+        // `IMPL-022`: slot 11 (col 3, row 2) blits the clean-room grass-side
+        // tile: green band over a dirt body, distinct from the top-face and
+        // plain-dirt tiles; slot 12 stays the missing-texture tile.
+        let atlas = fallback_atlas_rgba();
+        let origin_x = 3 * TILE_SIZE;
+        let origin_y = 2 * TILE_SIZE;
+        let side = generate_fallback_tile("minecraft:grass_side");
+        assert_eq!(
+            atlas_pixel(&atlas, origin_x, origin_y),
+            side.pixel(0, 0).expect("16x16 tile origin")
+        );
+        let band = atlas_pixel(&atlas, origin_x + 8, origin_y + 1);
+        let body = atlas_pixel(&atlas, origin_x + 8, origin_y + 8);
+        assert!(band[1] > band[0] && band[1] > band[2], "band greenish: {band:?}");
+        assert!(body[0] > body[1] && body[0] > body[2], "body dirt: {body:?}");
+        assert_eq!(
+            atlas_pixel(&atlas, TILE_SIZE, 3 * TILE_SIZE),
+            [0xF8, 0x00, 0xF8, 0xFF],
+            "slot 12 (col 0, row 3) stays the missing-texture tile"
         );
     }
 }
