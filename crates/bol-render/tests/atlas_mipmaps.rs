@@ -168,7 +168,9 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
         "uploaded terrain atlas must keep five mip levels"
     );
 
-    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_CHECKER));
+    renderer
+        .upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_CHECKER))
+        .expect("checker chunk upload must succeed");
 
     // Near/magnified: quad spans roughly 46 px for 16 texels (~0.35
     // texels/pixel), so the shader selects mip level 0 and nearest sampling

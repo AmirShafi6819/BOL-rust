@@ -9,6 +9,8 @@ use bol_mesh::mesher::MeshBuffer;
 use bol_mesh::vertex::PackedChunkVertex;
 use wgpu::util::DeviceExt;
 
+use crate::translucent::{TranslucentSortError, validate_translucent_indices};
+
 /// A chunk mesh's vertex/index buffers, uploaded and ready to bind for
 /// drawing. `None` from [`upload_mesh_buffer`] (not this type) represents an
 /// empty mesh; once constructed, a [`GpuMesh`] always has at least one index.
@@ -19,6 +21,29 @@ pub struct GpuMesh {
     pub index_buffer: wgpu::Buffer,
     /// Number of indices to draw (`index_buffer`'s element count, not byte length).
     pub index_count: u32,
+}
+
+/// A translucent chunk mesh whose index buffer is rewritten each frame with
+/// quads sorted back-to-front by camera distance (`IMPL-026`).
+///
+/// Vertex data stays static in [`vertex_buffer`](Self::vertex_buffer); the GPU
+/// [`index_buffer`](Self::index_buffer) carries `COPY_DST` usage so
+/// [`Renderer`](crate::renderer::Renderer) can upload the sorted order with
+/// `Queue::write_buffer` before drawing. The CPU copies of [`vertices`](Self::vertices)
+/// and [`indices`](Self::indices) are kept for that per-frame sort. `None` from
+/// [`upload_translucent_mesh_buffer`] represents an empty bucket; once
+/// constructed, a `TranslucentGpuMesh` always has at least one index.
+pub struct TranslucentGpuMesh {
+    /// Packed vertex buffer (12 bytes/vertex).
+    pub vertex_buffer: wgpu::Buffer,
+    /// `u32` index buffer created with `INDEX | COPY_DST` usage.
+    pub index_buffer: wgpu::Buffer,
+    /// Number of indices to draw (unchanged by per-frame ordering).
+    pub index_count: u32,
+    /// CPU copy of the vertices, used to compute quad centroids each frame.
+    pub vertices: Vec<PackedChunkVertex>,
+    /// CPU copy of the uploaded index list, the source for each frame's sort.
+    pub indices: Vec<u32>,
 }
 
 /// Converts packed vertices to their exact little-endian GPU byte
@@ -65,6 +90,49 @@ pub fn upload_mesh_buffer(
         index_buffer,
         index_count: u32::try_from(buffer.indices.len()).unwrap_or(u32::MAX),
     })
+}
+
+/// Uploads one translucent [`MeshBuffer`] with a CPU-retained vertex/index
+/// copy and a copy-destination-capable index buffer so the renderer can write
+/// a per-frame back-to-front sorted index order (`IMPL-026`).
+///
+/// Returns `Ok(None)` when `buffer.indices` is empty (nothing to draw, matching
+/// [`upload_mesh_buffer`]'s empty-buffer contract). A non-empty index list is
+/// validated as complete six-index quads referencing existing vertices before
+/// any GPU buffer is created; indices with no vertices are rejected as
+/// out-of-bounds rather than silently skipped.
+///
+/// # Errors
+///
+/// Returns [`TranslucentSortError`] when the index count is not a multiple of
+/// six or an index is out of bounds.
+pub fn upload_translucent_mesh_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    buffer: &MeshBuffer,
+) -> Result<Option<TranslucentGpuMesh>, TranslucentSortError> {
+    if buffer.indices.is_empty() {
+        return Ok(None);
+    }
+    validate_translucent_indices(buffer.vertices.len(), &buffer.indices)?;
+    let vertex_bytes = vertices_to_bytes(&buffer.vertices);
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("{label} vertex buffer")),
+        contents: &vertex_bytes,
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("{label} index buffer")),
+        contents: bytemuck::cast_slice(&buffer.indices),
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+    });
+    Ok(Some(TranslucentGpuMesh {
+        vertex_buffer,
+        index_buffer,
+        index_count: u32::try_from(buffer.indices.len()).unwrap_or(u32::MAX),
+        vertices: buffer.vertices.clone(),
+        indices: buffer.indices.clone(),
+    }))
 }
 
 #[cfg(test)]

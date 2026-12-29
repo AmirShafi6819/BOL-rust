@@ -193,7 +193,9 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
         placed_chunk(ORIGIN_RED, TILE_RED),
         placed_chunk(ORIGIN_GREEN, TILE_GREEN),
     ];
-    let uploaded = renderer.upload_subchunk_meshes_placed(&scene);
+    let uploaded = renderer
+        .upload_subchunk_meshes_placed(&scene)
+        .expect("opaque placed scene upload must succeed");
     assert_eq!(uploaded, 2, "two opaque meshes uploaded");
     assert_eq!(renderer.mesh_count(), 2);
 

@@ -500,7 +500,14 @@ impl ApplicationHandler for ClientApp {
 
         let scene = demo_scene::build_demo_scene();
         let subchunk_count = scene.len();
-        let mesh_count = renderer.upload_subchunk_meshes_placed(&scene);
+        let mesh_count = match renderer.upload_subchunk_meshes_placed(&scene) {
+            Ok(count) => count,
+            Err(error) => {
+                self.fail(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
+        };
         let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
         let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
         let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);

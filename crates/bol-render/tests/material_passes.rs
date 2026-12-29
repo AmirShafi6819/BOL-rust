@@ -12,7 +12,8 @@ use std::sync::Arc;
 use bol_mesh::mesher::{MeshBuffer, SubChunkMesh};
 use bol_mesh::vertex::{Face, PackedChunkVertex};
 use bol_render::pipeline::MaterialPass;
-use bol_render::renderer::{CapturedFrame, Renderer};
+use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
+use bol_render::translucent::TranslucentSortError;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -215,10 +216,12 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
     // --- Cutout pass ---
 
     // Alpha-0 texel is discarded: the clear color shows through.
-    let count = renderer.upload_subchunk_mesh(&SubChunkMesh {
-        cutout: quad(TILE_CUTOUT_RED_LEFT_CLEAR, 8, 0),
-        ..SubChunkMesh::default()
-    });
+    let count = renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            cutout: quad(TILE_CUTOUT_RED_LEFT_CLEAR, 8, 0),
+            ..SubChunkMesh::default()
+        })
+        .expect("cutout alpha 0 upload must succeed");
     assert_eq!(count, 1);
     assert_eq!(renderer.mesh_count_for_pass(MaterialPass::Cutout), 1);
     assert_eq!(renderer.mesh_count_for_pass(MaterialPass::Opaque), 0);
@@ -226,44 +229,54 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
     assert_clear_black(px, "cutout alpha 0");
 
     // Opaque texel in the same tile survives the alpha test.
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        cutout: quad(TILE_CUTOUT_RED_LEFT_CLEAR, 8, 2),
-        ..SubChunkMesh::default()
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            cutout: quad(TILE_CUTOUT_RED_LEFT_CLEAR, 8, 2),
+            ..SubChunkMesh::default()
+        })
+        .expect("cutout opaque texel upload must succeed");
     let px = capture_center(renderer, "cutout opaque texel")?;
     assert_red(px, "cutout opaque texel");
 
     // Alpha below the 0.5 cutoff is discarded; alpha above it passes.
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        cutout: quad(TILE_ALPHA_127, 8, 0),
-        ..SubChunkMesh::default()
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            cutout: quad(TILE_ALPHA_127, 8, 0),
+            ..SubChunkMesh::default()
+        })
+        .expect("cutout alpha 127 upload must succeed");
     let px = capture_center(renderer, "cutout alpha 127")?;
     assert_clear_black(px, "cutout alpha 127");
 
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        cutout: quad(TILE_ALPHA_200, 8, 0),
-        ..SubChunkMesh::default()
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            cutout: quad(TILE_ALPHA_200, 8, 0),
+            ..SubChunkMesh::default()
+        })
+        .expect("cutout alpha 200 upload must succeed");
     let px = capture_center(renderer, "cutout alpha 200")?;
     assert_red(px, "cutout alpha 200");
 
     // Discarded cutout fragments must not write depth: an opaque quad behind
     // a discarded cutout quad must still render.
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        opaque: quad(TILE_OPAQUE_RED, 8, 0),
-        cutout: quad(TILE_CUTOUT_RED_LEFT_CLEAR, 12, 0),
-        translucent: MeshBuffer::default(),
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            opaque: quad(TILE_OPAQUE_RED, 8, 0),
+            cutout: quad(TILE_CUTOUT_RED_LEFT_CLEAR, 12, 0),
+            translucent: MeshBuffer::default(),
+        })
+        .expect("discarded cutout depth-test upload must succeed");
     let px = capture_center(renderer, "discarded cutout leaves depth untouched")?;
     assert_red(px, "discarded cutout leaves depth untouched");
 
     // The opaque pipeline has no alpha test: an alpha-127 texel (discarded
     // by the cutout pass) is written as opaque red by REPLACE blending.
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        opaque: quad(TILE_ALPHA_127, 8, 0),
-        ..SubChunkMesh::default()
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            opaque: quad(TILE_ALPHA_127, 8, 0),
+            ..SubChunkMesh::default()
+        })
+        .expect("opaque ignores alpha upload must succeed");
     let px = capture_center(renderer, "opaque ignores alpha")?;
     assert_red(px, "opaque ignores alpha");
 
@@ -274,14 +287,16 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
     // With depth writes disabled on translucent, the second quad still passes
     // the depth test against the opaque surface and blends in, producing a
     // red+green+blue mix rather than only green.
-    let count = renderer.upload_subchunk_mesh(&SubChunkMesh {
-        opaque: quad(TILE_OPAQUE_RED, 4, 0),
-        cutout: MeshBuffer::default(),
-        translucent: concat_meshes(&[
-            quad(TILE_TRANSLUCENT_GREEN, 12, 0),
-            quad(TILE_TRANSLUCENT_BLUE, 8, 0),
-        ]),
-    });
+    let count = renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            opaque: quad(TILE_OPAQUE_RED, 4, 0),
+            cutout: MeshBuffer::default(),
+            translucent: concat_meshes(&[
+                quad(TILE_TRANSLUCENT_GREEN, 12, 0),
+                quad(TILE_TRANSLUCENT_BLUE, 8, 0),
+            ]),
+        })
+        .expect("translucent blend upload must succeed");
     assert_eq!(count, 2, "one opaque mesh + one merged translucent mesh");
     assert_eq!(renderer.mesh_count_for_pass(MaterialPass::Opaque), 1);
     assert_eq!(renderer.mesh_count_for_pass(MaterialPass::Cutout), 0);
@@ -298,31 +313,94 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
 
     // Translucent still depth-tests: an opaque quad in front (z=16) hides a
     // translucent quad behind it (z=8).
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        opaque: quad(TILE_OPAQUE_RED, 16, 0),
-        cutout: MeshBuffer::default(),
-        translucent: quad(TILE_TRANSLUCENT_GREEN, 8, 0),
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            opaque: quad(TILE_OPAQUE_RED, 16, 0),
+            cutout: MeshBuffer::default(),
+            translucent: quad(TILE_TRANSLUCENT_GREEN, 8, 0),
+        })
+        .expect("translucent behind opaque upload must succeed");
     let px = capture_center(renderer, "translucent behind opaque")?;
     assert_red(px, "translucent behind opaque");
+
+    // Malformed translucent indices are rejected before any GPU state changes:
+    // the previously uploaded scene remains intact and renderable.
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            opaque: quad(TILE_OPAQUE_RED, 8, 0),
+            ..SubChunkMesh::default()
+        })
+        .expect("baseline scene upload must succeed");
+    let mut bad_count = quad(TILE_TRANSLUCENT_GREEN, 8, 0);
+    bad_count.indices.truncate(5);
+    let error = renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            translucent: bad_count,
+            ..SubChunkMesh::default()
+        })
+        .expect_err("non-six-multiple translucent indices must be rejected");
+    assert!(
+        matches!(
+            error,
+            RendererError::InvalidTranslucentMesh(
+                TranslucentSortError::IndexCountNotMultipleOfSix { count: 5 }
+            )
+        ),
+        "expected IndexCountNotMultipleOfSix(5), got {error:?}"
+    );
+    assert_eq!(
+        renderer.mesh_count(),
+        1,
+        "failed upload must leave previous meshes bound"
+    );
+    let px = capture_center(renderer, "malformed translucent rejected")?;
+    assert_red(px, "malformed translucent rejected, previous scene intact");
+
+    let mut bad_index = quad(TILE_TRANSLUCENT_GREEN, 8, 0);
+    bad_index.indices[0] = 4; // one past the four uploaded vertices
+    let error = renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            translucent: bad_index,
+            ..SubChunkMesh::default()
+        })
+        .expect_err("out-of-bounds translucent index must be rejected");
+    assert!(
+        matches!(
+            error,
+            RendererError::InvalidTranslucentMesh(TranslucentSortError::IndexOutOfBounds {
+                index: 4,
+                vertex_count: 4
+            })
+        ),
+        "expected IndexOutOfBounds(4, 4), got {error:?}"
+    );
+    assert_eq!(
+        renderer.mesh_count(),
+        1,
+        "out-of-bounds upload must leave previous meshes bound"
+    );
 
     // --- Opaque pass depth test + back-face culling ---
 
     // Both quads in the opaque bucket, front green (z=12) drawn before far
     // red (z=4): depth test must reject the later, farther red quad.
-    renderer.upload_subchunk_meshes(&[SubChunkMesh {
-        opaque: concat_meshes(&[quad(TILE_OPAQUE_GREEN, 12, 0), quad(TILE_OPAQUE_RED, 4, 0)]),
-        ..SubChunkMesh::default()
-    }]);
+    renderer
+        .upload_subchunk_meshes(&[SubChunkMesh {
+            opaque: concat_meshes(&[quad(TILE_OPAQUE_GREEN, 12, 0), quad(TILE_OPAQUE_RED, 4, 0)]),
+            ..SubChunkMesh::default()
+        }])
+        .expect("opaque depth-test upload must succeed");
     assert_eq!(renderer.mesh_count(), 1);
     let px = capture_center(renderer, "opaque depth test")?;
     assert_green(px, "opaque depth test");
 
     // Reversed winding is culled by the unchanged back-face culling state.
-    renderer.upload_subchunk_mesh(&SubChunkMesh {
-        opaque: back_facing_quad(TILE_OPAQUE_RED, 8, 0),
-        ..SubChunkMesh::default()
-    });
+    renderer
+        .upload_subchunk_mesh(&SubChunkMesh {
+            opaque: back_facing_quad(TILE_OPAQUE_RED, 8, 0),
+            ..SubChunkMesh::default()
+        })
+        .expect("opaque back-face upload must succeed");
     let px = capture_center(renderer, "opaque back-face cull")?;
     assert_clear_black(px, "opaque back-face cull");
 

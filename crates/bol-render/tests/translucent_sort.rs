@@ -1,13 +1,22 @@
-//! Real-window per-frame translucent back-to-front sorting test (`IMPL-018`).
+//! Real-window per-frame translucent back-to-front sorting test (`IMPL-018`
+//! bucket ordering + `IMPL-026` per-quad ordering inside one bucket).
 //!
-//! Uploads two overlapping half-alpha translucent quads with deliberately
-//! near-first order, then checks that `Renderer` draws them farthest-first
-//! from the camera each frame: the near quad must blend on top of the far one
-//! (green over red from the `+Z` side, red over green after moving to the
-//! `-Z` side) and `translucent_draw_order()` must flip accordingly. A third
-//! off-screen translucent quad verifies culled meshes are omitted from the
-//! reported draw order. Lives in its own integration-test binary because
-//! winit 0.30 allows only one `EventLoop` per process.
+//! Scenarios 1-2 upload two overlapping half-alpha translucent quads in
+//! separate subchunk buckets with deliberately near-first order, then check
+//! that `Renderer` draws them farthest-first from the camera each frame: the
+//! near quad must blend on top of the far one (green over red from the `-Z`
+//! side, red over green after moving to the `+Z` side) and
+//! `translucent_draw_order()` must flip accordingly. A third off-screen
+//! translucent quad verifies culled meshes are omitted from the reported draw
+//! order.
+//!
+//! Scenarios 3-4 put both overlapping quads in the SAME subchunk bucket (so
+//! bucket distance is identical and cannot order them) and prove the real
+//! GPU pixel composite still flips with the camera side, which is only
+//! possible because `Renderer` re-sorts the bucket's six-index quads
+//! back-to-front and writes the sorted indices into its dynamic index buffer
+//! every frame. Lives in its own integration-test binary because winit 0.30
+//! allows only one `EventLoop` per process.
 
 use std::sync::Arc;
 
@@ -55,10 +64,10 @@ fn build_atlas() -> Vec<u8> {
     atlas
 }
 
-/// Camera-facing quad at local `z = 8`, covering local x/y `4..12` so a
-/// subchunk at origin `O` renders it centered at `O + (8, 8, 8)`.
-fn quad(tile: u16) -> MeshBuffer {
-    let coords = [(4u8, 4u8), (12, 4), (12, 12), (4, 12)];
+/// Camera-facing quad at local `z = 8` spanning local x `x0..=x1` and y
+/// `4..=12`. The default `4..=12` span centers a subchunk at `O + (8, 8, 8)`.
+fn quad_span(tile: u16, x0: u8, x1: u8) -> MeshBuffer {
+    let coords = [(x0, 4u8), (x1, 4), (x1, 12), (x0, 12)];
     let vertices = coords
         .into_iter()
         .map(|(x, y)| {
@@ -69,6 +78,24 @@ fn quad(tile: u16) -> MeshBuffer {
         vertices,
         indices: vec![0, 1, 2, 2, 3, 0],
     }
+}
+
+/// Camera-facing quad at local `z = 8`, covering local x/y `4..12` so a
+/// subchunk at origin `O` renders it centered at `O + (8, 8, 8)`.
+fn quad(tile: u16) -> MeshBuffer {
+    quad_span(tile, 4, 12)
+}
+
+/// Concatenates quads into one mesh bucket, rebasing each quad's indices.
+fn concat_quads(quads: &[MeshBuffer]) -> MeshBuffer {
+    let mut out = MeshBuffer::default();
+    for quad in quads {
+        let base = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(&quad.vertices);
+        out.indices
+            .extend(quad.indices.iter().map(|index| index + base));
+    }
+    out
 }
 
 fn placed_translucent(origin: [f32; 3], tile: u16) -> PlacedSubChunk {
@@ -153,7 +180,9 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
         placed_translucent([-4.0, 0.0, 0.0], TILE_RED_HALF),
         placed_translucent([0.0, 0.0, 160.0], TILE_BLUE_HALF),
     ];
-    let uploaded = renderer.upload_subchunk_meshes_placed(&scene);
+    let uploaded = renderer
+        .upload_subchunk_meshes_placed(&scene)
+        .expect("translucent bucket scene upload must succeed");
     assert_eq!(uploaded, 3, "three translucent buckets uploaded");
     assert_eq!(renderer.mesh_count_for_pass(MaterialPass::Translucent), 3);
     assert!(
@@ -201,6 +230,65 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
     assert!(
         px[0] > px[1] + 30 && px[0] > 90 && px[1] > 20 && px[2] < 40,
         "far green then near red must blend red-dominant (expected ~[128,64,0]), got {px:?}"
+    );
+
+    // Scenarios 3-4: two overlapping translucent quads inside the SAME
+    // subchunk bucket, so bucket-distance sorting cannot order them at all.
+    // With origin (-8, 0, 0):
+    //   quad A (green) local x 0..8  -> world x -8..0, centroid (-4, 6, 8)
+    //   quad B (red)   local x 4..12 -> world x -4..4, centroid ( 0, 6, 8)
+    // They overlap on world x -4..0; the camera aims at the overlap center
+    // (-2, 8, 8). Only per-quad sorting can flip the composite when the
+    // camera moves to the other side.
+    let same_subchunk = PlacedSubChunk {
+        origin: [-8.0, 0.0, 0.0],
+        mesh: SubChunkMesh {
+            translucent: concat_quads(&[
+                quad_span(TILE_GREEN_HALF, 0, 8),
+                quad_span(TILE_RED_HALF, 4, 12),
+            ]),
+            ..SubChunkMesh::default()
+        },
+    };
+    let uploaded = renderer
+        .upload_subchunk_meshes_placed(std::slice::from_ref(&same_subchunk))
+        .expect("same-subchunk translucent scene upload must succeed");
+    assert_eq!(uploaded, 1, "one translucent subchunk bucket uploaded");
+    assert_eq!(renderer.mesh_count_for_pass(MaterialPass::Translucent), 1);
+
+    // From (-6, 8, 24), green (centroid x = -4) is nearer (d^2 = 260) than
+    // red (x = 0, d^2 = 292), so the inner sort must emit red's quad first.
+    // Before IMPL-026 the bucket's stored order emitted green first, which
+    // would leave red dominant here.
+    set_camera(renderer, Vec3::new(-6.0, 8.0, 24.0), 4.0f32.atan2(16.0));
+    let frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("same-subchunk left capture failed: {e}"))?;
+    assert_eq!(
+        renderer.translucent_draw_order(),
+        &[0],
+        "the single bucket is drawn; inner quad order is handled on the GPU"
+    );
+    assert_eq!(renderer.drawn_mesh_count(), 1);
+    assert_eq!(renderer.culled_mesh_count(), 0);
+    let px = center_pixel(&frame);
+    assert!(
+        px[1] > px[0] + 30 && px[1] > 90 && px[0] > 20 && px[2] < 40,
+        "same-subchunk far red then near green must blend green-dominant (expected ~[64,128,0]), got {px:?}"
+    );
+
+    // From (6, 8, 24), green is farther (d^2 = 356) than red (d^2 = 292),
+    // so the inner sort flips to red last and the pixel turns red-dominant
+    // without re-uploading geometry.
+    set_camera(renderer, Vec3::new(6.0, 8.0, 24.0), (-8.0f32).atan2(16.0));
+    let frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("same-subchunk right capture failed: {e}"))?;
+    assert_eq!(renderer.translucent_draw_order(), &[0]);
+    let px = center_pixel(&frame);
+    assert!(
+        px[0] > px[1] + 30 && px[0] > 90 && px[1] > 20 && px[2] < 40,
+        "same-subchunk far green then near red must blend red-dominant (expected ~[128,64,0]), got {px:?}"
     );
 
     Ok(())
