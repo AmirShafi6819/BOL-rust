@@ -234,3 +234,24 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-assets 27; bol-render 36 lib + 8 integration = 44; bol-client 27; bol-mesh 8); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (18/27 buckets drawn, 9 culled).
 - Docs synced: task-registry `IMPL-020` + `IMPL-006`, parity `SYS-08`/`SYS-09`, evidence `EV-032`, UNK-012 counts, HANDOVER (next `IMPL-021` tile-safe atlas mip chain + shader explicit LOD).
 - Next: commit, push, PR, checks, merge; then start `IMPL-021` on fresh branch.
+
+## 2026-12-29 — Wave 17 merged; starting IMPL-021 (tile-safe atlas mip chain + shader explicit LOD)
+
+- PR #31 merged into `main`; `main == origin/main` verified after pull.
+- Branch `feat/wave18-atlas-mipmaps` created for `IMPL-021`:
+  - `bol-render::atlas`: `generate_tile_mip_chain` per-tile 2x2 box-average 5-level pyramid for any multiple-of-16 atlas (`64x64` -> `64,32,16,8,4`, tile edge `16..1`), no cross-tile bleed; `AtlasMipError`.
+  - `bol-render::texture`: `upload_rgba8_mipmapped` uploading all levels with nearest sampling (keep `upload_rgba8` unchanged single-level).
+  - `bol-render::renderer`: default fallback atlas + `upload_terrain_atlas` use mipmapped upload; add `terrain_atlas_mip_levels()`.
+  - `bol-render::shader`: explicit LOD from continuous `tile_uv` derivatives (`dpdx`/`dpdy`) because the current floor-snapped texel UV has ~zero implicit derivatives; sample chosen integer level at its texel center with `textureSampleLevel` (tile-safe, nearest).
+  - Tests: atlas unit tests (dims/count/box avg/no bleed/errors), new real-window `crates/bol-render/tests/atlas_mipmaps.rs` (black/white 1px checker renders uniform gray when minified and crisp when magnified), docs sync.
+
+## 2026-12-29 — IMPL-021 implementation complete (pre-commit)
+
+- `bol-render::atlas`: `TILE_MIP_LEVELS = 5` + `generate_tile_mip_chain(width,height,rgba)` per-tile 2x2 box-average pyramid (`(a+b+c+d+2)/4` per RGBA channel, never across tile boundaries; `AtlasMipError::{ZeroSized,NotTileAligned,SizeMismatch}`); 3 new unit tests (64x64/32x64 dims, exact averaging/rounding + adjacent red/blue tile purity, bad dims/lengths).
+- `bol-render::texture`: `GpuTexture.mip_level_count`; `TextureUploadError::{EmptyMipChain,MipLevelMismatch,TooManyMipLevels}`; `upload_rgba8_mipmapped` validates chain + writes all levels with nearest mag/min/mipmap sampler; 2 new unit tests (shape/length validation, GPU 5-level roundtrip). Existing `upload_rgba8`/color/depth single-level unchanged.
+- `bol-render::renderer`: shared `upload_terrain_atlas_texture` generates mips + uploads for fallback (`Renderer::new`) and `upload_terrain_atlas`; `terrain_atlas_mip_levels() -> u32`; error mapping + previous-atlas-on-error preserved.
+- `bol-render::shader`: `sample_terrain` explicit LOD from `dpdx`/`dpdy` of continuous `tile_uv` (*16, max lengths, `ceil(log2(max(footprint,1)))`, clamped to `textureNumLevels-1`), per-level dims/tile grid/texel-center snap, `textureSampleLevel`; shared by `fs_main`/`fs_cutout`, layer fallback to tile 0 preserved.
+- Tests: bol-render lib 36 -> 41; new real-window `crates/bol-render/tests/atlas_mipmaps.rs` (fallback 5 mips; 64x64 checker tile near crisp black/white, far 244 units >5 texels/px uniform mid-gray) -> integration 8 -> 9, bol-render total 50/50. Existing 8 integration binaries pass unchanged.
+- Gates PASS: fmt --check; workspace clippy `-D warnings`; DISPLAY=:0.0 cargo test --workspace; check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
+- Docs synced: task-registry `IMPL-021` + `IMPL-006` remaining + merged branch statuses; parity `SYS-08`/`SYS-09`; evidence `EV-033`; UNK-012 counts; HANDOVER next task `IMPL-022` (per-face block texture layers + grass side/bottom slot + pack aliases).
+- Next: commit, push, PR, checks, merge; then start `IMPL-022` on fresh branch.
