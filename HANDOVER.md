@@ -1,118 +1,126 @@
-# HANDOVER — IMPL-006 Renderer Foundation (`bol-render`)
+# HANDOVER — Wave 9: Reusable `Renderer` API + Real Hardware GL (`IMPL-012`)
 
 **Date:** 2026-12-29
-**Scope completed:** Renderer foundation only (per task scope boundaries — no login/auth, no RakNet/protocol changes, no `bol-world`/`bol-mesh` rewrites, no `bol-client` binary).
+**Branch / PR:** `feat/wave9-bol-render-renderer-api` (commits `da9bf5b`, `97f3eb9`, plus this wave's offscreen/blit commit and docs commit; PR #17)
+**Scope:** Rendering foundation follow-up only (`bol-render` + CI layer registry + docs). No protocol/session/world changes, no `bol-client` binary yet.
 
 ## 1. What was implemented
 
-Starting from a merged-but-incomplete state (real window module uncommitted, broken against the pinned `wgpu 31` API), this work delivered a complete, tested, runtime-verified rendering foundation across three incremental PRs:
-
-- **Wave 8a (PR #13):** Fixed the `wgpu 31` presentation API break (`SurfaceTexture::present()` does not exist in `wgpu 31`; moved to `Queue::present(SurfaceTexture)`), verified against the pinned `wgpu-31.0.1` source rather than guessed. Added full `CurrentSurfaceTexture` variant handling (`Success`/`Suboptimal`/`Timeout`/`Occluded`/`Outdated`/`Lost`/`Validation`).
-- **Wave 8b (PR #14):** Added `Camera`/`CameraUniform` (glam-based view/projection matrices), validated RGBA8 texture upload + `Depth32Float` depth buffer, a WGSL chunk-terrain shader that unpacks `bol-mesh`'s `PackedChunkVertex` 3x`u32` bit layout with synchronous compile-error reporting, and safe (no `unsafe`) GPU buffer upload for `bol-mesh::mesher::MeshBuffer`.
-- **Wave 8c (PR #15):** Built the real depth-tested `ChunkPipeline` (bind group layouts, 12-byte vertex buffer layout, back-face culling) and wired everything into the window's render pass: a real mesh, a real (placeholder) texture, a real camera uniform, and resize handling (surface reconfigure + depth buffer recreate + camera aspect update).
+- **Public reusable `Renderer`** in `crates/bol-render/src/renderer.rs`:
+  `new(window: Arc<Window>, display_handle: OwnedDisplayHandle)`, `update_camera`, `upload_chunk_meshes`, `mesh_count`, `render`, `render_and_capture`, `resize`, plus `camera`, `width`, `height`, `format`, `window`, `adapter_summary`, `adapter_name`. The `window.rs` smoke harness (`render_one_frame`, `render_one_frame_with_options`, `render_frames_with_options`) remains public and is now implemented on top of `Renderer`.
+- **Hardware GL selection actually works now (real defect fixed):**
+  - `wgpu` 31 requires winit's `OwnedDisplayHandle` in `InstanceDescriptor::new_with_display_handle` for GL/EGL presentation. Without it, the hardware GL adapter reported the surface unsupported (`is_surface_supported() == false`) and `Renderer` silently ran on CPU `llvmpipe` Vulkan.
+  - `Renderer::new` now takes the display handle and enumerates compatible adapters, selecting via the existing ADR-0004 hardware-over-software policy. Runtime-verified selected adapter on this host: `(radeonsi, kabini, ACO, ...)` with backend `Gl` (instead of `llvmpipe` Vulkan).
+- **Offscreen scene target + presentation blit (GL constraint fixed):**
+  - GL swapchain surfaces support only `RENDER_ATTACHMENT`; configuring `COPY_SRC` fails validation (`TextureUses(COPY_SRC | COLOR_TARGET)` not in supported usages `TextureUses(COLOR_TARGET)`).
+  - Added `texture::create_color_target` (scene color target with `RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING`), a `shader::BLIT_SHADER_SOURCE`, and `pipeline::BlitPipeline` fullscreen-triangle pass.
+  - `Renderer::render_impl` now renders the chunk scene into `scene_texture`, blits it to the surface, and (for capture) copies from `scene_texture` instead of the surface. Surface usage is `RENDER_ATTACHMENT` only.
+  - Scene format prefers the surface format (color-space-consistent round trip) if it supports the required usages, else falls back through `Rgba8UnormSrgb`/`Bgra8UnormSrgb`/`Rgba8Unorm`/`Bgra8Unorm`; `CapturedFrame::format` reports the scene format.
+- **Readback row-alignment bug fixed:** `copy_texture_to_buffer` rows are padded to `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (256 B) and stripped back into tightly-packed RGBA8 rows, fixing captures at widths where `width * 4` is not 256-aligned (e.g. 80 px).
+- **Windowed test isolation:** winit 0.30 allows only one `EventLoop` per process (`RecreationAttempt`), so the old 3 in-module window tests were mostly silently skipping. Moved them to per-process integration binaries:
+  `tests/renderer_api.rs`, `tests/window_smoke.rs`, `tests/window_one_frame.rs`.
+- **CI fix:** `tools/layers.json` now registers `bol-render` (L4) -> `bol-mesh` (L3); `check_layers.py` was red on `main` before this.
+- **Docs synced:** task registry (`IMPL-012`, `IMPL-006` remaining list), `UNK-012`, evidence ledger (`EV-022`/`EV-023`/`EV-024`), parity matrix (`SYS-08`), `docs/architecture/workspace.md`, `PROGRESS.md`, this handover.
 
 ## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `crates/bol-render/Cargo.toml` | Added `winit`, `bol-mesh`, `glam`, `bytemuck` dependencies |
-| `crates/bol-render/src/lib.rs` | Added `camera`, `mesh_upload`, `pipeline`, `shader`, `texture`, `test_support` modules |
-| `crates/bol-render/src/window.rs` | New real-window module: event loop, surface, pipeline integration, resize, frame capture |
-| `crates/bol-render/src/camera.rs` | New: `Camera`, `CameraUniform` |
-| `crates/bol-render/src/texture.rs` | New: `upload_rgba8`, `create_depth_texture`, `GpuTexture` |
-| `crates/bol-render/src/shader.rs` | New: `compile_wgsl`, `CHUNK_SHADER_SOURCE` |
-| `crates/bol-render/src/mesh_upload.rs` | New: `upload_mesh_buffer`, `GpuMesh` |
-| `crates/bol-render/src/pipeline.rs` | New: `ChunkPipeline`, `PipelineError`, `DEPTH_FORMAT` |
-| `crates/bol-render/src/test_support.rs` | New (test-only): `request_test_device` |
-| `docs/project/task-registry.md` | Updated `IMPL-006` row to `READY_FOR_INTEGRATION` with full verified-capability description |
-| `docs/research/open-unknowns.md` | Marked `UNK-012` `RESOLVED` with the exact wgpu/winit versions and the API breaks found |
-| `HANDOVER.md` | This file (new) |
+| `crates/bol-render/src/renderer.rs` | New public `Renderer`, `RendererError`, `CapturedFrame`, `CLEAR_COLOR`, offscreen scene + blit path, aligned readback |
+| `crates/bol-render/src/window.rs` | Smoke harness reimplemented over `Renderer`; passes `event_loop.owned_display_handle()` |
+| `crates/bol-render/src/lib.rs` | Exports `pub mod renderer;` |
+| `crates/bol-render/src/shader.rs` | Added `BLIT_SHADER_SOURCE` + compile test |
+| `crates/bol-render/src/pipeline.rs` | Added shared texture bind group layout helper, `BlitPipeline` |
+| `crates/bol-render/src/texture.rs` | Added `create_color_target` |
+| `crates/bol-render/tests/renderer_api.rs` | Direct `Renderer` API integration test (one event loop/process) |
+| `crates/bol-render/tests/window_smoke.rs` | Multi-frame smoke harness test |
+| `crates/bol-render/tests/window_one_frame.rs` | Single-frame smoke test |
+| `tools/layers.json` | `bol-render` layer 4, allowed `["bol-core", "bol-mesh"]` |
+| `docs/...`, `HANDOVER.md`, `PROGRESS.md` | Registry/evidence/unknowns/parity/workspace/status sync |
 
-Unchanged, not touched: `crates/bol-render/src/device.rs`, `crates/bol-render/src/offscreen.rs` (both pre-existing, still used as-is).
+## 3. Public API summary
 
-## 3. Architecture and public APIs added
+```rust
+bol_render::renderer::{Renderer, RendererError, CapturedFrame, CLEAR_COLOR}
+Renderer::new(window: Arc<Window>, display_handle: winit::event_loop::OwnedDisplayHandle)
+    -> Result<Renderer, RendererError>
+Renderer::{update_camera, upload_chunk_meshes, render, render_and_capture, resize}
+Renderer::{window, width, height, format, camera, mesh_count, adapter_summary, adapter_name}
 
+bol_render::pipeline::{ChunkPipeline, BlitPipeline, PipelineError}
+bol_render::shader::{CHUNK_SHADER_SOURCE, BLIT_SHADER_SOURCE, compile_wgsl, ...}
+bol_render::texture::{GpuTexture, upload_rgba8, create_color_target, create_depth_texture, ...}
+bol_render::window::{render_one_frame, render_one_frame_with_options,
+                     render_frames_with_options, CapturedFrame, WindowRenderError}
 ```
-bol_render::
-├── camera::{Camera, CameraUniform}
-├── device::request_device                       (pre-existing)
-├── mesh_upload::{GpuMesh, upload_mesh_buffer}
-├── offscreen::{render_triangle_to_bytes, RenderError}  (pre-existing)
-├── pipeline::{ChunkPipeline, PipelineError, DEPTH_FORMAT}
-├── shader::{compile_wgsl, ShaderCompileError, CHUNK_SHADER_SOURCE}
-├── texture::{GpuTexture, upload_rgba8, create_depth_texture, TextureUploadError}
-├── window::{render_one_frame, render_one_frame_with_options,
-│            render_frames_with_options, CapturedFrame, WindowRenderError}
-├── {Backend, DeviceType, AdapterSummary, select_best_adapter,
-│    enumerate_adapters, backend_from_wgpu, device_type_from_wgpu}  (pre-existing)
-```
-
-`ChunkPipeline` owns the `wgpu::RenderPipeline` plus the two bind group layouts (`camera_bind_group_layout` at group 0, `texture_bind_group_layout` at group 1) and exposes `create_camera_bind_group`/`create_texture_bind_group` builder methods. The vertex buffer layout is exactly 12 bytes (`3x Uint32`), matching `bol_mesh::PackedChunkVertex` byte-for-byte -- this is the integration contract between `bol-mesh` and `bol-render` and must not drift if either crate's vertex format changes.
 
 ## 4. How `bol-client` should initialize and use `bol-render`
 
-`render_one_frame`/`render_one_frame_with_options`/`render_frames_with_options` in `window.rs` are currently **test/smoke-test harnesses**: each opens its own window, renders N frames, and returns. They are not the production API shape for a real game client with a persistent run loop. For `bol-client`, the recommended integration (next task, see §9) is to extract `FrameApp`'s logic into a public, long-lived `Renderer` type with:
-
 ```rust
-let mut renderer = Renderer::new(window)?;           // once, from main()
-loop {
-    renderer.update_camera(&camera);
-    renderer.upload_chunk_meshes(&meshes);            // from bol-world/bol-mesh
-    renderer.render()?;                                // every frame
-    // handle WindowEvent::Resized -> renderer.resize(w, h)
-}
+// Inside ApplicationHandler::resumed(event_loop), on the real main thread:
+let window = Arc::new(event_loop.create_window(attrs)?);
+let mut renderer = Renderer::new(window.clone(), event_loop.owned_display_handle())?;
+renderer.update_camera(&camera);
+renderer.upload_chunk_meshes(&meshes);
+// On RedrawRequested:
+renderer.render()?;
+// On WindowEvent::Resized(size): renderer.resize(size.width, size.height);
 ```
 
-Critically: **create the real event loop/window from `main()` on the actual main thread** (`render_one_frame`, not `render_one_frame_with_options(.., true)` -- the `any_thread` escape hatch is test-only and must never be used in the real client, per winit's own documented cross-platform hazard warning).
+The display handle must come from the active event loop. Keep `any_thread` test-only; a real `bol-client` must create its event loop/window on the main thread.
 
-## 5. Build and test results (exact commands and outputs)
+## 5. Verification (exact commands)
 
 ```
-cargo fmt --all -- --check                                        -> PASS
-CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings  -> PASS
-cargo test -p bol-render --all-targets                            -> 32 passed; 0 failed
-CARGO_BUILD_JOBS=2 cargo test --workspace --no-fail-fast          -> all crates passed; 0 failed
+cargo fmt --all -- --check                                                     -> PASS
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings       -> PASS
+cargo test -p bol-render --all-targets                                         -> 34 passed; 0 failed
+CARGO_BUILD_JOBS=2 cargo test --workspace                                      -> PASS
+python3 tools/check_layers.py                                                  -> OK
+python3 tools/check_public_tree.py                                             -> OK
 ```
 
-## 6. Actual runtime verification results (not mocked)
+`bol-render` breakdown: 31 lib unit tests + 3 real-window integration tests (no skipped tests on this host with `DISPLAY=:0.0`).
 
-Run on this development host, which has a real display server and a real GL adapter (Mesa `radeonsi`; Vulkan on this host only exposes a CPU/llvmpipe fallback, unchanged from prior research):
+## 6. Runtime verification (real display + hardware GPU)
 
-- `window::tests::opens_a_real_window_and_reads_back_the_cleared_frame`: a real OS window opens, a real `wgpu` device/queue is created against it, a frame renders and is read back; background pixels confirmed near-black.
-- `window::tests::renders_a_lit_textured_quad_distinguishable_from_the_background`: the real chunk shader + pipeline + uploaded mesh + uploaded texture draw a quad that is measurably brighter at frame center than the cleared background at a corner -- direct evidence the full vertex-unpack -> camera-transform -> lighting -> texture-sample pipeline executes correctly on real GPU hardware.
-- `window::tests::resize_between_frames_reconfigures_surface_and_depth_buffer`: a second frame rendered after a programmatic resize reports the new width/height and a correctly-resized readback buffer, confirming `handle_resize` correctly reconfigures the surface and recreates the depth buffer.
-- `shader::tests::valid_chunk_shader_compiles_without_error` / `malformed_wgsl_source_is_rejected_with_a_clear_error`: real device-side WGSL validation, both the success and failure paths.
-- `pipeline::tests::chunk_pipeline_builds_successfully_on_available_adapter`: the full pipeline (shader + both bind group layouts + depth state) builds successfully against a real device.
-- `texture::tests::upload_rgba8_round_trip_on_available_adapter`: a real 2x2 RGBA8 upload succeeds.
+- `tests/renderer_api.rs` opens a real 80x60 window (width exercises 256-B row padding), constructs `Renderer`, verifies adapter `backend: Gl` / `device_type: Other` and non-empty `adapter_name` (`radeonsi`), then drives: lit quad capture, camera yaw away shows background, plain `render()`, resize to 96x48 (plus zero-resize ignored) and capture, empty mesh upload clears geometry, empty `MeshBuffer`s skipped and multiple meshes uploaded/drawn.
+- `tests/window_smoke.rs` drives the smoke harness across two frames with a resize between them (64x64 -> 96x48).
+- `tests/window_one_frame.rs` covers single-frame `render_one_frame`.
+- `shader::tests::valid_blit_shader_compiles_without_error` validates the blit WGSL on a real device.
 
-All of the above are skip-with-a-printed-reason (not silently-pass) on any environment with no GPU/display -- see `has_display_server()`/`test_support::request_test_device()`. On a headless CI runner with neither a display server nor any `wgpu` adapter at all, these tests will report "skipping" rather than failing or falsely claiming success.
+## 7. Remaining limitations
 
-## 7. Remaining technical limitations
+- **No real terrain atlas.** The renderer still binds a 1x1 white placeholder texture; the terrain shader ignores `uv_corner`/`texture_layer_id`, so meshes render untextured white. `bol-assets` already has procedural fallback tiles and a terrain atlas map parser.
+- **No `bol-client` crate/binary or persistent main-thread loop yet**; `Renderer` is ready for it.
+- **No camera input** (mouse look/WASD) and no gameplay state.
+- **No frustum culling integration** (multi-mesh upload/draw works; `bol-mesh::frustum` is unused by `bol-render`).
+- **No mipmaps** (`mip_level_count: 1`).
+- Blit is a simple 1:1 fullscreen sample; no scaling/HDR pipeline.
+- `CapturedFrame::format` is the scene target format (on host GL typically the surface format family, e.g. `Bgra8UnormSrgb`/`Rgba8UnormSrgb`); pixel tests currently sum RGB brightness and are channel-order agnostic.
 
-- **No real terrain atlas.** The window path uses a 1x1 white placeholder texture; texture-atlas loading from actual Bedrock resource pack assets is not implemented (out of scope for this task; tracked nowhere yet -- should become its own `IMPL-00X` task).
-- **No `bol-client` binary / persistent run loop.** Current API is smoke-test shaped (open window, render N frames, exit). Extracting a real `Renderer` type with a persistent loop is the next task (§9).
-- **No camera input handling** (mouse look / WASD movement) -- `Camera` is a pure data type with no input binding.
-- **No multi-chunk rendering or frustum culling integration**, though `bol-mesh::frustum::{Frustum, Aabb3f}` already exists and is unused by `bol-render` so far.
-- **No mipmapping** on uploaded textures (`mip_level_count: 1` in `texture.rs`).
-- **Only one quad is rendered** as the smoke-test geometry; real multi-mesh / multi-draw-call batching for a full chunk column is not implemented.
+## 8. Known risks / unresolved constraints
 
-## 8. Known risks and unresolved unknowns
-
-- `UNK-012` (wgpu/winit/rustc lockstep) is now marked **RESOLVED** in `docs/research/open-unknowns.md` for the `wgpu 31` + `winit 0.30` pairing used here; if either is upgraded later, re-verify (this task found and fixed two real API breaks between versions, so do not assume future upgrades are drop-in).
-- `RSK-003` (Vulkan-only-exposes-llvmpipe on this host) remains relevant: `select_best_adapter`'s hardware-over-software policy is unit-tested and also now runtime-confirmed to correctly prefer the real GL adapter over the software Vulkan one on this host.
-- Task registry / parity matrix discrepancy (flagged in the prior read-only audit) is **partially addressed**: `IMPL-006`'s task-registry row is now accurate and current. `docs/compatibility/parity-matrix.md` (`SYS` rows) was **not** updated this session and likely still understates `bol-render`'s actual maturity -- a follow-up doc-sync pass should touch it.
+- `EV-024`: hardware GL requires `OwnedDisplayHandle` in `InstanceDescriptor`; GL swapchain surfaces are render-attachment-only -> offscreen target + blit is mandatory for capture.
+- `EV-022`: winit 0.30 permits one `EventLoop` per process; any new windowed test must live in its own integration-test binary (max one loop test per binary) or share one loop.
+- `EV-023`: wgpu readback rows must be padded to `COPY_BYTES_PER_ROW_ALIGNMENT` (256 B).
+- `UNK-012` marked resolved for `wgpu 31` + `winit 0.30` pairing; re-verify on upgrade.
+- Host hardware GL is `radeonsi` (OpenGL 4.5); Vulkan remains CPU `llvmpipe` (`RSK-003` / `EV-020`).
 
 ## 9. Exact next implementation task for the successor agent
 
-**Task:** Extract `FrameApp`'s per-frame logic (camera update, mesh/texture binding, render pass) out of the test-only `window.rs` smoke-test harness into a public, reusable `Renderer` struct suitable for a persistent `bol-client` run loop.
+**Task (`IMPL-013`): Wire real terrain atlas textures from `bol-assets` into `bol-render` and sample them in the chunk shader.**
 
-- **Where:** new `crates/bol-render/src/renderer.rs`, keeping `window.rs`'s `FrameApp`/`render_one_frame*` as the test harness (it can be reimplemented in terms of the new `Renderer` to avoid duplicating logic).
-- **Why this and not texture-atlas loading or `bol-client` itself:** this is the smallest change that removes the biggest blocker to real use -- today nothing outside a test can call into the renderer without re-deriving all of `FrameApp`'s setup. Once `Renderer::new`/`update_camera`/`upload_chunk_meshes`/`render`/`resize` exist as a real public API, both a `bol-client` binary and a texture-atlas loader become straightforward follow-on tasks that don't block each other.
-- **Suggested test:** reuse the existing `render_frames_with_options`-style multi-frame test pattern, but driving the new `Renderer` directly (not through `ApplicationHandler`), to confirm the extracted API behaves identically to the current inline logic.
+- **Where:** `crates/bol-render/src/texture.rs` / `renderer.rs` / `shader.rs` / `pipeline.rs`; add `bol-assets` as a workspace dependency of `bol-render` in `crates/bol-render/Cargo.toml` and register it in `tools/layers.json` (`bol-assets` is L0, so allowed for L4 `bol-render`; run `python3 tools/check_layers.py`).
+- **Why this next:** it is the smallest self-contained step that removes the largest visible rendering gap (white placeholder blocks) using the already-implemented `bol-assets` fallback tiles (`generate_fallback_tile`, `missing_texture_tile`, `FALLBACK_TILE_SIZE = 16`) and `TerrainTextureAtlasMap`. It does not require protocol/session decisions and unlocks visually meaningful client testing.
+- **Concrete scope:**
+  1. Build a clean-room atlas texture (e.g. a grid of 16x16 fallback tiles from `bol-assets`, or a small tile array) and expose a way to upload it on `Renderer` (e.g. `upload_terrain_atlas(width, height, rgba)` or an atlas builder in `bol-render`), replacing the 1x1 white placeholder for the terrain bind group while keeping the placeholder fallback for tests/empty state.
+  2. Decode the vertex `uv_corner` (2 bits) and `texture_layer_id` fields in `CHUNK_SHADER_SOURCE` (see `bol_mesh::vertex::PackedChunkVertex` bit layout) to compute atlas UVs; verify with real GPU tests that a non-white tile (e.g. distinct color per tile) renders distinguishable pixels at quad center vs background, and that `texture_layer_id`/`uv_corner` select the right tile/quadrant.
+  3. Keep all existing `bol-render` tests passing (34+), add shader/pipeline/upload tests, update task registry (`IMPL-013`), evidence/unknown/parity docs, `PROGRESS.md`, `HANDOVER.md`.
+- **Do not:** add Minecraft proprietary assets to Git; use only `bol-assets` clean-room procedural fallback tiles. Do not use `unsafe`.
 
 ## 10. Git state
 
-- **Branch:** `main`, fast-forwarded through all three PRs plus this docs commit.
-- **Commits (newest first):** this handover/docs commit -> `84eeebb` (PR #15 merge) -> `ebd96e9` (wave 8c) -> `a531913` (PR #14 merge) -> `0e9241e` (wave 8b) -> `0d2f059` (PR #13 merge) -> `6c5435a` (wave 8a).
-- **PRs:** [#13](https://github.com/AmirShafi6819/BOL-rust/pull/13) merged, [#14](https://github.com/AmirShafi6819/BOL-rust/pull/14) merged, [#15](https://github.com/AmirShafi6819/BOL-rust/pull/15) merged. All three are `MERGED` into `main`; no open PRs from this task.
-- **Working tree:** clean except for this handover/doc commit, prepared next.
+- Branch `feat/wave9-bol-render-renderer-api`; PR #17 merged into `main` (verify with `gh pr view 17` before continuing).
+- Commits: docs commit (this handover) -> offscreen/blit commit -> `97f3eb9` (CI layer fix) -> `da9bf5b` (Renderer API) -> parent `4c7170d` (Wave 8 handover merge on `main`).
+- After merge: `main == origin/main`; no open PRs from this wave.

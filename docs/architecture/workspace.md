@@ -2,48 +2,40 @@
 
 ## Layering Model (Enforced by `tools/check_layers.py`)
 
-Higher layers may depend on lower layers; cycles and upward edges are forbidden in CI.
+Higher layers may depend on lower layers; cycles, upward edges, and
+dependencies missing from `tools/layers.json` are forbidden in CI. The table
+below reflects the current registry (`tools/layers.json`) after the
+`bol-render` (`L4`) -> `bol-mesh` (`L3`) registration in `IMPL-012`.
 
-```mermaid
-flowchart TD
-    L0["Layer 0: bol-core"]
-    L1a["Layer 1: bol-codec"]
-    L1b["Layer 1: bol-nbt"]
-    L1c["Layer 1: bol-raknet"]
-    L1d["Layer 1: bol-text"]
-    L2a["Layer 2: bol-protocol (planned)"]
-    L2b["Layer 2: bol-auth (planned)"]
-    L2c["Layer 2: bol-world"]
-    L3a["Layer 3: bol-physics / bol-game (planned)"]
-    L3b["Layer 3: bol-assets (planned)"]
-    L4a["Layer 4: bol-render (planned)"]
-    L4b["Layer 4: bol-audio / bol-ui (planned)"]
-    L5["Layer 5: bol-client (planned)"]
+| Layer | Crate | Allowed workspace dependencies |
+| :--- | :--- | :--- |
+| 0 | `bol-core`, `bol-codec`, `bol-text`, `bol-assets` | none |
+| 1 | `bol-nbt` | `bol-core`, `bol-codec` |
+| 1 | `bol-raknet` | `bol-codec` |
+| 1 | `bol-protocol` | `bol-codec` |
+| 1 | `bol-auth` | `bol-core` |
+| 1 | `bol-physics` | `bol-core` |
+| 2 | `bol-world` | `bol-core`, `bol-codec`, `bol-nbt` |
+| 2 | `bol-session` | `bol-core`, `bol-codec`, `bol-raknet`, `bol-protocol`, `bol-auth` |
+| 3 | `bol-mesh` | `bol-world` |
+| 3 | `bol-cli` | `bol-core`, `bol-raknet` |
+| 4 | `bol-render` | `bol-core`, `bol-mesh` |
 
-    L0 --> L1a
-    L0 --> L1b
-    L0 --> L1c
-    L0 --> L1d
-    L1a --> L1b
-    L1a --> L1c
-    L1a --> L2a
-    L1b --> L2a
-    L1a --> L2c
-    L1b --> L2c
-    L0 --> L2b
-    L2c --> L3a
-    L1d --> L3b
-    L2c --> L4a
-    L3b --> L4a
-    L3a --> L4b
-    L4a --> L4b
-    L4b --> L5
-```
+Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
+(future platform layers), `bol-client` (application layer above `bol-render`).
 
 ## Headless vs Platform Separation
 
-- **Layers 0–2 (`bol-core`, `bol-codec`, `bol-nbt`, `bol-raknet`, `bol-text`, `bol-world`, `bol-protocol`, `bol-auth`):** Zero GUI, audio, windowing, or GPU dependencies. Compile and run unit/fuzz tests rapidly on low-RAM Linux hosts (`4.8 GiB`) and headless CI runners.
-- **Layers 3–5:** Platform crates isolated so changes in protocol/world/physics never recompile `wgpu`/`winit`.
+- **Layers 0–2 (`bol-core`, `bol-codec`, `bol-text`, `bol-assets`, `bol-nbt`,
+  `bol-raknet`, `bol-protocol`, `bol-auth`, `bol-physics`, `bol-world`,
+  `bol-session`) and headless Layer 3 (`bol-mesh`, `bol-cli`):** zero GUI,
+  audio, windowing, or GPU dependencies. Compile and run unit/fuzz tests
+  rapidly on low-RAM Linux hosts (`4.8 GiB`) and headless CI runners.
+- **Layer 4 (`bol-render`):** the GPU/windowing platform crate (`wgpu 31` +
+  `winit 0.30`), isolated so changes in protocol/world/physics never recompile
+  `wgpu`/`winit`.
+- **`bol-client` (planned):** will depend on `bol-render`, world/game state,
+  and session/networking to host the persistent main-thread run loop.
 
 ## Low-RAM Build Strategy
 
