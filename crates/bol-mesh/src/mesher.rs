@@ -605,7 +605,7 @@ mod tests {
             palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
             indices: idx,
         };
-        let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), |entry| match entry {
+        let resolve = |entry: &PaletteEntry| match entry {
             PaletteEntry::Runtime(1) => BlockRenderInfo {
                 layer: BlockRenderLayer::Opaque,
                 face_texture_layers: [3, 4, 11, 11, 11, 11],
@@ -622,7 +622,8 @@ mod tests {
                 },
             },
             _ => BlockRenderInfo::AIR,
-        });
+        };
+        let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve);
         assert_eq!(mesh.opaque.indices.len() / 6, 6, "all 6 faces emit");
         let mut per_face: [Vec<PackedChunkVertex>; 6] = Default::default();
         for &v in &mesh.opaque.vertices {
