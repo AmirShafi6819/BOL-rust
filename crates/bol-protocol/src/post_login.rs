@@ -654,12 +654,33 @@ impl CorrectPlayerMovePrediction {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, CORRECT_PLAYER_MOVE_PREDICTION_ID)?;
         let prediction_type = r.read_u8()?;
+        if prediction_type > 1 {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "unknown CorrectPlayerMovePrediction prediction_type",
+            ));
+        }
         let position = [r.read_f32_le()?, r.read_f32_le()?, r.read_f32_le()?];
         let delta = [r.read_f32_le()?, r.read_f32_le()?, r.read_f32_le()?];
+        if !position.iter().all(|v| v.is_finite()) || !delta.iter().all(|v| v.is_finite()) {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "non-finite float in CorrectPlayerMovePrediction",
+            ));
+        }
         let (vehicle_rotation, vehicle_angular_velocity) = if prediction_type == 1 {
             let rot = [r.read_f32_le()?, r.read_f32_le()?];
+            if !rot.iter().all(|v| v.is_finite()) {
+                return Err(ProtocolError::InvalidLoginPayload(
+                    "non-finite vehicle rotation in CorrectPlayerMovePrediction",
+                ));
+            }
             let av = if r.read_bool()? {
-                Some(r.read_f32_le()?)
+                let v = r.read_f32_le()?;
+                if !v.is_finite() {
+                    return Err(ProtocolError::InvalidLoginPayload(
+                        "non-finite vehicle angular velocity in CorrectPlayerMovePrediction",
+                    ));
+                }
+                Some(v)
             } else {
                 None
             };

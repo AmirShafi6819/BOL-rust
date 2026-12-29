@@ -99,12 +99,16 @@ pub struct StepInput {
 /// Advances `state` by one 20-TPS Bedrock physics tick against `colliders`.
 #[must_use]
 pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb]) -> PlayerState {
-    state.yaw_deg = input.yaw_deg;
-    state.pose = if input.sneak {
-        PlayerPose::Sneaking
-    } else {
-        PlayerPose::Standing
-    };
+    if input.yaw_deg.is_finite() {
+        state.yaw_deg = input.yaw_deg;
+    }
+    if state.pose != PlayerPose::Swimming {
+        state.pose = if input.sneak {
+            PlayerPose::Sneaking
+        } else {
+            PlayerPose::Standing
+        };
+    }
 
     let mut strafe = input.strafe.clamp(-1.0, 1.0) * 0.98;
     let mut forward = input.forward.clamp(-1.0, 1.0) * 0.98;
@@ -113,8 +117,8 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
         forward *= SNEAK_INPUT_MULTIPLIER;
     }
 
-    let slipperiness = if input.ground_slipperiness > 0.0 {
-        input.ground_slipperiness
+    let slipperiness = if input.ground_slipperiness.is_finite() && input.ground_slipperiness > 0.0 {
+        input.ground_slipperiness.clamp(0.01, 1.0)
     } else {
         0.6
     };
@@ -130,8 +134,11 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
         BASE_WALK_SPEED
     };
     let accel = if state.on_ground {
-        let s3 = slipperiness * slipperiness * slipperiness;
-        speed_attr * (0.162_771_36 / s3)
+        // 0.16277136 == (0.6 * 0.91)^3, so divide by drag_xz^3 (NOT slipperiness^3!).
+        let drag3 = drag_xz * drag_xz * drag_xz;
+        speed_attr * (0.162_771_36 / drag3)
+    } else if input.sprint && !input.sneak {
+        0.02 * 1.3
     } else {
         0.02
     };

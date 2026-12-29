@@ -203,8 +203,17 @@ pub fn move_with_auto_step(
         DEFAULT_STEP_HEIGHT
     };
     if h_blocked && (was_on_ground || landed) && step_height > 0.0 {
+        // Step from the Y-resolved base (`direct_box.min.y`) so falling players cannot exceed `effective_step`.
+        let step_base = Aabb::new(
+            Vec3f::new(start.min.x, direct_box.min.y, start.min.z),
+            Vec3f::new(
+                start.max.x,
+                direct_box.min.y + (start.max.y - start.min.y),
+                start.max.z,
+            ),
+        );
         let step_up = Vec3f::new(desired.x, effective_step, desired.z);
-        let (stepped_up, _) = resolve_yxz(start, step_up, colliders);
+        let (stepped_up, _) = resolve_yxz(step_base, step_up, colliders);
         let (stepped_down, _) =
             resolve_yxz(stepped_up, Vec3f::new(0.0, -effective_step, 0.0), colliders);
         let stepped_delta = Vec3f::new(
@@ -214,7 +223,9 @@ pub fn move_with_auto_step(
         );
         let direct_h2 = direct_delta.x * direct_delta.x + direct_delta.z * direct_delta.z;
         let stepped_h2 = stepped_delta.x * stepped_delta.x + stepped_delta.z * stepped_delta.z;
-        if stepped_h2 > direct_h2 + 1e-6 {
+        if stepped_h2 > direct_h2 + 1e-6
+            && (stepped_down.min.y - direct_box.min.y) <= effective_step + 1e-5
+        {
             final_box = stepped_down;
             final_delta = stepped_delta;
         }
@@ -223,8 +234,7 @@ pub fn move_with_auto_step(
     let final_h_coll =
         (desired.x - final_delta.x).abs() > 1e-6 || (desired.z - final_delta.z).abs() > 1e-6;
     let final_v_coll = (desired.y - final_delta.y).abs() > 1e-6;
-    let on_ground = (desired.y < 0.0 && final_v_coll)
-        || (was_on_ground && final_delta.y.abs() <= 1e-6 && desired.y <= 0.0);
+    let on_ground = desired.y < 0.0 && final_v_coll;
 
     MoveCollisionResult {
         aabb: final_box,

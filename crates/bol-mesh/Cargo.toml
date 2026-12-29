@@ -1,0 +1,14 @@
+[package]
+name = "bol-mesh"
+description = "Headless CPU subchunk mesher with 12-byte packed vertices, neighbor/water face culling, smooth AO with diagonal flip, and frustum AABB culling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-world = { path = "../bol-world" }
+
+[lints]
+workspace = true

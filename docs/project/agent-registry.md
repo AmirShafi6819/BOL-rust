@@ -31,6 +31,7 @@ Active engineering hierarchy for **BOL-rust**.
 | `AGT-REV-002` | `bce013a4-1cfc-4a78-b534-f45514eb7fd8` | `REV-002` | Wave 2 Security & Wire Review | COMPLETE |
 | `AGT-VER-003` | `d1c6e887-8194-4869-bc2e-27de3e582a88` | `VER-003` | Post-Login Wire Verification | COMPLETE |
 | `AGT-REV-003` | `c91a8f70-f7a5-42af-912f-f7837aabae0e` | `REV-003` | Wave 3 Security & Physics Review | FAILED (HTTP 403) |
+| `AGT-REV-003b` | `913d1ea3-e34e-4da0-85d2-641b097820b6` | `REV-003` | Wave 3 Security & Physics Review (retry) | COMPLETE |
 
 ## Independent Review Agents (Completed)
 

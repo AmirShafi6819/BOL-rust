@@ -39,6 +39,8 @@ pub enum SessionError {
     Auth(AuthError),
     /// Handshake JWT payload missing `salt` claim or invalid Base64.
     InvalidHandshakeSalt,
+    /// Server rejected login via a failure `PlayStatus`.
+    LoginFailed(PlayStatus),
     /// Server disconnected the client.
     ServerDisconnected {
         /// Numeric disconnect reason.
@@ -66,6 +68,7 @@ impl fmt::Display for SessionError {
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::Auth(e) => write!(f, "auth error: {e}"),
             Self::InvalidHandshakeSalt => f.write_str("missing or invalid handshake salt"),
+            Self::LoginFailed(status) => write!(f, "login failed with PlayStatus::{status:?}"),
             Self::ServerDisconnected { reason, message } => {
                 write!(f, "server disconnected (reason={reason}): {message}")
             }
@@ -103,7 +106,9 @@ pub struct GameClientSession {
     batch: BatchCodec,
     phase: GameSessionPhase,
     encryption_enabled: bool,
+    packs_info_seen: bool,
     desired_chunk_radius: i32,
+    max_chunk_radius: u8,
     local_runtime_id: u64,
 }
 
@@ -133,7 +138,9 @@ impl GameClientSession {
             batch: BatchCodec::new(),
             phase: GameSessionPhase::AwaitingStart,
             encryption_enabled: false,
-            desired_chunk_radius,
+            packs_info_seen: false,
+            desired_chunk_radius: desired_chunk_radius.clamp(0, 16),
+            max_chunk_radius: 16,
             local_runtime_id: 1,
         }
     }
@@ -166,9 +173,15 @@ impl GameClientSession {
         payload: &[u8],
         now_unix_secs: i64,
     ) -> Result<Vec<Vec<u8>>> {
+        if self.phase == GameSessionPhase::Disconnected {
+            return Err(SessionError::Protocol(
+                ProtocolError::InvalidStateTransition("session disconnected"),
+            ));
+        }
         let packets = self.batch.decode_batch(payload)?;
         let mut outgoing = Vec::new();
-        for pkt in packets {
+        let mut iter = packets.into_iter();
+        while let Some(pkt) = iter.next() {
             let mut r = ByteReader::new(&pkt);
             let hdr = match PacketHeader::decode(&mut r) {
                 Ok(h) => h,
@@ -184,11 +197,15 @@ impl GameClientSession {
                     });
                 }
                 NETWORK_SETTINGS_ID if self.phase == GameSessionPhase::AwaitingNetworkSettings => {
+                    if iter.next().is_some() {
+                        return Err(SessionError::Protocol(
+                            ProtocolError::InvalidStateTransition(
+                                "trailing packet after NetworkSettings",
+                            ),
+                        ));
+                    }
                     let ns = NetworkSettings::decode(&pkt)?;
                     let alg = ns.algorithm()?;
-                    self.batch
-                        .enable_compression(alg, ns.compression_threshold)?;
-
                     let offline = build_offline_login(
                         &self.keypair,
                         &OfflineLoginRequest {
@@ -207,10 +224,19 @@ impl GameClientSession {
                         client_data_jwt: offline.client_data_jwt,
                     }
                     .encode();
+                    self.batch
+                        .enable_compression(alg, ns.compression_threshold)?;
                     self.phase = GameSessionPhase::LoggingIn;
                     outgoing.push(self.batch.encode_batch(&[&login])?);
                 }
                 SERVER_TO_CLIENT_HANDSHAKE_ID if self.phase == GameSessionPhase::LoggingIn => {
+                    if iter.next().is_some() {
+                        return Err(SessionError::Protocol(
+                            ProtocolError::InvalidStateTransition(
+                                "trailing packet after ServerToClientHandshake",
+                            ),
+                        ));
+                    }
                     let hs = ServerToClientHandshake::decode(&pkt)?;
                     let (header, claims_bytes) = verify_es384_jwt(&hs.jwt, None)?;
                     let claims: serde_json::Value = serde_json::from_slice(&claims_bytes)
@@ -247,10 +273,18 @@ impl GameClientSession {
                         self.phase = GameSessionPhase::Playing;
                         outgoing.push(self.batch.encode_batch(&[&init])?);
                     }
-                    _ => {}
+                    PlayStatus::LoginSuccess | PlayStatus::PlayerSpawn => {}
+                    failure => {
+                        self.phase = GameSessionPhase::Disconnected;
+                        return Err(SessionError::LoginFailed(failure));
+                    }
                 },
-                RESOURCE_PACKS_INFO_ID if self.phase == GameSessionPhase::NegotiatingPacks => {
+                RESOURCE_PACKS_INFO_ID
+                    if self.phase == GameSessionPhase::NegotiatingPacks
+                        && !self.packs_info_seen =>
+                {
                     let _info = ResourcePacksInfo::decode(&pkt)?;
+                    self.packs_info_seen = true;
                     let resp = ResourcePackClientResponse {
                         response: ResourcePackResponseStatus::HaveAllPacks,
                         packs_to_download: vec![],
@@ -258,7 +292,9 @@ impl GameClientSession {
                     .encode()?;
                     outgoing.push(self.batch.encode_batch(&[&resp])?);
                 }
-                RESOURCE_PACK_STACK_ID if self.phase == GameSessionPhase::NegotiatingPacks => {
+                RESOURCE_PACK_STACK_ID
+                    if self.phase == GameSessionPhase::NegotiatingPacks && self.packs_info_seen =>
+                {
                     let _stack = ResourcePackStack::decode(&pkt)?;
                     let resp = ResourcePackClientResponse {
                         response: ResourcePackResponseStatus::Completed,
@@ -267,13 +303,18 @@ impl GameClientSession {
                     .encode()?;
                     let rcr = RequestChunkRadius {
                         chunk_radius: self.desired_chunk_radius,
-                        max_chunk_radius: 16,
+                        max_chunk_radius: self.max_chunk_radius,
                     }
                     .encode();
                     self.phase = GameSessionPhase::Spawning;
                     outgoing.push(self.batch.encode_batch(&[&resp, &rcr])?);
                 }
-                CHUNK_RADIUS_UPDATED_ID => {
+                CHUNK_RADIUS_UPDATED_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
                     let _ = ChunkRadiusUpdated::decode(&pkt)?;
                 }
                 _ => {}
