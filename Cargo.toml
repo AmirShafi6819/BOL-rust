@@ -9,6 +9,8 @@ members = [
     "crates/bol-world",
     "crates/bol-protocol",
     "crates/bol-auth",
+    "crates/bol-physics",
+    "crates/bol-session",
 ]
 
 [workspace.package]

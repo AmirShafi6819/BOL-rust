@@ -92,6 +92,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bol-physics"
+version = "0.1.0"
+dependencies = [
+ "bol-core",
+]
+
+[[package]]
 name = "bol-protocol"
 version = "0.1.0"
 dependencies = [
@@ -108,6 +115,21 @@ name = "bol-raknet"
 version = "0.1.0"
 dependencies = [
  "bol-codec",
+]
+
+[[package]]
+name = "bol-session"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bol-auth",
+ "bol-codec",
+ "bol-core",
+ "bol-protocol",
+ "bol-raknet",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

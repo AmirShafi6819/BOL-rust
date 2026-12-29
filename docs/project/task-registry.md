@@ -26,5 +26,9 @@ Allowed statuses:
 | `VER-001` | Bedrock Protocol | Verify `UNK-001`/`003`/`004` against pinned Mojang v766, `gophertunnel`, `PMMP`, `CloudburstMC` | `AGT-VER-001` | report | `VERIFIED` | `RES-002` | Raw DEFLATE, CTR, `0xC1`/`0x8F`/`0x01`–`0x05` |
 | `VER-002` | RakNet Networking | Verify connected packets, padding & timing vs `go-raknet` & `CloudburstMC/Network` | `AGT-VER-002` | report | `VERIFIED` | `RES-003` | Pinned `0aa71904` & `025864f3` |
 | `REV-002` | QA / Security | Independent Wave 2 security & wire review | `AGT-REV-002` | N/A (read-only) | `VERIFIED` | `IMPL-002`..`004` | 1 CRIT, 5 HIGH, 7 MED, 7 LOW (fixed CRIT/HIGH/key MED) |
+| `VER-003` | Bedrock Protocol | Verify v766 post-login, pack, chunk & `0xA1` schemas | `AGT-VER-003` | report | `VERIFIED` | `VER-001` | Pinned `gophertunnel@e181313e71` + PR #331 + Mojang `3187c2b126` |
+| `IMPL-007` | Gameplay / Physics | `bol-physics` (`f32` `Y->X->Z`, `0.5625` step, mining, `RewindBuffer`) | `ORCH-00` | `feat/wave3-physics-and-postlogin` | `READY_FOR_INTEGRATION` | `IMPL-001`, `RES-007` | 4/4 tests; manual audit |
+| `IMPL-008` | Protocol / Session | `post_login.rs` (`0x06`/`0x07`/`0x08`/`0x3A`/`0x45`/`0x46`/`0x71`/`0x79`/`0xA1`) + `bol-session` loopback | `ORCH-00` | `feat/wave3-physics-and-postlogin` | `READY_FOR_INTEGRATION` | `VER-003`, `IMPL-002`..`004` | Full RakNet+766+ECDH+CTR loopback test |
+| `REV-003` | QA / Security | Independent Wave 3 review | `AGT-REV-003` | N/A | `BLOCKED` | `IMPL-007`..`008` | Subagent failed (HTTP 403); manual orchestrator hardening applied — re-run next session |
 | `IMPL-005` | World & Storage | `bedrock-crustaceans/leveldb` persistence adapter + `Data3D` biome decoder | TBD | TBD | `DISCOVERED` | `IMPL-001`, `UNK-005`..`006` | Next milestone |
 | `IMPL-006` | Rendering / Linux | `bol-render` (`wgpu` GL-first + Vulkan) + `bol-assets` fallback + `bol-client` | TBD | TBD | `DISCOVERED` | `IMPL-001`, `UNK-012` | Requires Linux dev headers |

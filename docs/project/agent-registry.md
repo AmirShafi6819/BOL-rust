@@ -29,6 +29,8 @@ Active engineering hierarchy for **BOL-rust**.
 | `AGT-VER-001` | `6a9d4f89-97fa-4c2b-8485-911a6b5eddad` | `VER-001` | Bedrock Protocol Verification | COMPLETE |
 | `AGT-VER-002` | `3ff12e74-84e1-41ee-8724-5abc355f15e2` | `VER-002` | RakNet Connected Wire Verification | COMPLETE |
 | `AGT-REV-002` | `bce013a4-1cfc-4a78-b534-f45514eb7fd8` | `REV-002` | Wave 2 Security & Wire Review | COMPLETE |
+| `AGT-VER-003` | `d1c6e887-8194-4869-bc2e-27de3e582a88` | `VER-003` | Post-Login Wire Verification | COMPLETE |
+| `AGT-REV-003` | `c91a8f70-f7a5-42af-912f-f7837aabae0e` | `REV-003` | Wave 3 Security & Physics Review | FAILED (HTTP 403) |
 
 ## Independent Review Agents (Completed)
 

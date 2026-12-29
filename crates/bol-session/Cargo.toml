@@ -1,0 +1,24 @@
+[package]
+name = "bol-session"
+description = "End-to-end Bedrock Edition 1.21.50/1.21.51 client session state machine tying RakNet, protocol 766, and P-384 auth together."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-core = { path = "../bol-core" }
+bol-codec = { path = "../bol-codec" }
+bol-protocol = { path = "../bol-protocol" }
+bol-auth = { path = "../bol-auth" }
+base64 = "0.23"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+bol-raknet = { path = "../bol-raknet" }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true
