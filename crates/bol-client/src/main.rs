@@ -20,11 +20,13 @@ fn main() -> ExitCode {
     match run(config) {
         Ok(summary) => {
             println!(
-                "bol-client: rendered {} frame(s) on \"{}\" ({:?}) with {} mesh(es)",
+                "bol-client: rendered {} frame(s) on \"{}\" ({:?}) with {} mesh bucket(s) \
+                 across {} subchunk(s)",
                 summary.frames_rendered,
                 summary.adapter_name,
                 summary.adapter_summary,
-                summary.mesh_count
+                summary.mesh_count,
+                summary.subchunk_count
             );
             ExitCode::SUCCESS
         }

@@ -160,3 +160,19 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task registry IMPL-015 row + IMPL-006 remaining, parity SYS-08/SYS-09, evidence EV-027 (wgpu 31 multi-entry pipelines + cutout threshold + translucent blend/depth-write), UNK-012 test counts.
 - Remaining: rewrite HANDOVER.md for Wave 12 with next task IMPL-016, commit docs, wait PR #22 checks, merge + verify main == origin/main.
 - HANDOVER.md rewritten for Wave 12 with next task IMPL-016 (world-driven multi-subchunk client scene + view-frustum culling).
+
+## 2026-12-29 — Wave 12 merged (IMPL-015)
+
+- PR #22 checks all green (2x check + build); merged into `origin/main` (merge commit, branch deleted). `origin/main` verified.
+- Started stacked branch `feat/wave13-frustum-culling` from `feat/wave12-material-passes` for IMPL-016; working changes uncommitted.
+- IMPL-016 progress: `bol-mesh::frustum` adds `Frustum::from_view_proj` (Gribb-Hartmann, wgpu 0..=1 depth, normalized planes, degenerate-safe) + `Aabb3f::{new,for_subchunk}` + unit tests (7/7 bol-mesh pass); shader adds `@location(3) chunk_origin: vec3<f32>` (vertex buffer slot 1, Instance step, Float32x3 stride 12) and translates `world_pos = local + origin`; pipeline adds instance origin vertex layout + test; renderer adds `PlacedSubChunk`, per-mesh origin/instance-slot, shared origin vertex buffer, `upload_subchunk_mesh_at`/`upload_subchunk_meshes_placed`, `drawn_mesh_count`/`culled_mesh_count`, frustum culling via `Frustum::from_view_proj(camera.view_projection_matrix())` + `Aabb3f::for_subchunk(origin)`; `cargo check -p bol-render --all-targets` passes.
+
+## 2026-12-29 — IMPL-016 implementation complete (pre-commit)
+
+- `bol-mesh::frustum`: `Frustum::from_view_proj([[f32;4];4])` (column-major Gribb-Hartmann, wgpu 0..=1 depth, normalized inward planes, degenerate-safe) + `Aabb3f::{new,for_subchunk}` + 3 new unit tests (bol-mesh 7/7).
+- `bol-render`: shader `@location(3) chunk_origin: vec3<f32>` instance attribute; pipeline adds instance-step origin vertex layout (`Float32x3`, stride 12) in slot 1 + unit test; `Renderer` adds `PlacedSubChunk`, shared instance-origin vertex buffer, `upload_subchunk_mesh_at`, `upload_subchunk_meshes_placed`, `drawn_mesh_count`/`culled_mesh_count`, per-frame frustum culling via `Frustum::from_view_proj(camera.view_projection_matrix())`/`Aabb3f::for_subchunk(origin)`.
+- New real-window integration test `crates/bol-render/tests/frustum_culling.rs`: PASS (origin translation moves red/green chunks to distinct screen regions, targeted chunk renders centered, off-screen/behind chunks culled with zero pixels and counts 2/0 -> 1/1 -> 1/1 -> 0/2).
+- `bol-client`: `demo_scene` adds `build_demo_scene() -> Vec<PlacedSubChunk>` (3x1x3 grid centered on `[0,0,16]`, origins x{-16,0,16} z{0,16,32}, includes world-origin chunk, camera inside center chunk) + unit test; `app.rs` uploads via `upload_subchunk_meshes_placed`, logs `meshes=27 (9 placed subchunks 3x1x3: opaque=9 cutout=9 translucent=9)` and first-frame `frustum culling: drew 18 of 27 mesh bucket(s) (9 culled)`; `RunSummary.subchunk_count` added; `main.rs` summary updated; `tests/run_smoke.rs` updated to assert 27 buckets, 3x1x3 log, per-pass counts, and nonzero culling.
+- Hardware GL smoke `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5`: radeonsi, atlas 64x64, meshes=27, drew 18 of 27 (9 culled), rendered 5 frames.
+- All workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-mesh 7, bol-render 36 lib + 6 integration = 42, bol-client 22 lib + 2 integration = 24), check_layers, check_public_tree.
+- Next: docs sync (task registry IMPL-016, parity SYS-08, evidence EV-028, UNK-012 counts, HANDOVER next task IMPL-017), commit, push, PR, merge.

@@ -134,6 +134,18 @@ fn packed_chunk_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+/// Vertex buffer layout for the per-subchunk world origin (slot 1,
+/// `VertexStepMode::Instance`): one `vec3<f32>` (`Float32x3`, 12-byte stride)
+/// at shader location 3, matching `CHUNK_SHADER_SOURCE`'s `chunk_origin`.
+fn chunk_origin_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x3];
+    wgpu::VertexBufferLayout {
+        array_stride: 12,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRIBUTES,
+    }
+}
+
 impl ChunkPipeline {
     /// Builds the chunk terrain pipeline for a surface/target of
     /// `color_format`, depth-tested against [`DEPTH_FORMAT`].
@@ -201,7 +213,10 @@ impl ChunkPipeline {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[Some(packed_chunk_vertex_layout())],
+                    buffers: &[
+                        Some(packed_chunk_vertex_layout()),
+                        Some(chunk_origin_vertex_layout()),
+                    ],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -385,6 +400,16 @@ mod tests {
     fn packed_chunk_vertex_layout_has_the_expected_12_byte_stride() {
         // Must match bol-mesh's PackedChunkVertex exactly: 3 x u32 = 12 bytes.
         assert_eq!(packed_chunk_vertex_layout().array_stride, 12);
+    }
+
+    #[test]
+    fn chunk_origin_vertex_layout_is_one_instance_vec3() {
+        let layout = chunk_origin_vertex_layout();
+        assert_eq!(layout.array_stride, 12);
+        assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
+        assert_eq!(layout.attributes.len(), 1);
+        assert_eq!(layout.attributes[0].shader_location, 3);
+        assert_eq!(layout.attributes[0].format, wgpu::VertexFormat::Float32x3);
     }
 
     #[test]
