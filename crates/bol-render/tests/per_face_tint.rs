@@ -188,7 +188,12 @@ fn grass_block_mesh() -> SubChunkMesh {
         opaque: MeshBuffer {
             vertices: face_quad_vertices(Face::Up, TILE_GRASS_BLOCK, GRASS_TINT_RGB, true)
                 .into_iter()
-                .chain(face_quad_vertices(Face::South, TILE_GRASS_SIDE, [255, 255, 255], false))
+                .chain(face_quad_vertices(
+                    Face::South,
+                    TILE_GRASS_SIDE,
+                    [255, 255, 255],
+                    false,
+                ))
                 .collect(),
             indices: vec![
                 0, 1, 2, 2, 3, 0, // top face
