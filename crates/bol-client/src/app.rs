@@ -17,6 +17,7 @@
 //! `unsafe`, and no `with_any_thread` (production event loops must stay on
 //! the real main thread).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,27 +52,33 @@ pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 /// Command-line usage text (also printed by `--help`).
 pub const USAGE: &str = "usage: bol-client [--frames N]\n\n\
     Options:\n  \
-      --frames N  render N frames, print a summary, and exit (smoke check)\n  \
-      -h, --help  show this help\n\n\
+      --frames N     render N frames, print a summary, and exit (smoke check)\n  \
+      --pack-dir DIR load terrain PNG tiles from a user-supplied Bedrock\n                     \
+                     resource pack directory (default: clean-room fallback atlas)\n  \
+      -h, --help     show this help\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// Configuration for one client run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppConfig {
     /// When set, exit the event loop after rendering this many frames.
     pub max_frames: Option<u32>,
+    /// Optional user-supplied Bedrock resource-pack directory whose PNG
+    /// terrain tiles replace the clean-room fallback atlas.
+    pub pack_dir: Option<PathBuf>,
 }
 
 impl AppConfig {
     /// Parses command-line arguments (excluding `argv[0]`).
     ///
-    /// `--help` is handled by the binary before calling this; here only
-    /// `--frames N` (with `N >= 1`) is accepted.
+    /// `--help` is handled by the binary before calling this; here
+    /// `--frames N` (with `N >= 1`) and `--pack-dir DIR` are accepted.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message for unknown arguments, a missing
-    /// `--frames` value, or a non-numeric/zero frame count.
+    /// `--frames`/`--pack-dir` value, an empty pack path, or a non-numeric/zero
+    /// frame count.
     pub fn parse_args<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -93,6 +100,15 @@ impl AppConfig {
                     }
                     config.max_frames = Some(frames);
                 }
+                "--pack-dir" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--pack-dir requires a directory\n{USAGE}".to_string())?;
+                    if value.as_ref().is_empty() {
+                        return Err(format!("--pack-dir requires a non-empty path\n{USAGE}"));
+                    }
+                    config.pack_dir = Some(PathBuf::from(value.as_ref()));
+                }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
         }
@@ -109,6 +125,8 @@ pub enum ClientError {
     Window(winit::error::OsError),
     /// The renderer failed to initialize or render a frame.
     Renderer(RendererError),
+    /// The user-supplied resource-pack terrain atlas failed to load.
+    Assets(String),
     /// The event loop exited before the window/renderer was ever created.
     NeverResumed,
 }
@@ -119,6 +137,7 @@ impl std::fmt::Display for ClientError {
             Self::EventLoop(e) => write!(f, "event loop failed: {e}"),
             Self::Window(e) => write!(f, "window creation failed: {e}"),
             Self::Renderer(e) => write!(f, "renderer failed: {e}"),
+            Self::Assets(msg) => write!(f, "asset pack error: {msg}"),
             Self::NeverResumed => f.write_str("event loop exited before the window was created"),
         }
     }
@@ -364,6 +383,36 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
+        if let Some(pack_dir) = self.config.pack_dir.clone() {
+            let atlas = match bol_assets::build_pack_atlas_from_dir(&pack_dir) {
+                Ok(atlas) => atlas,
+                Err(error) => {
+                    self.fail(ClientError::Assets(error.to_string()));
+                    event_loop.exit();
+                    return;
+                }
+            };
+            if let Err(error) =
+                renderer.upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba)
+            {
+                self.fail(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
+            println!(
+                "bol-client: pack atlas from \"{}\": {} tile(s) from pack, {} fallback tile(s)",
+                pack_dir.display(),
+                atlas.pack_tile_count(),
+                atlas.fallback_tile_count(),
+            );
+            for fallback in &atlas.fallbacks {
+                println!(
+                    "bol-client: pack atlas fallback {}: {}",
+                    fallback.block_id, fallback.reason
+                );
+            }
+        }
+
         let scene = demo_scene::build_demo_scene();
         let subchunk_count = scene.len();
         let mesh_count = renderer.upload_subchunk_meshes_placed(&scene);
@@ -445,9 +494,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_accepts_frames_limit() {
+    fn parse_args_accepts_frames_limit_and_pack_dir() {
         let config = AppConfig::parse_args(["--frames", "3"]).expect("valid --frames");
         assert_eq!(config.max_frames, Some(3));
+        assert_eq!(config.pack_dir, None);
+
+        let config = AppConfig::parse_args(["--pack-dir", "/tmp/my-pack", "--frames", "2"])
+            .expect("valid --pack-dir");
+        assert_eq!(config.max_frames, Some(2));
+        assert_eq!(config.pack_dir, Some(PathBuf::from("/tmp/my-pack")));
     }
 
     #[test]
@@ -456,5 +511,7 @@ mod tests {
         assert!(AppConfig::parse_args(["--frames", "0"]).is_err());
         assert!(AppConfig::parse_args(["--frames", "abc"]).is_err());
         assert!(AppConfig::parse_args(["--nope"]).is_err());
+        assert!(AppConfig::parse_args(["--pack-dir"]).is_err());
+        assert!(AppConfig::parse_args(["--pack-dir", ""]).is_err());
     }
 }

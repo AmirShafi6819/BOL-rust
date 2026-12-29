@@ -183,3 +183,17 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task registry IMPL-016 row + IMPL-006 remaining; parity SYS-08 (counts 42/24, placed subchunks + frustum culling, remaining limitations); evidence EV-028; UNK-012 counts.
 - Remaining: rewrite HANDOVER.md for Wave 13 with next task IMPL-017, commit docs, wait PR #24 checks, merge, verify main == origin/main.
 - HANDOVER.md rewritten for Wave 13 with next task IMPL-017 (pure-Rust PNG decoder + resource-pack terrain atlas loader + `--pack-dir`).
+
+## 2026-12-29 — Wave 13 merged (IMPL-016); starting IMPL-017
+
+- PR #24 checks all green; merged into `main` (`503bf5b`), local/remote `main` synced at `503bf5b`.
+- Started branch `feat/wave14-pack-atlas` for IMPL-017 (pure-Rust PNG decoder + resource-pack terrain atlas loader + client `--pack-dir`).
+
+## 2026-12-29 — IMPL-017 implementation complete (pre-commit)
+
+- `bol-assets`: new bounded pure-Rust PNG decoder `png.rs` (`decode_png` -> `PngImage` RGBA8; supports 8-bit color types 0/2/3/4/6, all 5 row filters, palette + tRNS, valid CRC32 and zlib checks, rejects unsupported bit depths/interlace/unknown critical chunks/bad filters/palette OOB; caps 8 MiB input, 2048px dims; `flate2` rust_backend added to `bol-assets` from workspace cache; new `AssetError::{Png,Io}`).
+- `bol-assets`: new `pack_atlas.rs` (`build_pack_atlas_from_dir`): canonical pack-root confinement + symlink/traversal escape hard errors; reads bounded `textures/terrain_texture.json` via `TerrainTextureAtlasMap`; maps 10 catalog blocks (`PACK_ATLAS_BLOCK_ALIASES`, slots match bol-render 1..=10) through candidate aliases to PNG paths, bounds reads (8 MiB), decodes, resamples nearest-neighbor to 16x16 (top frame for animated strips, HD textures downsampled); per-block fallback to clean-room tile with recorded reason (`PackAtlasFallback`); slot 0/11..15 missing checkerboard. `PackAtlas::{pack_tile_count,fallback_tile_count,pixel,tile_pixel}`.
+- `bol-client`: `AppConfig.pack_dir: Option<PathBuf>` + `--pack-dir DIR` CLI option (`USAGE`, parse errors for missing/empty, tests); `ClientError::Assets(String)`; resumed loads pack atlas, uploads via `Renderer::upload_terrain_atlas`, logs pack/fallback counts + each fallback reason, aborts clearly on bad pack; default stays clean-room fallback.
+- Tests: `bol-assets` 15 unit tests (10 new: PNG filters/RGB+tRNS/gray+tRNS/gray-alpha/palette+tRNS/malformed+critical/ancillary/bit-depth/dims/filter/palette; pack atlas build/resample HD+animated strip/fallback+JSON errors/traversal+symlink escape/fallback slots) PASS; new real-window test `crates/bol-render/tests/pack_atlas.rs` builds synthetic pack PNG via stored-deflate writer, loads pack atlas, uploads and asserts pack cyan renders on stone slot while sand slot keeps clean-room fallback (PASS). `bol-client` `run_smoke` 3 tests PASS (added `--pack-dir` valid empty pack + malformed pack error; usage test covers missing value).
+- Workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, DISPLAY=:0.0 cargo test --workspace (bol-assets 15; bol-render 36 lib + 7 integration = 43; bol-client 22 unit + 3 integration = 25; other crates unchanged), check_layers (15 crates), check_public_tree.
+- Next: docs sync (task registry IMPL-017, parity SYS-08/SYS-09, evidence EV-029, UNK-012 counts, HANDOVER next task), commit, push, PR, merge.
