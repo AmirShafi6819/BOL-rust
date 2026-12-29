@@ -4,6 +4,7 @@
 //!
 //! No proprietary Minecraft assets, fonts, or sounds are bundled in this crate.
 
+pub mod archive;
 pub mod fallback;
 pub mod manifest;
 pub mod pack_atlas;
@@ -13,11 +14,14 @@ pub mod terrain;
 
 pub use fallback::{FALLBACK_TILE_SIZE, RgbaTile, generate_fallback_tile, missing_texture_tile};
 pub use manifest::{PackHeader, PackManifest, PackModule};
+pub use archive::{MAX_ZIP_BYTES, MAX_ZIP_DECOMPRESSED_BYTES, MAX_ZIP_ENTRIES, ZipArchive, ZipEntry};
 pub use pack_atlas::{
     PACK_ATLAS_BLOCK_ALIASES, PACK_ATLAS_HEIGHT, PACK_ATLAS_WIDTH, PackAtlas, PackAtlasFallback,
-    build_pack_atlas_from_dir,
+    build_pack_atlas_from_dir, build_pack_atlas_from_stack,
 };
-pub use pack_stack::{PackLayer, PackStack, normalize_relative_asset_path};
+pub use pack_stack::{
+    MAX_PACK_FILE_BYTES, PackLayer, PackLayerSource, PackStack, normalize_relative_asset_path,
+};
 pub use png::{MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImage, decode_png};
 pub use terrain::{FlipbookEntry, TerrainTextureAtlasMap, parse_blocks_sound_map};
 

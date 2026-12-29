@@ -11,13 +11,19 @@
 //! an HD pack uses larger textures) or the clean-room procedural fallback tile
 //! for that block. Every fallback is reported with a reason; path traversal or
 //! symlink escapes are hard errors, never silently skipped.
+//!
+//! Since `IMPL-020` the same composition also runs over a layered
+//! [`PackStack`] (`build_pack_atlas_from_stack`): ordered pack layers
+//! (directories and/or in-memory `.mcpack`/ZIP archives) resolved
+//! highest-priority first, so an override pack can replace individual tiles
+//! of a base pack.
 
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::fallback::{FALLBACK_TILE_SIZE, generate_fallback_tile, missing_texture_tile};
-use crate::pack_stack::normalize_relative_asset_path;
+use crate::pack_stack::{PackStack, normalize_relative_asset_path};
 use crate::png::{MAX_PNG_BYTES, PngImage, decode_png};
 use crate::terrain::{MAX_ASSET_JSON_BYTES, TerrainTextureAtlasMap};
 use crate::{AssetError, Result};
@@ -172,10 +178,60 @@ pub fn build_pack_atlas_from_dir(pack_dir: &Path) -> Result<PackAtlas> {
     let json_text = String::from_utf8(json_bytes)
         .map_err(|e| AssetError::Json(format!("terrain_texture.json is not UTF-8: {e}")))?;
     let terrain_map = TerrainTextureAtlasMap::parse_json(&json_text)?;
-    build_atlas(&root, &terrain_map)
+    let provider = |relative: &str| -> Result<Option<Vec<u8>>> {
+        let rel = normalize_relative_asset_path(relative)?;
+        match resolve_confined_file_optional(&root, &rel)? {
+            Some(full_path) => Ok(Some(read_bounded(&full_path, MAX_PNG_BYTES)?)),
+            None => Ok(None),
+        }
+    };
+    build_atlas_from_provider(&terrain_map, &provider)
 }
 
-fn build_atlas(root: &Path, terrain_map: &TerrainTextureAtlasMap) -> Result<PackAtlas> {
+/// Builds the terrain atlas from an ordered [`PackStack`] of resource packs
+/// (`IMPL-020`).
+///
+/// Layers are consulted highest-priority first: the first layer providing
+/// `textures/terrain_texture.json` or a referenced PNG wins, so an override
+/// pack (earlier layer) can replace individual tiles of a base pack. Archive
+/// layers decompress entries on demand (bounded by [`crate::archive::ZipArchive`]);
+/// directory layers confine reads to their canonical roots. Behavior,
+/// fallbacks, and caps otherwise mirror [`build_pack_atlas_from_dir`].
+///
+/// # Errors
+///
+/// [`AssetError::Io`] when no layer provides `textures/terrain_texture.json`
+/// (or it exceeds the size cap) and for layer-read failures;
+/// [`AssetError::Json`] for malformed mapping JSON; [`AssetError::UnsafePath`]
+/// for traversal/escape paths; per-block decode failures fall back to the
+/// clean-room tiles with recorded reasons.
+pub fn build_pack_atlas_from_stack(stack: &PackStack) -> Result<PackAtlas> {
+    let json_bytes = stack
+        .read("textures/terrain_texture.json")?
+        .ok_or_else(|| {
+            AssetError::Io("textures/terrain_texture.json not found in pack stack".to_owned())
+        })?;
+    if json_bytes.len() > MAX_ASSET_JSON_BYTES {
+        return Err(AssetError::Io(format!(
+            "terrain_texture.json exceeds size cap ({MAX_ASSET_JSON_BYTES} bytes)"
+        )));
+    }
+    let json_text = String::from_utf8(json_bytes)
+        .map_err(|e| AssetError::Json(format!("terrain_texture.json is not UTF-8: {e}")))?;
+    let terrain_map = TerrainTextureAtlasMap::parse_json(&json_text)?;
+    let provider = |relative: &str| stack.read(relative);
+    build_atlas_from_provider(&terrain_map, &provider)
+}
+
+/// Byte provider for one resolved pack file (normalized relative path);
+/// `Ok(None)` = not present. Errors are hard failures, not per-block
+/// fallbacks.
+type PackFileProvider<'a> = dyn Fn(&str) -> Result<Option<Vec<u8>>> + 'a;
+
+fn build_atlas_from_provider(
+    terrain_map: &TerrainTextureAtlasMap,
+    provider: &PackFileProvider<'_>,
+) -> Result<PackAtlas> {
     let mut rgba = vec![0u8; (PACK_ATLAS_WIDTH * PACK_ATLAS_HEIGHT * 4) as usize];
     let missing = missing_texture_tile();
     for slot in 0..(PACK_ATLAS_COLUMNS * PACK_ATLAS_ROWS) as u16 {
@@ -196,9 +252,14 @@ fn build_atlas(root: &Path, terrain_map: &TerrainTextureAtlasMap) -> Result<Pack
                 format!("{texture_path}.png")
             };
             match normalize_relative_asset_path(&png_path_str) {
-                Ok(rel) => match resolve_confined_file_optional(root, &rel)? {
-                    Some(full_path) => {
-                        let bytes = read_bounded(&full_path, MAX_PNG_BYTES)?;
+                Ok(rel) => match provider(rel.to_str().unwrap_or(&png_path_str))? {
+                    Some(bytes) => {
+                        if bytes.len() > MAX_PNG_BYTES {
+                            return Err(AssetError::Io(format!(
+                                "pack texture {} exceeds size cap ({MAX_PNG_BYTES} bytes)",
+                                png_path_str
+                            )));
+                        }
                         match decode_png(&bytes) {
                             Ok(image) => {
                                 blit_resampled_tile(&mut rgba, slot, &image);
@@ -570,6 +631,60 @@ mod tests {
             let err = build_pack_atlas_from_dir(&pack.root).unwrap_err();
             assert!(matches!(err, AssetError::UnsafePath(_)), "got {err:?}");
         }
+    }
+
+    #[test]
+    fn stack_layering_lets_the_override_pack_win_per_tile() {
+        use crate::archive::test_zip::TestZipBuilder;
+
+        // Base directory pack: stone = blue.
+        let base = TempPack::new("stackbase");
+        base.write(
+            "textures/terrain_texture.json",
+            br#"{"texture_data":{"stone":{"textures":"textures/blocks/stone"}}}"#,
+        );
+        base.write("textures/blocks/stone.png", &solid_png(16, 16, [0, 0, 255, 255]));
+
+        // Override archive pack: stone = red (only one tile provided).
+        let mut zip = TestZipBuilder::default();
+        zip.add_file(
+            "textures/terrain_texture.json",
+            br#"{"texture_data":{"stone":{"textures":"textures/blocks/stone"}}}"#,
+        );
+        zip.add_file("textures/blocks/stone.png", &solid_png(16, 16, [255, 0, 0, 255]));
+
+        // Override first (highest priority): stone tile is red, others fall
+        // back to clean-room tiles (the override provides no other blocks).
+        let override_stack = PackStack::new(vec![
+            PackLayer::from_archive("override", zip.build()).expect("override layer"),
+            PackLayer::from_directory("base", &base.root).expect("base layer"),
+        ]);
+        let atlas =
+            build_pack_atlas_from_stack(&override_stack).expect("stack atlas builds");
+        for ty in 0..16 {
+            for tx in 0..16 {
+                assert_eq!(atlas.tile_pixel(1, tx, ty), Some([255, 0, 0, 255]));
+            }
+        }
+        let dirt_fallback = generate_fallback_tile("minecraft:dirt");
+        assert_eq!(atlas.tile_pixel(3, 0, 0), dirt_fallback.pixel(0, 0));
+
+        // Flipping the layer order flips the winner: base stone (blue) wins.
+        let base_stack = PackStack::new(vec![
+            PackLayer::from_directory("base", &base.root).expect("base layer"),
+            PackLayer::from_archive("override", zip.build()).expect("override layer"),
+        ]);
+        let flipped = build_pack_atlas_from_stack(&base_stack).expect("flipped atlas builds");
+        assert_eq!(flipped.tile_pixel(1, 0, 0), Some([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn stack_without_terrain_json_is_an_error() {
+        let stack = PackStack::new(Vec::new());
+        assert!(matches!(
+            build_pack_atlas_from_stack(&stack),
+            Err(AssetError::Io(msg)) if msg.contains("terrain_texture.json")
+        ));
     }
 
     #[test]

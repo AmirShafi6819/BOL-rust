@@ -149,8 +149,8 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         output.status
     );
     assert!(
-        stdout.contains("pack atlas from "),
-        "expected pack atlas log in stdout, got:\n{stdout}"
+        stdout.contains("pack atlas: 1 layer(s) [") && stdout.contains("layer(s)"),
+        "expected layered pack atlas log in stdout, got:\n{stdout}"
     );
     assert!(
         stdout.contains("0 tile(s) from pack, 10 fallback tile(s)"),
@@ -175,5 +175,37 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
     assert!(
         stderr.contains("asset pack error:"),
         "expected clear asset pack error on stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn client_pack_file_option_rejects_missing_archive_with_clear_error() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    // --pack-file loads a .mcpack/.zip archive fully in memory; a missing
+    // archive file must abort with the same clear asset-pack error.
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args([
+            "--pack-file",
+            "/nonexistent-bol-pack.mcpack",
+            "--frames",
+            "1",
+        ])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !output.status.success(),
+        "missing pack archive must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("asset pack error:"),
+        "expected clear asset pack error on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot read pack archive"),
+        "expected the underlying archive read failure, got:\n{stderr}"
     );
 }

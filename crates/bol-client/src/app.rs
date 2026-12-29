@@ -50,12 +50,19 @@ pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 /// Command-line usage text (also printed by `--help`).
-pub const USAGE: &str = "usage: bol-client [--frames N]\n\n\
+pub const USAGE: &str = "usage: bol-client [--frames N] [--pack-dir DIR]...\n                      \
+    [--pack-file FILE]...\n\n\
     Options:\n  \
-      --frames N     render N frames, print a summary, and exit (smoke check)\n  \
-      --pack-dir DIR load terrain PNG tiles from a user-supplied Bedrock\n                     \
-                     resource pack directory (default: clean-room fallback atlas)\n  \
-      -h, --help     show this help\n\n\
+      --frames N      render N frames, print a summary, and exit (smoke check)\n  \
+      --pack-dir DIR  load terrain PNG tiles from a user-supplied Bedrock\n                      \
+                      resource pack directory (repeatable)\n  \
+      --pack-file F   load terrain PNG tiles from a .mcpack/.zip archive\n                      \
+                      in memory, never writing to disk (repeatable)\n  \
+      -h, --help      show this help\n\n\
+    Packs are layered in flag order: the first pack flag has the highest\n    \
+    priority and overrides tiles of later packs; missing/invalid tiles fall\n    \
+    back per block to the clean-room tiles. Default (no pack flags) uses the\n    \
+    clean-room fallback atlas.\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// Configuration for one client run.
@@ -63,21 +70,32 @@ pub const USAGE: &str = "usage: bol-client [--frames N]\n\n\
 pub struct AppConfig {
     /// When set, exit the event loop after rendering this many frames.
     pub max_frames: Option<u32>,
-    /// Optional user-supplied Bedrock resource-pack directory whose PNG
-    /// terrain tiles replace the clean-room fallback atlas.
-    pub pack_dir: Option<PathBuf>,
+    /// User-supplied Bedrock resource packs in flag order (first flag has
+    /// the highest priority) whose PNG terrain tiles replace the clean-room
+    /// fallback atlas.
+    pub packs: Vec<PackSource>,
+}
+
+/// One user-supplied pack input from the command line, in flag order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackSource {
+    /// A resource-pack directory on disk (`--pack-dir`).
+    Dir(PathBuf),
+    /// A `.mcpack`/`.zip` archive loaded fully in memory (`--pack-file`).
+    Archive(PathBuf),
 }
 
 impl AppConfig {
     /// Parses command-line arguments (excluding `argv[0]`).
     ///
     /// `--help` is handled by the binary before calling this; here
-    /// `--frames N` (with `N >= 1`) and `--pack-dir DIR` are accepted.
+    /// `--frames N` (with `N >= 1`), repeatable `--pack-dir DIR`, and
+    /// repeatable `--pack-file ARCHIVE` are accepted.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message for unknown arguments, a missing
-    /// `--frames`/`--pack-dir` value, an empty pack path, or a non-numeric/zero
+    /// `--frames`/`--pack-dir`/`--pack-file` value, an empty pack path, or a non-numeric/zero
     /// frame count.
     pub fn parse_args<I, S>(args: I) -> Result<Self, String>
     where
@@ -107,7 +125,16 @@ impl AppConfig {
                     if value.as_ref().is_empty() {
                         return Err(format!("--pack-dir requires a non-empty path\n{USAGE}"));
                     }
-                    config.pack_dir = Some(PathBuf::from(value.as_ref()));
+                    config.packs.push(PackSource::Dir(PathBuf::from(value.as_ref())));
+                }
+                "--pack-file" => {
+                    let value = iter.next().ok_or_else(|| {
+                        "--pack-file requires an archive path\n{USAGE}".to_string()
+                    })?;
+                    if value.as_ref().is_empty() {
+                        return Err(format!("--pack-file requires a non-empty path\n{USAGE}"));
+                    }
+                    config.packs.push(PackSource::Archive(PathBuf::from(value.as_ref())));
                 }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
@@ -383,8 +410,36 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
-        if let Some(pack_dir) = self.config.pack_dir.clone() {
-            let atlas = match bol_assets::build_pack_atlas_from_dir(&pack_dir) {
+        // IMPL-020: packs are layered in flag order (first flag = highest
+        // priority); directories and .mcpack/.zip archives both feed one
+        // PackStack and the atlas composes across layers per tile.
+        if !self.config.packs.is_empty() {
+            let mut layers = Vec::with_capacity(self.config.packs.len());
+            for (index, pack) in self.config.packs.iter().enumerate() {
+                let layer = match pack {
+                    PackSource::Dir(path) => {
+                        bol_assets::PackLayer::from_directory(
+                            format!("dir:{}: {}", index, path.display()),
+                            path,
+                        )
+                    }
+                    PackSource::Archive(path) => bol_assets::PackLayer::from_archive_file(
+                        format!("zip:{}: {}", index, path.display()),
+                        path,
+                    ),
+                };
+                let layer = match layer {
+                    Ok(layer) => layer,
+                    Err(error) => {
+                        self.fail(ClientError::Assets(error.to_string()));
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                layers.push(layer);
+            }
+            let stack = bol_assets::PackStack::new(layers);
+            let atlas = match bol_assets::build_pack_atlas_from_stack(&stack) {
                 Ok(atlas) => atlas,
                 Err(error) => {
                     self.fail(ClientError::Assets(error.to_string()));
@@ -400,8 +455,10 @@ impl ApplicationHandler for ClientApp {
                 return;
             }
             println!(
-                "bol-client: pack atlas from \"{}\": {} tile(s) from pack, {} fallback tile(s)",
-                pack_dir.display(),
+                "bol-client: pack atlas: {} layer(s) [{}]: {} tile(s) from pack, \
+                 {} fallback tile(s)",
+                stack.layer_count(),
+                stack.layer_names().join(", "),
                 atlas.pack_tile_count(),
                 atlas.fallback_tile_count(),
             );
@@ -494,15 +551,40 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_accepts_frames_limit_and_pack_dir() {
+    fn parse_args_accepts_frames_limit_and_packs() {
         let config = AppConfig::parse_args(["--frames", "3"]).expect("valid --frames");
         assert_eq!(config.max_frames, Some(3));
-        assert_eq!(config.pack_dir, None);
+        assert_eq!(config.packs, Vec::new());
 
         let config = AppConfig::parse_args(["--pack-dir", "/tmp/my-pack", "--frames", "2"])
             .expect("valid --pack-dir");
         assert_eq!(config.max_frames, Some(2));
-        assert_eq!(config.pack_dir, Some(PathBuf::from("/tmp/my-pack")));
+        assert_eq!(
+            config.packs,
+            vec![PackSource::Dir(PathBuf::from("/tmp/my-pack"))]
+        );
+    }
+
+    #[test]
+    fn parse_args_layers_packs_in_flag_order() {
+        let config = AppConfig::parse_args([
+            "--pack-file",
+            "/tmp/override.mcpack",
+            "--pack-dir",
+            "/tmp/base-pack",
+            "--pack-dir",
+            "/tmp/other-pack",
+        ])
+        .expect("pack flags parse");
+        assert_eq!(
+            config.packs,
+            vec![
+                PackSource::Archive(PathBuf::from("/tmp/override.mcpack")),
+                PackSource::Dir(PathBuf::from("/tmp/base-pack")),
+                PackSource::Dir(PathBuf::from("/tmp/other-pack")),
+            ],
+            "packs keep flag order; the first flag has the highest priority"
+        );
     }
 
     #[test]
@@ -513,5 +595,7 @@ mod tests {
         assert!(AppConfig::parse_args(["--nope"]).is_err());
         assert!(AppConfig::parse_args(["--pack-dir"]).is_err());
         assert!(AppConfig::parse_args(["--pack-dir", ""]).is_err());
+        assert!(AppConfig::parse_args(["--pack-file"]).is_err());
+        assert!(AppConfig::parse_args(["--pack-file", ""]).is_err());
     }
 }
