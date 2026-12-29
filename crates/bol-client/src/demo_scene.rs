@@ -9,10 +9,14 @@
 //! and per-vertex AO). The subchunk contains opaque terrain, an alpha-cutout
 //! oak leaf canopy (`BlockRenderLayer::Cutout`) and a translucent water pond
 //! (`BlockRenderLayer::Translucent`), so all three material passes are
-//! exercised. [`build_demo_scene`] places that clean-room subchunk in a
+//! exercised. [`build_demo_scene`] places that clean-room content in a
 //! `3x1x3` world grid at `16`-block spacing for world-space rendering and
-//! view-frustum culling. No proprietary assets or hand-authored quads are
-//! involved.
+//! view-frustum culling, meshing every grid cell **neighbor-aware**
+//! (`IMPL-019`): each cell receives real references to its horizontal
+//! neighbor storages, so opaque faces shared between two adjacent subchunks
+//! are culled instead of drawn and edge AO uses real neighbor data, while
+//! exterior world-edge faces stay visible. No proprietary assets or
+//! hand-authored quads are involved.
 
 use bol_mesh::mesher::{
     BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
@@ -157,7 +161,7 @@ pub fn build_demo_mesh() -> SubChunkMesh {
 }
 
 /// Builds the world-placed demo scene: a `3x1x3` horizontal grid of the
-/// clean-room demo subchunk, spaced `16` blocks apart, centered on
+/// clean-room demo content, spaced `16` blocks apart, centered on
 /// [`DEMO_GRID_CENTER_ORIGIN`] (the subchunk containing the client's initial
 /// camera position).
 ///
@@ -165,24 +169,45 @@ pub fn build_demo_mesh() -> SubChunkMesh {
 /// the grid spans `48` blocks along X and Z and includes the original
 /// world-origin subchunk at `(0, 0, 0)`. The three subchunks at `z = 32..48`
 /// lie behind the initial camera and are expected to be view-frustum culled.
-/// Each entry carries the same deterministic subchunk geometry at its own
-/// world-space origin, ready for
+///
+/// Unlike [`build_demo_mesh`], every grid cell is meshed **neighbor-aware**
+/// (`IMPL-019`): its [`SubChunkNeighbors`] reference the adjacent grid
+/// storages on the four horizontal sides (`up`/`down` stay empty because the
+/// grid is one chunk tall), so opaque faces shared between two adjacent
+/// subchunks are culled instead of drawn and boundary AO uses real neighbor
+/// data. Cells at the world edge keep their exterior faces (no neighbor).
+/// Cutout/translucent faces are never culled this way (the mesher only culls
+/// opaque-against-opaque), so every cell keeps all three material buckets.
+/// Each entry carries its own deterministic mesh at its world-space origin,
+/// ready for
 /// [`bol_render::renderer::Renderer::upload_subchunk_meshes_placed`].
 #[must_use]
 pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
-    let mesh = build_demo_mesh();
+    let side = (DEMO_GRID_RADIUS * 2 + 1) as usize;
+    // One deterministic storage per grid cell (identical demo content, built
+    // independently so every cell owns its data and borrows stay trivial).
+    let storages: Vec<Vec<PalettedStorage>> = (0..side)
+        .map(|_| (0..side).map(|_| build_demo_storage()).collect())
+        .collect();
     let mut scene = Vec::new();
     for dz in -DEMO_GRID_RADIUS..=DEMO_GRID_RADIUS {
         for dx in -DEMO_GRID_RADIUS..=DEMO_GRID_RADIUS {
+            let gx = (dx + DEMO_GRID_RADIUS) as usize;
+            let gz = (dz + DEMO_GRID_RADIUS) as usize;
+            let neighbors = SubChunkNeighbors {
+                west: (dx > -DEMO_GRID_RADIUS).then(|| &storages[gz][gx - 1]),
+                east: (dx < DEMO_GRID_RADIUS).then(|| &storages[gz][gx + 1]),
+                north: (dz > -DEMO_GRID_RADIUS).then(|| &storages[gz - 1][gx]),
+                south: (dz < DEMO_GRID_RADIUS).then(|| &storages[gz + 1][gx]),
+                ..SubChunkNeighbors::default()
+            };
+            let mesh = mesh_subchunk(&storages[gz][gx], neighbors, resolve_block);
             let origin = [
                 DEMO_GRID_CENTER_ORIGIN[0] + dx as f32 * SUBCHUNK_SIZE,
                 DEMO_GRID_CENTER_ORIGIN[1],
                 DEMO_GRID_CENTER_ORIGIN[2] + dz as f32 * SUBCHUNK_SIZE,
             ];
-            scene.push(PlacedSubChunk {
-                origin,
-                mesh: mesh.clone(),
-            });
+            scene.push(PlacedSubChunk { origin, mesh });
         }
     }
     scene
@@ -321,7 +346,6 @@ mod tests {
         assert_eq!(side, 3);
         assert_eq!(scene.len(), side * side);
 
-        let expected_mesh = build_demo_mesh();
         let mut origins: Vec<[f32; 3]> = scene.iter().map(|entry| entry.origin).collect();
         origins.sort_by(|a, b| a.partial_cmp(b).expect("finite origins"));
         origins.dedup();
@@ -351,7 +375,6 @@ mod tests {
         );
         assert!(scene.iter().any(|entry| entry.origin == [0.0, 0.0, 0.0]));
         for entry in &scene {
-            assert_eq!(entry.mesh, expected_mesh);
             assert!(!entry.mesh.opaque.vertices.is_empty());
             assert!(!entry.mesh.cutout.vertices.is_empty());
             assert!(!entry.mesh.translucent.vertices.is_empty());
@@ -371,6 +394,57 @@ mod tests {
             })
             .sum();
         assert_eq!(buckets, 27);
+    }
+
+    #[test]
+    fn demo_scene_is_neighbor_aware() {
+        let scene = build_demo_scene();
+        let naive = build_demo_mesh();
+
+        // Neighbor-aware meshing must remove shared opaque boundary faces
+        // that the naive per-chunk mesh draws nine times over.
+        let naive_opaque_indices = naive.opaque.indices.len() * scene.len();
+        let aware_opaque_indices: usize = scene
+            .iter()
+            .map(|entry| entry.mesh.opaque.indices.len())
+            .sum();
+        assert!(
+            aware_opaque_indices < naive_opaque_indices,
+            "cross-subchunk face culling must reduce opaque geometry"
+        );
+
+        // The center cell (all four horizontal neighbors) culls the most; a
+        // corner cell (two neighbors) keeps more boundary faces.
+        let center = scene
+            .iter()
+            .find(|entry| entry.origin == DEMO_GRID_CENTER_ORIGIN)
+            .expect("center cell exists");
+        let corner = scene
+            .iter()
+            .find(|entry| entry.origin == [-16.0, 0.0, 0.0])
+            .expect("corner cell exists");
+        assert!(
+            center.mesh.opaque.indices.len() < naive.opaque.indices.len(),
+            "center cell must cull against all four neighbors"
+        );
+        assert!(
+            corner.mesh.opaque.indices.len() > center.mesh.opaque.indices.len(),
+            "corner cell (2 neighbors) keeps more boundary faces than center (4)"
+        );
+
+        // Cutout/translucent faces are never culled across boundaries (only
+        // opaque-against-opaque), so every cell keeps leaves and water.
+        for entry in &scene {
+            assert!(!entry.mesh.cutout.indices.is_empty());
+            assert!(!entry.mesh.translucent.indices.is_empty());
+        }
+
+        // The scene is deterministic.
+        let again = build_demo_scene();
+        for (a, b) in scene.iter().zip(&again) {
+            assert_eq!(a.origin, b.origin);
+            assert_eq!(a.mesh, b.mesh);
+        }
     }
 
     #[test]
