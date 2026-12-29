@@ -119,7 +119,10 @@ impl BlockRenderInfo {
             Face::Down => self.face_tint_overrides.bottom,
             Face::North | Face::South | Face::West | Face::East => self.face_tint_overrides.sides,
         };
-        face_override.unwrap_or(FaceTintSpec { tint_rgb: self.tint_rgb, tinted: self.tinted })
+        face_override.unwrap_or(FaceTintSpec {
+            tint_rgb: self.tint_rgb,
+            tinted: self.tinted,
+        })
     }
 }
 
