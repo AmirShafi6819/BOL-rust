@@ -121,7 +121,7 @@ DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         ->
 ## 6. Runtime verification details (real GPU/window, not mocked)
 
 - Real-window layered render (`bol-render/tests/pack_atlas.rs`): single pack cyan stone renders; clean-room sand fallback renders; then layered stack [override dir with magenta stone only, base dir with cyan stone + JSON] builds a layered atlas with `TILE_STONE = magenta` and the magenta override renders on the actual GL framebuffer.
-- Real-window client smoke: default `--frames 3` unchanged (27 buckets, culling log); single empty pack unchanged (`pack atlas from "<dir>": 0 tile(s) from pack, 10 fallback tile(s)`); repeatable `--pack-dir` logs both layers and `pack atlas from 2 layer(s)`; `--pack-file` synthetic STORE archive logs archive layer and loads its terrain JSON; malformed pack/archive aborts with `asset pack error:`.
+- Real-window client smoke: default `--frames 3` unchanged (27 buckets, culling log); single empty pack unchanged (`pack atlas from "<dir>": 0 tile(s) from pack, 10 fallback tile(s)`); repeatable `--pack-dir` logs both layers and `pack atlas from 2 layer(s)`; `--pack-file` synthetic STORE archive logs archive layer and loads its terrain JSON; malformed pack/archive abort with `asset pack error:`.
 
 ## 7. Remaining limitations
 
