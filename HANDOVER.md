@@ -119,7 +119,7 @@ cargo test -p bol-client --lib                                   # 25 tests
 DISPLAY=:0.0 cargo test -p bol-client                            # 25 lib + 3 integration
 DISPLAY=:0.0 cargo test -p bol-render --test pack_atlas          # per-face/upright real-window test
 DISPLAY=:0.0 cargo test -p bol-render --test renderer_atlas      # upright corner mapping
-DISPLAY=:0.0 cargo test -p bol-render --all-targets              # 50/50
+DISPLAY=:0.0 cargo test -p bol-render --all-targets              # 52/52
 DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5            # hardware GL client smoke
 DISPLAY=:0.0 cargo test --workspace
 ```
@@ -130,7 +130,7 @@ DISPLAY=:0.0 cargo test --workspace
 cargo fmt --all -- --check                                                    -> PASS
 CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings      -> PASS
 DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace                        -> PASS
-  bol-render: 41 lib + 9 integration = 50
+  bol-render: 43 lib + 9 integration = 52
   bol-client: 25 lib + 3 integration = 28
   bol-assets: 29 lib
   bol-mesh: 11 lib
@@ -152,7 +152,7 @@ DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         ->
 - **Per-face scope:** only `minecraft:grass_block` has distinct face tiles. All other blocks use one tile on all six faces; the atlas remains a fixed `4x4` grid with 12 catalog entries (`0..=11`).
 - **Tint:** grass/leaves are untinted (`tint_rgb = [255,255,255]`, `tinted = false`); no biome tint palette yet. The fallback grass/side tiles already carry baked green colors, so a future tint wave should decide whether fallback tiles become neutral gray or tint factors are normalized.
 - **Top/bottom orientation:** the upright V rule applies to all faces uniformly; `Up`/`Down` faces have no natural "up" so their texture rotation is unchanged/arbitrary as before (not normalized per face).
-- **Filtering/mips:** nearest filtering only; cutout alpha uses averaged mip alpha (from `IMPL-021`).
+- **Filtering/mips:** nearest filtering only; binary cutout tiles preserve binary alpha coverage and average RGB over opaque texels only in lower mips (`IMPL-024`); opaque/translucent mips remain plain rounded box averages.
 - **Pack scope:** no `manifest.json` loading/validation in `PackLayer`/`PackStack` or client yet; fixed alias table; no per-face textures beyond grass; no entity/block model JSON.
 - **World scope:** fixed `3x1x3` demo grid, no streaming/dynamic chunks; translucent sorting per subchunk bucket only.
 - Verified only on hardware GL `radeonsi`; Vulkan not exercised.

@@ -69,7 +69,9 @@ pub fn compile_wgsl(
 /// [`crate::atlas::generate_tile_mip_chain`] and uploaded by the renderer):
 /// the atlas texture has five mip levels, level `k` holding each tile at
 /// `(16 >> k) x (16 >> k)` texels, averaged **per tile** so lower levels never
-/// bleed across tile boundaries. Because the shader snaps UV to a texel center
+/// bleed across tile boundaries. Binary cutout tiles keep binary alpha
+/// coverage at lower levels and average RGB over opaque texels only. Because
+/// the shader snaps UV to a texel center
 /// before sampling, implicit `textureSample` derivatives would be ~zero and
 /// select level `0` always. Instead `sample_terrain` computes an explicit
 /// integer LOD from the continuous face UV footprint

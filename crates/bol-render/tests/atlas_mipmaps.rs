@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use bol_mesh::mesher::{MeshBuffer, SubChunkMesh};
-use bol_mesh::vertex::{Face, PackedChunkVertex};
+use bol_mesh::vertex::{FLAG_CUTOUT, Face, PackedChunkVertex};
 use bol_render::renderer::{CapturedFrame, Renderer};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -27,6 +27,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 const WINDOW_SIZE: u32 = 128;
 const TILE_CHECKER: u16 = 0;
+const TILE_CUTOUT: u16 = 1;
 
 fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
@@ -54,7 +55,30 @@ fn checkerboard_atlas() -> Vec<u8> {
     rgba
 }
 
-fn quad(tile: u16) -> MeshBuffer {
+/// Builds a 64x64 RGBA8 atlas whose tile `1` is a cutout checkerboard with
+/// two opaque white and two alpha-0 black texels in every 2x2 block; every
+/// other slot is plain mid-gray.
+fn cutout_checker_atlas() -> Vec<u8> {
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let px = if (16..32).contains(&x) && y < 16 {
+                if (x - 16) % 2 == y % 2 {
+                    [255, 255, 255, 255]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            } else {
+                [96, 96, 96, 255]
+            };
+            let off = (y * 64 + x) * 4;
+            rgba[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    rgba
+}
+
+fn quad_with_flags(tile: u16, flags: u16) -> MeshBuffer {
     let coords = [(4u8, 4u8), (12, 4), (12, 12), (4, 12)];
     let vertices = coords
         .into_iter()
@@ -70,7 +94,7 @@ fn quad(tile: u16) -> MeshBuffer {
                 15,
                 15,
                 tile,
-                0,
+                flags,
                 [255, 255, 255],
             )
         })
@@ -81,9 +105,20 @@ fn quad(tile: u16) -> MeshBuffer {
     }
 }
 
+fn quad(tile: u16) -> MeshBuffer {
+    quad_with_flags(tile, 0)
+}
+
 fn solid_chunk(tile: u16) -> SubChunkMesh {
     SubChunkMesh {
         opaque: quad(tile),
+        ..SubChunkMesh::default()
+    }
+}
+
+fn cutout_chunk(tile: u16) -> SubChunkMesh {
+    SubChunkMesh {
+        cutout: quad_with_flags(tile, FLAG_CUTOUT),
         ..SubChunkMesh::default()
     }
 }
@@ -222,6 +257,49 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
     assert!(
         !is_near_black(far_px) && !is_near_white(far_px),
         "minified checker tile must not sample un-averaged level-0 texels, got {far_px:?}"
+    );
+
+    // Cutout-aware mipmaps: tile 1 is a 2x2-majority white/transparent
+    // checkerboard. At level 1, linear RGBA averaging would give gray
+    // alpha-128 (which passes the cutout test as dim gray), while cutout-aware
+    // mips threshold majority alpha back to 255 and average RGB over opaque
+    // white texels only. Near view still shows transparent checker holes;
+    // far view must stay bright opaque white.
+    let cutout_rgba = cutout_checker_atlas();
+    renderer
+        .upload_terrain_atlas(64, 64, &cutout_rgba)
+        .map_err(|e| format!("cutout atlas upload failed: {e}"))?;
+    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &cutout_chunk(TILE_CUTOUT));
+
+    renderer.update_camera(&near_camera);
+    let cutout_near = renderer
+        .render_and_capture()
+        .map_err(|e| format!("cutout near capture failed: {e}"))?;
+    let mut white = 0usize;
+    let mut dark = 0usize;
+    for y in 52..76 {
+        for x in 52..76 {
+            let px = pixel(&cutout_near, x, y);
+            if is_near_white(px) {
+                white += 1;
+            } else if is_near_black(px) {
+                dark += 1;
+            }
+        }
+    }
+    assert!(
+        white > 20 && dark > 20,
+        "near cutout checker must show both opaque white and discarded holes, got white={white} dark={dark}"
+    );
+
+    renderer.update_camera(&far_camera);
+    let cutout_far = renderer
+        .render_and_capture()
+        .map_err(|e| format!("cutout far capture failed: {e}"))?;
+    let cutout_far_px = center_pixel(&cutout_far);
+    assert!(
+        is_near_white(cutout_far_px),
+        "minified cutout tile must preserve binary opaque coverage as white (not gray alpha-128), got {cutout_far_px:?}"
     );
 
     Ok(())
