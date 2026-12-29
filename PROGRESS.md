@@ -295,3 +295,4 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry `IMPL-025` + `IMPL-006`; parity `SYS-08`; evidence `EV-037`; `UNK-012`; `HANDOVER.md` rewritten for Wave 22.
 - Next: commit, push branch, open unmerged PR, verify CI, report.
 - PR opened unmerged: #43 `feat(client): stream dynamic horizontal subchunk window (IMPL-025)` (https://github.com/AmirShafi6819/BOL-rust/pull/43); commit `2ea18ea`; docs updated with PR number and pushed.
+- CI on PR #43 (`2a77105`): `build` pass (3m31s), both `check` jobs pass; mergeable, left open/unmerged for review.
