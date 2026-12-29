@@ -18,9 +18,11 @@ pub struct GpuTexture {
     pub width: u32,
     /// Height, in texels.
     pub height: u32,
+    /// Number of mip levels in the texture (`1` for single-level textures).
+    pub mip_level_count: u32,
 }
 
-/// Errors from [`upload_rgba8`].
+/// Errors from [`upload_rgba8`] and [`upload_rgba8_mipmapped`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum TextureUploadError {
     /// `width * height * 4` did not match `rgba.len()`.
@@ -32,6 +34,28 @@ pub enum TextureUploadError {
     },
     /// `width` or `height` was zero.
     ZeroSized,
+    /// A mipmapped upload was given no levels.
+    EmptyMipChain,
+    /// A mip level's dimensions did not halve the previous level's dimensions.
+    MipLevelMismatch {
+        /// Zero-based index of the offending level.
+        level: u32,
+        /// Width that level should have had.
+        expected_width: u32,
+        /// Height that level should have had.
+        expected_height: u32,
+        /// Width actually provided.
+        width: u32,
+        /// Height actually provided.
+        height: u32,
+    },
+    /// The mip chain has more levels than the base dimensions allow.
+    TooManyMipLevels {
+        /// Number of levels supplied.
+        levels: usize,
+        /// Maximum number of levels allowed for the base dimensions.
+        max: u32,
+    },
 }
 
 impl std::fmt::Display for TextureUploadError {
@@ -42,6 +66,25 @@ impl std::fmt::Display for TextureUploadError {
                 "RGBA byte buffer length {got} does not match width*height*4 ({expected})"
             ),
             Self::ZeroSized => write!(f, "texture width and height must both be non-zero"),
+            Self::EmptyMipChain => {
+                write!(f, "mipmapped texture upload requires at least one level")
+            }
+            Self::MipLevelMismatch {
+                level,
+                expected_width,
+                expected_height,
+                width,
+                height,
+            } => write!(
+                f,
+                "mip level {level} has dimensions {width}x{height}, expected {expected_width}x{expected_height}"
+            ),
+            Self::TooManyMipLevels { levels, max } => {
+                write!(
+                    f,
+                    "mip chain has {levels} levels, but base dimensions allow at most {max}"
+                )
+            }
         }
     }
 }
@@ -137,6 +180,132 @@ pub fn upload_rgba8(
         format,
         width,
         height,
+        mip_level_count: 1,
+    })
+}
+
+/// Validates a complete mip chain: non-empty, a correctly-sized base level,
+/// level dimensions halving to a minimum of 1 texel, at most the maximum
+/// number of levels the base dimensions allow, and per-level buffer lengths
+/// matching dimensions.
+fn validate_mip_chain(levels: &[(u32, u32, Vec<u8>)]) -> Result<(), TextureUploadError> {
+    let Some((base_width, base_height, base_data)) = levels.first() else {
+        return Err(TextureUploadError::EmptyMipChain);
+    };
+    let (base_width, base_height) = (*base_width, *base_height);
+    validate_rgba8_len(base_width, base_height, base_data.len())?;
+    let max_levels = 32 - base_width.max(base_height).leading_zeros();
+    if levels.len() > max_levels as usize {
+        return Err(TextureUploadError::TooManyMipLevels {
+            levels: levels.len(),
+            max: max_levels,
+        });
+    }
+    let mut expected_width = base_width;
+    let mut expected_height = base_height;
+    for (index, (width, height, data)) in levels.iter().enumerate() {
+        if index > 0 {
+            expected_width = (expected_width / 2).max(1);
+            expected_height = (expected_height / 2).max(1);
+        }
+        if *width != expected_width || *height != expected_height {
+            return Err(TextureUploadError::MipLevelMismatch {
+                level: index as u32,
+                expected_width,
+                expected_height,
+                width: *width,
+                height: *height,
+            });
+        }
+        validate_rgba8_len(*width, *height, data.len())?;
+    }
+    Ok(())
+}
+
+/// Uploads a complete pre-generated RGBA8 mip chain (`levels[0]` is the base
+/// level; each subsequent level must halve the preceding dimensions). Every
+/// level is copied into the same GPU texture at its matching `mip_level`, and
+/// the returned texture uses a nearest-filtered sampler at every stage
+/// (`mag_filter`, `min_filter`, and `mipmap_filter` are all `Nearest`,
+/// `ClampToEdge` on all axes) so blocky terrain stays crisp and tile-safe mips
+/// never blend across tile edges.
+///
+/// This is the uploader used by the terrain atlas (`IMPL-021`). The
+/// single-level [`upload_rgba8`] is unchanged for non-mipmapped textures.
+///
+/// # Errors
+///
+/// Returns [`TextureUploadError`] if `levels` is empty, a base dimension is
+/// zero, a level's dimensions do not halve the previous level, the chain is
+/// longer than the base dimensions allow, or any level's buffer length does
+/// not match its dimensions.
+pub fn upload_rgba8_mipmapped(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    levels: &[(u32, u32, Vec<u8>)],
+) -> Result<GpuTexture, TextureUploadError> {
+    validate_mip_chain(levels)?;
+    let (base_width, base_height, _) = &levels[0];
+    let (base_width, base_height) = (*base_width, *base_height);
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: base_width,
+            height: base_height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for (index, (width, height, data)) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: index as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(*width * 4),
+                rows_per_image: Some(*height),
+            },
+            wgpu::Extent3d {
+                width: *width,
+                height: *height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("bol-render mipmapped texture sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+
+    Ok(GpuTexture {
+        texture,
+        view,
+        sampler: Some(sampler),
+        format,
+        width: base_width,
+        height: base_height,
+        mip_level_count: levels.len() as u32,
     })
 }
 
@@ -177,6 +346,7 @@ pub fn create_color_target(
         format,
         width: size.width,
         height: size.height,
+        mip_level_count: 1,
     }
 }
 
@@ -210,6 +380,7 @@ pub fn create_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> G
         format,
         width: size.width,
         height: size.height,
+        mip_level_count: 1,
     }
 }
 
@@ -262,6 +433,67 @@ mod tests {
             .expect("valid 2x2 RGBA8 upload must succeed");
         assert_eq!(tex.width, 2);
         assert_eq!(tex.height, 2);
+        assert_eq!(tex.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(tex.mip_level_count, 1);
+        assert!(tex.sampler.is_some());
+    }
+
+    #[test]
+    fn mipmapped_upload_validates_chain_shape_and_lengths() {
+        let empty: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        assert_eq!(
+            validate_mip_chain(&empty),
+            Err(TextureUploadError::EmptyMipChain)
+        );
+        let mismatch = vec![(4, 4, vec![0u8; 4 * 4 * 4]), (1, 2, vec![0u8; 8])];
+        assert_eq!(
+            validate_mip_chain(&mismatch),
+            Err(TextureUploadError::MipLevelMismatch {
+                level: 1,
+                expected_width: 2,
+                expected_height: 2,
+                width: 1,
+                height: 2,
+            })
+        );
+        let bad_len = vec![(4, 4, vec![0u8; 4 * 4 * 4]), (2, 2, vec![0u8; 3])];
+        assert_eq!(
+            validate_mip_chain(&bad_len),
+            Err(TextureUploadError::SizeMismatch {
+                got: 3,
+                expected: 16,
+            })
+        );
+        let too_many = vec![
+            (2, 2, vec![0u8; 2 * 2 * 4]),
+            (1, 1, vec![0u8; 4]),
+            (1, 1, vec![0u8; 4]),
+        ];
+        assert_eq!(
+            validate_mip_chain(&too_many),
+            Err(TextureUploadError::TooManyMipLevels { levels: 3, max: 2 })
+        );
+        let valid = vec![
+            (4, 4, vec![0u8; 4 * 4 * 4]),
+            (2, 2, vec![0u8; 2 * 2 * 4]),
+            (1, 1, vec![0u8; 4]),
+        ];
+        assert_eq!(validate_mip_chain(&valid), Ok(()));
+    }
+
+    #[test]
+    fn upload_rgba8_mipmapped_round_trip_on_available_adapter() {
+        let Some((device, queue)) = crate::test_support::request_test_device() else {
+            eprintln!("skipping: no wgpu adapter available in this environment");
+            return;
+        };
+        let base = crate::atlas::generate_tile_mip_chain(16, 16, &vec![200u8; 16 * 16 * 4])
+            .expect("tile mip chain");
+        let tex = upload_rgba8_mipmapped(&device, &queue, "test mipmapped texture", &base)
+            .expect("valid mip chain upload must succeed");
+        assert_eq!(tex.width, 16);
+        assert_eq!(tex.height, 16);
+        assert_eq!(tex.mip_level_count, 5);
         assert_eq!(tex.format, wgpu::TextureFormat::Rgba8Unorm);
         assert!(tex.sampler.is_some());
     }

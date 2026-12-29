@@ -1,5 +1,6 @@
 //! Clean-room terrain texture atlas assembled from `bol-assets` procedural
-//! `16x16` fallback tiles (`IMPL-013`; `ADR-0007`).
+//! `16x16` fallback tiles (`IMPL-013`; `ADR-0007`), plus tile-safe mipmap
+//! chain generation (`IMPL-021`).
 //!
 //! Layout is a row-major grid of `16x16` tiles: texture layer ID `N` maps to
 //! column `N % columns`, row `N / columns`. The default fallback atlas is
@@ -8,6 +9,12 @@
 //! IDs (tile `10`, `minecraft:oak_leaves`, is an alpha-cutout tile with
 //! transparent gaps). Unused slots contain the missing-texture tile so an out-of-catalog
 //! layer never renders invisible.
+//!
+//! Mipmaps are generated **per tile independently** by
+//! [`generate_tile_mip_chain`]: each level halves both atlas dimensions until
+//! every tile is `1x1` texel ([`TILE_MIP_LEVELS`] = `5` levels for `16x16`
+//! tiles). Because averaging never crosses a tile boundary, adjacent tile
+//! colors cannot bleed into each other at lower mip levels.
 
 use bol_assets::{RgbaTile, generate_fallback_tile, missing_texture_tile};
 
@@ -19,6 +26,9 @@ pub const TILE_SIZE: u32 = 16;
 pub const ATLAS_COLUMNS: u32 = 4;
 /// Number of tile rows in the default fallback atlas.
 pub const ATLAS_ROWS: u32 = 4;
+/// Number of mip levels in a complete tile pyramid: level `0` is `16x16` per
+/// tile and level `4` is `1x1` per tile.
+pub const TILE_MIP_LEVELS: u32 = TILE_SIZE.trailing_zeros() + 1;
 /// Width of the default fallback atlas in texels.
 pub const ATLAS_WIDTH: u32 = ATLAS_COLUMNS * TILE_SIZE;
 /// Height of the default fallback atlas in texels.
@@ -87,6 +97,137 @@ pub fn fallback_atlas_rgba() -> Vec<u8> {
         blit_tile(&mut atlas, slot, &tile);
     }
     atlas
+}
+
+/// Errors from [`generate_tile_mip_chain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtlasMipError {
+    /// Atlas width or height was zero.
+    ZeroSized,
+    /// Atlas width or height was not a multiple of [`TILE_SIZE`].
+    NotTileAligned {
+        /// Width supplied by the caller, in texels.
+        width: u32,
+        /// Height supplied by the caller, in texels.
+        height: u32,
+    },
+    /// `rgba.len()` did not equal `width * height * 4`.
+    SizeMismatch {
+        /// Length actually supplied.
+        got: usize,
+        /// Length required for `width * height` RGBA8 texels.
+        expected: usize,
+    },
+}
+
+impl std::fmt::Display for AtlasMipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroSized => write!(f, "atlas width and height must both be non-zero"),
+            Self::NotTileAligned { width, height } => write!(
+                f,
+                "atlas dimensions {width}x{height} must be multiples of {}",
+                TILE_SIZE
+            ),
+            Self::SizeMismatch { got, expected } => write!(
+                f,
+                "RGBA byte buffer length {got} does not match width*height*4 ({expected})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AtlasMipError {}
+
+/// Generates a complete, tile-safe mipmap chain for an RGBA8 terrain atlas.
+///
+/// `width` and `height` must be non-zero multiples of [`TILE_SIZE`] and
+/// `rgba.len()` must equal `width * height * 4`. The returned vector contains
+/// [`TILE_MIP_LEVELS`] levels ordered finest-first:
+///
+/// - level `0` is `(width, height, rgba.to_vec())`;
+/// - each following level halves both dimensions (`width >> k`, `height >> k`),
+///   so a tile occupies `TILE_SIZE >> k` texels per side and the final level
+///   is one texel per tile;
+/// - every texel in level `k + 1` is the rounded 2x2 box average of the four
+///   texels in the same tile of level `k`,
+///   `(a + b + c + d + 2) / 4` per RGBA channel. Averaging is performed
+///   **per tile**, never across tile boundaries, so adjacent tile colors
+///   cannot bleed into each other at lower mip levels.
+///
+/// # Errors
+///
+/// Returns [`AtlasMipError`] if the dimensions are zero, not multiples of
+/// [`TILE_SIZE`], or `rgba` has the wrong length.
+pub fn generate_tile_mip_chain(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Vec<(u32, u32, Vec<u8>)>, AtlasMipError> {
+    if width == 0 || height == 0 {
+        return Err(AtlasMipError::ZeroSized);
+    }
+    if width % TILE_SIZE != 0 || height % TILE_SIZE != 0 {
+        return Err(AtlasMipError::NotTileAligned { width, height });
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or(AtlasMipError::SizeMismatch {
+            got: rgba.len(),
+            expected: usize::MAX,
+        })?;
+    if rgba.len() != expected {
+        return Err(AtlasMipError::SizeMismatch {
+            got: rgba.len(),
+            expected,
+        });
+    }
+
+    let cols = width / TILE_SIZE;
+    let rows = height / TILE_SIZE;
+    let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(TILE_MIP_LEVELS as usize);
+    levels.push((width, height, rgba.to_vec()));
+
+    for level in 1..TILE_MIP_LEVELS {
+        let (prev_w, prev_h, prev_data) = {
+            let (pw, ph, data) = &levels[levels.len() - 1];
+            (*pw, *ph, data.as_slice())
+        };
+        let prev_tile_edge = TILE_SIZE >> (level - 1);
+        let tile_edge = TILE_SIZE >> level;
+        let next_w = prev_w / 2;
+        let next_h = prev_h / 2;
+        let mut next = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+
+        for tile_row in 0..rows {
+            for tile_col in 0..cols {
+                let src_origin_x = tile_col * prev_tile_edge;
+                let src_origin_y = tile_row * prev_tile_edge;
+                let dst_origin_x = tile_col * tile_edge;
+                let dst_origin_y = tile_row * tile_edge;
+                for ty in 0..tile_edge {
+                    for tx in 0..tile_edge {
+                        let sx = src_origin_x + tx * 2;
+                        let sy = src_origin_y + ty * 2;
+                        let dst_offset =
+                            (((dst_origin_y + ty) * next_w + (dst_origin_x + tx)) * 4) as usize;
+                        for channel in 0..4u32 {
+                            let sample = |dx: u32, dy: u32| -> u32 {
+                                let offset = (((sy + dy) * prev_w + (sx + dx)) * 4) as usize
+                                    + channel as usize;
+                                u32::from(prev_data[offset])
+                            };
+                            let sum = sample(0, 0) + sample(1, 0) + sample(0, 1) + sample(1, 1);
+                            next[dst_offset + channel as usize] = ((sum + 2) / 4) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        levels.push((next_w, next_h, next));
+    }
+    Ok(levels)
 }
 
 fn blit_tile(atlas: &mut [u8], tile_index: u16, tile: &RgbaTile) {
@@ -185,5 +326,124 @@ mod tests {
             assert_ne!(index, MISSING_TILE_INDEX);
             assert!(index < (ATLAS_COLUMNS * ATLAS_ROWS) as u16);
         }
+    }
+
+    #[test]
+    fn tile_mip_chain_has_five_levels_and_halves_dimensions() {
+        assert_eq!(TILE_MIP_LEVELS, 5);
+        let input = vec![0u8; 64 * 64 * 4];
+        let chain = generate_tile_mip_chain(64, 64, &input).expect("valid 64x64 atlas");
+        let dims: Vec<(u32, u32)> = chain.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert_eq!(dims, vec![(64, 64), (32, 32), (16, 16), (8, 8), (4, 4)]);
+        assert_eq!(chain.len(), TILE_MIP_LEVELS as usize);
+        assert_eq!(chain[0].2, input);
+        for (w, h, data) in &chain {
+            assert_eq!(data.len(), (*w as usize) * (*h as usize) * 4);
+        }
+
+        // Non-square multiple-of-16 atlas ends with one texel per tile.
+        let input = vec![0u8; 32 * 64 * 4];
+        let chain = generate_tile_mip_chain(32, 64, &input).expect("valid 32x64 atlas");
+        let dims: Vec<(u32, u32)> = chain.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert_eq!(dims, vec![(32, 64), (16, 32), (8, 16), (4, 8), (2, 4)]);
+    }
+
+    #[test]
+    fn tile_mip_chain_averages_per_tile_without_cross_tile_bleed() {
+        let width = 64usize;
+        let height = 64usize;
+        let mut rgba = vec![0u8; width * height * 4];
+        let mut set_px = |x: usize, y: usize, px: [u8; 4]| {
+            let off = (y * width + x) * 4;
+            rgba[off..off + 4].copy_from_slice(&px);
+        };
+
+        // Tile 0 (col 0, row 0): known 2x2 block at its top-left with values
+        // exercising rounding on every channel.
+        set_px(0, 0, [1, 2, 3, 4]);
+        set_px(1, 0, [5, 6, 7, 8]);
+        set_px(0, 1, [9, 10, 11, 12]);
+        set_px(1, 1, [13, 14, 15, 16]);
+
+        // Tile 2 (col 2, row 0): red channel stays 254 (255 would clamp/overflow
+        // if the average were not computed in u32) and alpha [1,1,1,2] rounds
+        // to (5 + 2) / 4 = 1.
+        set_px(32, 0, [254, 0, 0, 1]);
+        set_px(33, 0, [254, 0, 0, 1]);
+        set_px(32, 1, [254, 0, 0, 1]);
+        set_px(33, 1, [254, 0, 0, 2]);
+
+        // Tile 1 (col 1, row 0): pure red; tile 4 (col 0, row 1): pure blue.
+        for y in 0..16 {
+            for x in 16..32 {
+                set_px(x, y, [255, 0, 0, 255]);
+            }
+            for x in 0..16 {
+                set_px(x, 16 + y, [0, 0, 255, 255]);
+            }
+        }
+
+        let chain = generate_tile_mip_chain(64, 64, &rgba).expect("valid atlas");
+        let px = |level: usize, x: u32, y: u32| -> [u8; 4] {
+            let (w, _, data) = &chain[level];
+            let off = ((y * *w + x) * 4) as usize;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+
+        // (1+5+9+13+2)/4=7, (2+6+10+14+2)/4=8, (3+7+11+15+2)/4=9,
+        // (4+8+12+16+2)/4=10.
+        assert_eq!(px(1, 0, 0), [7, 8, 9, 10]);
+        // Rounding check on tile 2 (col 2, row 0 -> level-1 origin x=16, y=0).
+        assert_eq!(px(1, 16, 0), [254, 0, 0, 1]);
+
+        // At every mip level, tile 1 (red) and tile 4 (blue) stay pure and
+        // adjacent tiles do not bleed into one another.
+        for level in 1..chain.len() {
+            let tile_edge = TILE_SIZE >> level;
+            let red_x = tile_edge; // col 1 origin
+            let blue_y = tile_edge; // row 1 origin
+            assert_eq!(px(level, red_x, 0), [255, 0, 0, 255], "level {level} red");
+            assert_eq!(px(level, 0, blue_y), [0, 0, 255, 255], "level {level} blue");
+            // Tile 0 starts dark and never picks up neighbor red/blue.
+            let dark = px(level, 0, 0);
+            assert!(
+                dark[0] < 30 && dark[1] < 30 && dark[2] < 30,
+                "level {level} tile 0: {dark:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_mip_chain_rejects_bad_dimensions_and_lengths() {
+        assert_eq!(
+            generate_tile_mip_chain(0, 64, &[]).unwrap_err(),
+            AtlasMipError::ZeroSized
+        );
+        assert_eq!(
+            generate_tile_mip_chain(64, 0, &[]).unwrap_err(),
+            AtlasMipError::ZeroSized
+        );
+        assert_eq!(
+            generate_tile_mip_chain(30, 64, &[]).unwrap_err(),
+            AtlasMipError::NotTileAligned {
+                width: 30,
+                height: 64
+            }
+        );
+        assert_eq!(
+            generate_tile_mip_chain(64, 18, &[]).unwrap_err(),
+            AtlasMipError::NotTileAligned {
+                width: 64,
+                height: 18
+            }
+        );
+        let too_short = vec![0u8; 64 * 64 * 4 - 4];
+        assert_eq!(
+            generate_tile_mip_chain(64, 64, &too_short).unwrap_err(),
+            AtlasMipError::SizeMismatch {
+                got: too_short.len(),
+                expected: 64 * 64 * 4
+            }
+        );
     }
 }

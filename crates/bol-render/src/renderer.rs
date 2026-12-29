@@ -23,13 +23,17 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::AdapterSummary;
-use crate::atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TILE_SIZE, fallback_atlas_rgba};
+use crate::atlas::{
+    ATLAS_HEIGHT, ATLAS_WIDTH, AtlasMipError, TILE_SIZE, fallback_atlas_rgba,
+    generate_tile_mip_chain,
+};
 use crate::camera::{Camera, CameraUniform};
 use crate::device::request_device;
 use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
 use crate::pipeline::{BlitPipeline, ChunkPipeline, MaterialPass, PipelineError};
 use crate::texture::{
-    GpuTexture, TextureUploadError, create_color_target, create_depth_texture, upload_rgba8,
+    GpuTexture, TextureUploadError, create_color_target, create_depth_texture,
+    upload_rgba8_mipmapped,
 };
 
 /// Clear color used behind rendered geometry (also the value the smoke tests
@@ -40,6 +44,31 @@ pub const CLEAR_COLOR: Color = Color {
     b: 0.0,
     a: 1.0,
 };
+
+/// Validates terrain-atlas dimensions, generates the tile-safe mip chain,
+/// and uploads it as a mipmapped RGBA8 texture. Shared by the default
+/// fallback atlas and [`Renderer::upload_terrain_atlas`].
+fn upload_terrain_atlas_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<GpuTexture, RendererError> {
+    if width == 0 || height == 0 || width % TILE_SIZE != 0 || height % TILE_SIZE != 0 {
+        return Err(RendererError::InvalidAtlasDimensions { width, height });
+    }
+    let levels = generate_tile_mip_chain(width, height, rgba).map_err(|error| match error {
+        AtlasMipError::SizeMismatch { got, expected } => {
+            RendererError::Texture(TextureUploadError::SizeMismatch { got, expected })
+        }
+        AtlasMipError::ZeroSized | AtlasMipError::NotTileAligned { .. } => {
+            RendererError::InvalidAtlasDimensions { width, height }
+        }
+    })?;
+    upload_rgba8_mipmapped(device, queue, label, &levels).map_err(RendererError::Texture)
+}
 
 /// Errors from creating or driving a [`Renderer`].
 #[derive(Debug)]
@@ -356,15 +385,14 @@ impl Renderer {
         let camera_bind_group = pipeline.create_camera_bind_group(&device, &camera_buffer);
 
         let fallback_atlas = fallback_atlas_rgba();
-        let terrain_texture = upload_rgba8(
+        let terrain_texture = upload_terrain_atlas_texture(
             &device,
             &queue,
             "bol-render fallback terrain atlas",
             ATLAS_WIDTH,
             ATLAS_HEIGHT,
             &fallback_atlas,
-        )
-        .map_err(RendererError::Texture)?;
+        )?;
         let terrain_sampler = terrain_texture
             .sampler
             .as_ref()
@@ -587,12 +615,28 @@ impl Renderer {
         (self.terrain_texture.width, self.terrain_texture.height)
     }
 
+    /// Number of mip levels in the currently bound terrain atlas.
+    ///
+    /// A `16x16`-tile atlas always has [`crate::atlas::TILE_MIP_LEVELS`] (`5`)
+    /// tile-safe levels, from `16x16` texels per tile down to `1x1`; the
+    /// default fallback atlas uploaded by [`Renderer::new`] is mipmapped too.
+    #[must_use]
+    pub fn terrain_atlas_mip_levels(&self) -> u32 {
+        self.terrain_texture.mip_level_count
+    }
+
     /// Replaces the terrain atlas texture used by the chunk pipeline.
     ///
     /// `rgba` must be a tightly-packed `width * height * 4` RGBA8 buffer, and
     /// `width`/`height` must be non-zero multiples of [`crate::atlas::TILE_SIZE`]
     /// (`16` px). The atlas is interpreted as a row-major grid of `16x16` tiles;
     /// vertex `texture_layer_id` values outside the grid fall back to tile `0`.
+    ///
+    /// A complete tile-safe mip chain is generated with
+    /// [`crate::atlas::generate_tile_mip_chain`] and uploaded as five mip
+    /// levels (`16x16` down to `1x1` per tile) sampled with nearest filtering,
+    /// so distant minification is stable without bleeding across tile
+    /// boundaries (`IMPL-021`).
     ///
     /// # Errors
     ///
@@ -606,18 +650,14 @@ impl Renderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), RendererError> {
-        if width == 0 || height == 0 || width % TILE_SIZE != 0 || height % TILE_SIZE != 0 {
-            return Err(RendererError::InvalidAtlasDimensions { width, height });
-        }
-        let texture = upload_rgba8(
+        let texture = upload_terrain_atlas_texture(
             &self.device,
             &self.queue,
             "bol-render terrain atlas",
             width,
             height,
             rgba,
-        )
-        .map_err(RendererError::Texture)?;
+        )?;
         let sampler = texture
             .sampler
             .as_ref()
