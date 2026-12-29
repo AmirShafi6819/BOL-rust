@@ -106,6 +106,13 @@ impl std::fmt::Display for RendererError {
 
 impl std::error::Error for RendererError {}
 
+/// Squared distance from `camera_position` to the center of the `16^3`
+/// subchunk AABB anchored at `origin`.
+fn subchunk_distance_sq(origin: [f32; 3], camera_position: glam::Vec3) -> f32 {
+    let center = glam::Vec3::new(origin[0] + 8.0, origin[1] + 8.0, origin[2] + 8.0);
+    (center - camera_position).length_squared()
+}
+
 /// Array index of a [`MaterialPass`] in the renderer's per-pass mesh buckets.
 const fn pass_index(pass: MaterialPass) -> usize {
     match pass {
@@ -214,7 +221,9 @@ pub struct Renderer {
     texture_bind_group: wgpu::BindGroup,
     /// Uploaded GPU meshes bucketed by [`MaterialPass`] (opaque, cutout,
     /// translucent), drawn in [`MaterialPass::ALL`] order each frame after
-    /// view-frustum culling against each mesh's `origin` AABB.
+    /// view-frustum culling against each mesh's `origin` AABB. Opaque and
+    /// cutout meshes draw in upload order; translucent meshes are sorted
+    /// back-to-front by camera distance every frame.
     meshes: [Vec<PlacedMesh>; 3],
     /// Shared vertex buffer (slot 1, instance-step) holding one `vec3<f32>`
     /// world origin per uploaded mesh; `None` when no meshes are uploaded.
@@ -224,6 +233,9 @@ pub struct Renderer {
     /// Number of mesh buckets culled by the view frustum in the most recent
     /// frame.
     culled_mesh_count: usize,
+    /// Indices into the translucent bucket drawn farthest-first in the most
+    /// recent frame (culled meshes omitted).
+    translucent_draw_order: Vec<usize>,
 }
 
 impl Renderer {
@@ -384,6 +396,7 @@ impl Renderer {
             instance_buffer: None,
             drawn_mesh_count: 0,
             culled_mesh_count: 0,
+            translucent_draw_order: Vec::new(),
         })
     }
 
@@ -464,6 +477,19 @@ impl Renderer {
         self.culled_mesh_count
     }
 
+    /// Indices into the uploaded [`MaterialPass::Translucent`] bucket of the
+    /// translucent meshes drawn in the most recent frame, in draw order
+    /// (farthest from the camera first so alpha blending resolves
+    /// back-to-front).
+    ///
+    /// Translucent meshes culled by the view frustum are omitted. The slice is
+    /// cleared when meshes are replaced and holds nothing when a frame draws
+    /// no translucent meshes.
+    #[must_use]
+    pub fn translucent_draw_order(&self) -> &[usize] {
+        &self.translucent_draw_order
+    }
+
     fn clear_meshes(&mut self) {
         for bucket in &mut self.meshes {
             bucket.clear();
@@ -471,6 +497,7 @@ impl Renderer {
         self.instance_buffer = None;
         self.drawn_mesh_count = 0;
         self.culled_mesh_count = 0;
+        self.translucent_draw_order.clear();
     }
 
     /// Uploads one non-empty [`MeshBuffer`] into `pass`'s bucket at `origin`;
@@ -655,8 +682,10 @@ impl Renderer {
     /// of every [`SubChunkMesh`] in `meshes`, all at world origin
     /// `(0, 0, 0)`, and returns the total number of GPU meshes uploaded.
     ///
-    /// Draw order is always opaque -> cutout -> translucent across all
-    /// uploaded subchunks, regardless of the order of `meshes`.
+    /// Pass order is always opaque -> cutout -> translucent across all
+    /// uploaded subchunks, regardless of the order of `meshes`. Within the
+    /// opaque and cutout passes meshes draw in upload order; translucent
+    /// meshes are sorted back-to-front by camera distance each frame.
     pub fn upload_subchunk_meshes(&mut self, meshes: &[SubChunkMesh]) -> usize {
         self.clear_meshes();
         let mut origins = Vec::new();
@@ -672,8 +701,10 @@ impl Renderer {
     /// uploaded at its `origin`, and the total number of GPU mesh buckets is
     /// returned.
     ///
-    /// Draw order remains opaque -> cutout -> translucent across all entries;
-    /// within a pass, meshes render in `entries` order.
+    /// Pass order remains opaque -> cutout -> translucent across all entries.
+    /// Within the opaque and cutout passes meshes render in `entries` order;
+    /// translucent meshes are sorted back-to-front from the camera each frame
+    /// (see [`Renderer::translucent_draw_order`]).
     pub fn upload_subchunk_meshes_placed(&mut self, entries: &[PlacedSubChunk]) -> usize {
         self.clear_meshes();
         let mut origins = Vec::new();
@@ -764,6 +795,19 @@ impl Renderer {
         let frustum =
             Frustum::from_view_proj(self.camera.view_projection_matrix().to_cols_array_2d());
 
+        // Translucent buckets must blend back-to-front. Every uploaded bucket
+        // is a full `16^3` subchunk AABB, so order by squared camera distance
+        // to its world-space center, farthest first, with the upload index as
+        // a deterministic tie-break.
+        let translucent_bucket = &self.meshes[pass_index(MaterialPass::Translucent)];
+        let mut translucent_order: Vec<usize> = (0..translucent_bucket.len()).collect();
+        let camera_position = self.camera.position;
+        translucent_order.sort_by(|&a, &b| {
+            let da = subchunk_distance_sq(translucent_bucket[a].origin, camera_position);
+            let db = subchunk_distance_sq(translucent_bucket[b].origin, camera_position);
+            db.total_cmp(&da).then_with(|| a.cmp(&b))
+        });
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -771,6 +815,7 @@ impl Renderer {
             });
         let mut drawn_meshes = 0usize;
         let mut culled_meshes = 0usize;
+        let mut drawn_translucent: Vec<usize> = Vec::new();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bol-render scene pass"),
@@ -805,7 +850,16 @@ impl Renderer {
                     continue;
                 }
                 pass.set_pipeline(self.pipeline.pipeline_for(material));
-                for placed in bucket {
+                let translucent = matches!(material, MaterialPass::Translucent);
+                let translucent_slice: &[usize] =
+                    if translucent { &translucent_order } else { &[] };
+                for (slot, _) in bucket.iter().enumerate() {
+                    let bucket_index = if translucent {
+                        translucent_slice[slot]
+                    } else {
+                        slot
+                    };
+                    let placed = &bucket[bucket_index];
                     if !frustum.intersects_aabb(Aabb3f::for_subchunk(placed.origin)) {
                         culled_meshes += 1;
                         continue;
@@ -825,11 +879,15 @@ impl Renderer {
                     );
                     pass.draw_indexed(0..placed.gpu.index_count, 0, 0..1);
                     drawn_meshes += 1;
+                    if translucent {
+                        drawn_translucent.push(bucket_index);
+                    }
                 }
             }
         }
         self.drawn_mesh_count = drawn_meshes;
         self.culled_mesh_count = culled_meshes;
+        self.translucent_draw_order = drawn_translucent;
 
         // Present the offscreen scene target onto the surface with a
         // fullscreen triangle. This keeps the surface render-attachment-only
