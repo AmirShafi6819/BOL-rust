@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use bol_mesh::mesher::{MeshBuffer, SubChunkMesh};
+use bol_mesh::{Aabb3f, Frustum};
 use wgpu::util::DeviceExt;
 use wgpu::{
     Color, CompositeAlphaMode, Device, Instance, PresentMode, Queue, Surface, SurfaceConfiguration,
@@ -161,6 +162,28 @@ pub struct CapturedFrame {
     pub pixels: Vec<u8>,
 }
 
+/// A [`SubChunkMesh`] placed at a world-space origin for frustum-culled,
+/// multi-subchunk rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedSubChunk {
+    /// World-space position of the subchunk's local `(0,0,0)` corner, in
+    /// blocks; local vertices `0..=16` are translated by this amount in the
+    /// vertex shader. Must be finite.
+    pub origin: [f32; 3],
+    /// Per-material-pass geometry for this subchunk.
+    pub mesh: SubChunkMesh,
+}
+
+/// One uploaded GPU bucket plus the world placement/culling data needed to
+/// draw it.
+struct PlacedMesh {
+    gpu: GpuMesh,
+    origin: [f32; 3],
+    /// Index of this mesh's `vec3<f32>` origin inside the renderer's shared
+    /// instance-origin vertex buffer.
+    instance_slot: u32,
+}
+
 /// A long-lived renderer bound to one window/surface.
 ///
 /// Created once from the real window (on the main thread, under winit's
@@ -190,8 +213,17 @@ pub struct Renderer {
     terrain_texture: GpuTexture,
     texture_bind_group: wgpu::BindGroup,
     /// Uploaded GPU meshes bucketed by [`MaterialPass`] (opaque, cutout,
-    /// translucent), drawn in [`MaterialPass::ALL`] order each frame.
-    meshes: [Vec<GpuMesh>; 3],
+    /// translucent), drawn in [`MaterialPass::ALL`] order each frame after
+    /// view-frustum culling against each mesh's `origin` AABB.
+    meshes: [Vec<PlacedMesh>; 3],
+    /// Shared vertex buffer (slot 1, instance-step) holding one `vec3<f32>`
+    /// world origin per uploaded mesh; `None` when no meshes are uploaded.
+    instance_buffer: Option<wgpu::Buffer>,
+    /// Number of mesh buckets drawn in the most recent frame.
+    drawn_mesh_count: usize,
+    /// Number of mesh buckets culled by the view frustum in the most recent
+    /// frame.
+    culled_mesh_count: usize,
 }
 
 impl Renderer {
@@ -349,6 +381,9 @@ impl Renderer {
             terrain_texture,
             texture_bind_group,
             meshes: [Vec::new(), Vec::new(), Vec::new()],
+            instance_buffer: None,
+            drawn_mesh_count: 0,
+            culled_mesh_count: 0,
         })
     }
 
@@ -414,19 +449,39 @@ impl Renderer {
         self.meshes[pass_index(pass)].len()
     }
 
+    /// Number of mesh buckets that passed view-frustum culling and were drawn
+    /// in the most recently rendered frame (updated by [`Renderer::render`] /
+    /// [`Renderer::render_and_capture`]).
+    #[must_use]
+    pub fn drawn_mesh_count(&self) -> usize {
+        self.drawn_mesh_count
+    }
+
+    /// Number of mesh buckets rejected by view-frustum culling in the most
+    /// recently rendered frame.
+    #[must_use]
+    pub fn culled_mesh_count(&self) -> usize {
+        self.culled_mesh_count
+    }
+
     fn clear_meshes(&mut self) {
         for bucket in &mut self.meshes {
             bucket.clear();
         }
+        self.instance_buffer = None;
+        self.drawn_mesh_count = 0;
+        self.culled_mesh_count = 0;
     }
 
-    /// Uploads one non-empty [`MeshBuffer`] into `pass`'s bucket; empty
-    /// buffers are skipped and return `false`.
+    /// Uploads one non-empty [`MeshBuffer`] into `pass`'s bucket at `origin`;
+    /// empty buffers are skipped and return `false`.
     fn upload_pass_buffer(
         &mut self,
         pass: MaterialPass,
         index: usize,
+        origin: [f32; 3],
         buffer: &MeshBuffer,
+        origins: &mut Vec<[f32; 3]>,
     ) -> bool {
         let Some(gpu_mesh) = upload_mesh_buffer(
             &self.device,
@@ -435,8 +490,68 @@ impl Renderer {
         ) else {
             return false;
         };
-        self.meshes[pass_index(pass)].push(gpu_mesh);
+        let instance_slot = u32::try_from(origins.len()).unwrap_or(u32::MAX);
+        origins.push(origin);
+        self.meshes[pass_index(pass)].push(PlacedMesh {
+            gpu: gpu_mesh,
+            origin,
+            instance_slot,
+        });
         true
+    }
+
+    /// Uploads one subchunk's non-empty pass buckets at `origin`.
+    fn upload_subchunk_at(
+        &mut self,
+        index: usize,
+        origin: [f32; 3],
+        subchunk: &SubChunkMesh,
+        origins: &mut Vec<[f32; 3]>,
+    ) {
+        self.upload_pass_buffer(
+            MaterialPass::Opaque,
+            index,
+            origin,
+            &subchunk.opaque,
+            origins,
+        );
+        self.upload_pass_buffer(
+            MaterialPass::Cutout,
+            index,
+            origin,
+            &subchunk.cutout,
+            origins,
+        );
+        self.upload_pass_buffer(
+            MaterialPass::Translucent,
+            index,
+            origin,
+            &subchunk.translucent,
+            origins,
+        );
+    }
+
+    /// Builds the shared instance-origin vertex buffer from the origins of all
+    /// uploaded meshes.
+    fn finalize_mesh_upload(&mut self, origins: Vec<[f32; 3]>) {
+        self.instance_buffer = if origins.is_empty() {
+            None
+        } else {
+            let mut bytes = Vec::with_capacity(origins.len() * 12);
+            for origin in &origins {
+                for component in *origin {
+                    bytes.extend_from_slice(&component.to_le_bytes());
+                }
+            }
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("bol-render subchunk origins"),
+                        contents: &bytes,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
     }
 
     /// Current terrain atlas dimensions `(width, height)` in texels.
@@ -501,35 +616,71 @@ impl Renderer {
     /// contract) so they do not become undrawable zero-sized GPU buffers.
     pub fn upload_chunk_meshes(&mut self, meshes: &[MeshBuffer]) -> usize {
         self.clear_meshes();
+        let mut origins = Vec::new();
         for (index, buffer) in meshes.iter().enumerate() {
-            self.upload_pass_buffer(MaterialPass::Opaque, index, buffer);
+            self.upload_pass_buffer(MaterialPass::Opaque, index, [0.0; 3], buffer, &mut origins);
         }
+        self.finalize_mesh_upload(origins);
         self.mesh_count()
     }
 
     /// Replaces all uploaded chunk meshes with the non-empty buckets of one
-    /// [`SubChunkMesh`] and returns the total number of GPU meshes uploaded.
+    /// [`SubChunkMesh`] at the world origin `(0, 0, 0)` and returns the total
+    /// number of GPU meshes uploaded.
     ///
     /// Each non-empty bucket is drawn with its matching [`MaterialPass`]
     /// pipeline in [`MaterialPass::ALL`] order: opaque, then cutout
-    /// (alpha-tested), then translucent (alpha-blended, no depth write).
+    /// (alpha-tested), then translucent (alpha-blended, no depth write), and
+    /// is view-frustum culled against its `[0, 16]^3` world AABB.
     pub fn upload_subchunk_mesh(&mut self, mesh: &SubChunkMesh) -> usize {
-        self.upload_subchunk_meshes(std::slice::from_ref(mesh))
+        self.upload_subchunk_mesh_at([0.0; 3], mesh)
+    }
+
+    /// Replaces all uploaded chunk meshes with the non-empty buckets of one
+    /// [`SubChunkMesh`] placed at world-space `origin` and returns the total
+    /// number of GPU meshes uploaded.
+    ///
+    /// Local subchunk coordinates `0..=16` are translated by `origin` in the
+    /// vertex shader; the culling AABB is `[origin, origin + 16]` on every
+    /// axis. `origin` must be finite.
+    pub fn upload_subchunk_mesh_at(&mut self, origin: [f32; 3], mesh: &SubChunkMesh) -> usize {
+        self.clear_meshes();
+        let mut origins = Vec::new();
+        self.upload_subchunk_at(0, origin, mesh, &mut origins);
+        self.finalize_mesh_upload(origins);
+        self.mesh_count()
     }
 
     /// Replaces all uploaded chunk meshes with the non-empty bucket entries
-    /// of every [`SubChunkMesh`] in `meshes` and returns the total number of
-    /// GPU meshes uploaded.
+    /// of every [`SubChunkMesh`] in `meshes`, all at world origin
+    /// `(0, 0, 0)`, and returns the total number of GPU meshes uploaded.
     ///
     /// Draw order is always opaque -> cutout -> translucent across all
     /// uploaded subchunks, regardless of the order of `meshes`.
     pub fn upload_subchunk_meshes(&mut self, meshes: &[SubChunkMesh]) -> usize {
         self.clear_meshes();
+        let mut origins = Vec::new();
         for (index, subchunk) in meshes.iter().enumerate() {
-            self.upload_pass_buffer(MaterialPass::Opaque, index, &subchunk.opaque);
-            self.upload_pass_buffer(MaterialPass::Cutout, index, &subchunk.cutout);
-            self.upload_pass_buffer(MaterialPass::Translucent, index, &subchunk.translucent);
+            self.upload_subchunk_at(index, [0.0; 3], subchunk, &mut origins);
         }
+        self.finalize_mesh_upload(origins);
+        self.mesh_count()
+    }
+
+    /// Replaces all uploaded chunk meshes with a world-placed scene: every
+    /// non-empty pass bucket of every [`PlacedSubChunk`] in `entries` is
+    /// uploaded at its `origin`, and the total number of GPU mesh buckets is
+    /// returned.
+    ///
+    /// Draw order remains opaque -> cutout -> translucent across all entries;
+    /// within a pass, meshes render in `entries` order.
+    pub fn upload_subchunk_meshes_placed(&mut self, entries: &[PlacedSubChunk]) -> usize {
+        self.clear_meshes();
+        let mut origins = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            self.upload_subchunk_at(index, entry.origin, &entry.mesh, &mut origins);
+        }
+        self.finalize_mesh_upload(origins);
         self.mesh_count()
     }
 
@@ -610,11 +761,16 @@ impl Renderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
 
+        let frustum =
+            Frustum::from_view_proj(self.camera.view_projection_matrix().to_cols_array_2d());
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("bol-render window encoder"),
             });
+        let mut drawn_meshes = 0usize;
+        let mut culled_meshes = 0usize;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bol-render scene pass"),
@@ -649,13 +805,31 @@ impl Renderer {
                     continue;
                 }
                 pass.set_pipeline(self.pipeline.pipeline_for(material));
-                for mesh in bucket {
-                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                for placed in bucket {
+                    if !frustum.intersects_aabb(Aabb3f::for_subchunk(placed.origin)) {
+                        culled_meshes += 1;
+                        continue;
+                    }
+                    let Some(instance_buffer) = self.instance_buffer.as_ref() else {
+                        continue;
+                    };
+                    // Bind just this mesh's 12-byte origin slice as slot 1 so
+                    // instance 0 carries its world translation without relying
+                    // on a nonzero `first_instance`.
+                    let start = u64::from(placed.instance_slot) * 12;
+                    pass.set_vertex_buffer(0, placed.gpu.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, instance_buffer.slice(start..start + 12));
+                    pass.set_index_buffer(
+                        placed.gpu.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..placed.gpu.index_count, 0, 0..1);
+                    drawn_meshes += 1;
                 }
             }
         }
+        self.drawn_mesh_count = drawn_meshes;
+        self.culled_mesh_count = culled_meshes;
 
         // Present the offscreen scene target onto the surface with a
         // fullscreen triangle. This keeps the surface render-attachment-only

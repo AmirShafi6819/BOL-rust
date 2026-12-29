@@ -11,7 +11,8 @@
 //! - [`demo_scene`] — clean-room 16x16x16 demo subchunk built from a real
 //!   [`bol_world`] paletted storage and meshed with
 //!   [`bol_mesh::mesher::mesh_subchunk`] using `bol-render` atlas tile
-//!   indices.
+//!   indices, placed as a `3x1x3` world-space subchunk grid for
+//!   view-frustum-culled rendering.
 
 pub mod app;
 pub mod camera_controller;

@@ -2,9 +2,12 @@
 //!
 //! [`run`] builds a winit 0.30 [`EventLoop`] on the calling (main) thread,
 //! creates the OS window once in [`ApplicationHandler::resumed`], creates the
-//! long-lived [`Renderer`] bound to that window, uploads the clean-room demo
-//! subchunk meshes, and then drives frames from `WindowEvent::RedrawRequested`
-//! until `CloseRequested`, Escape, or the optional `--frames N` smoke limit.
+//! long-lived [`Renderer`] bound to that window, uploads the world-placed
+//! clean-room demo subchunk scene (`3x1x3` grid at `16`-block spacing), and
+//! then drives frames from `WindowEvent::RedrawRequested` until
+//! `CloseRequested`, Escape, or the optional `--frames N` smoke limit. Each
+//! frame the renderer applies view-frustum culling to placed subchunks; the
+//! first frame logs drawn vs. culled mesh-bucket counts.
 //!
 //! Input is wired synchronously: keyboard events feed
 //! [`CameraController::set_key`], raw mouse motion (`DeviceEvent::MouseMotion`
@@ -128,8 +131,11 @@ impl std::error::Error for ClientError {}
 pub struct RunSummary {
     /// Number of frames rendered and presented.
     pub frames_rendered: u32,
-    /// Number of GPU chunk meshes uploaded for the demo scene.
+    /// Number of GPU chunk mesh buckets uploaded for the demo scene (all
+    /// material passes across all placed subchunks).
     pub mesh_count: usize,
+    /// Number of world-placed subchunks in the demo scene.
+    pub subchunk_count: usize,
     /// Renderer adapter name selected under ADR-0004.
     pub adapter_name: String,
     /// Backend + device-type classification of the selected adapter.
@@ -162,6 +168,7 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
     Ok(RunSummary {
         frames_rendered: app.frames_rendered,
         mesh_count: app.mesh_count,
+        subchunk_count: app.subchunk_count,
         adapter_name,
         adapter_summary,
     })
@@ -175,6 +182,7 @@ struct ClientApp {
     last_frame: Instant,
     frames_rendered: u32,
     mesh_count: usize,
+    subchunk_count: usize,
     adapter_name: Option<String>,
     adapter_summary: Option<AdapterSummary>,
     focused: bool,
@@ -194,6 +202,7 @@ impl ClientApp {
             last_frame: Instant::now(),
             frames_rendered: 0,
             mesh_count: 0,
+            subchunk_count: 0,
             adapter_name: None,
             adapter_summary: None,
             focused: false,
@@ -282,6 +291,14 @@ impl ClientApp {
         }
 
         self.frames_rendered += 1;
+        if self.frames_rendered == 1 {
+            println!(
+                "bol-client: frame 1 frustum culling: drew {} of {} mesh bucket(s) ({} culled)",
+                renderer.drawn_mesh_count(),
+                renderer.mesh_count(),
+                renderer.culled_mesh_count(),
+            );
+        }
         if self.focused && !self.cursor_grabbed {
             // A grab requested on `Focused(true)` can fail with `NOT_VIEWABLE`
             // before the window is mapped; retry for the first few frames and
@@ -347,8 +364,9 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
-        let mesh = demo_scene::build_demo_mesh();
-        let mesh_count = renderer.upload_subchunk_mesh(&mesh);
+        let scene = demo_scene::build_demo_scene();
+        let subchunk_count = scene.len();
+        let mesh_count = renderer.upload_subchunk_meshes_placed(&scene);
         let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
         let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
         let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);
@@ -356,7 +374,7 @@ impl ApplicationHandler for ClientApp {
         let adapter_summary = renderer.adapter_summary();
         println!(
             "bol-client: adapter=\"{adapter_name}\" summary={adapter_summary:?} \
-             atlas={:?} meshes={mesh_count} (demo subchunk pass buffers: \
+             atlas={:?} meshes={mesh_count} ({subchunk_count} placed subchunks 3x1x3: \
              opaque={opaque_meshes} cutout={cutout_meshes} translucent={translucent_meshes})",
             renderer.terrain_atlas_dimensions(),
         );
@@ -364,6 +382,7 @@ impl ApplicationHandler for ClientApp {
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
         self.mesh_count = mesh_count;
+        self.subchunk_count = subchunk_count;
         self.adapter_name = Some(adapter_name);
         self.adapter_summary = Some(adapter_summary);
         self.last_frame = Instant::now();
