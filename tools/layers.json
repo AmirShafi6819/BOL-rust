@@ -54,7 +54,7 @@
     },
     "bol-render": {
       "layer": 4,
-      "allowed_deps": ["bol-core", "bol-mesh"]
+      "allowed_deps": ["bol-core", "bol-mesh", "bol-assets"]
     }
   }
 }

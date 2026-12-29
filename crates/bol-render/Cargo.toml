@@ -16,6 +16,9 @@ wgpu = "31"
 # input for chunk geometry (ADR-0004 rendering blueprint); bol-render only
 # reads them and uploads GPU buffers, it does not duplicate meshing logic.
 bol-mesh = { path = "../bol-mesh" }
+# Clean-room procedural 16x16 fallback tiles for the terrain texture atlas
+# (IMPL-013; ADR-0007: no proprietary Minecraft assets bundled).
+bol-assets = { path = "../bol-assets" }
 # Small, dependency-light, widely used in the wgpu ecosystem for exactly this
 # (camera/view/projection matrices); avoids hand-rolling 4x4 matrix math.
 glam = "0.30"

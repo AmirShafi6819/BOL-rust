@@ -22,6 +22,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::AdapterSummary;
+use crate::atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TILE_SIZE, fallback_atlas_rgba};
 use crate::camera::{Camera, CameraUniform};
 use crate::device::request_device;
 use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
@@ -54,8 +55,15 @@ pub enum RendererError {
     /// No texture format supports the offscreen scene target's required
     /// usages (render attachment + copy source + texture binding).
     NoSceneFormat,
-    /// The built-in placeholder texture failed to upload (only possible on
-    /// an internal invariant violation: a 1x1 RGBA8 buffer is always valid).
+    /// Terrain atlas dimensions are zero or not multiples of
+    /// [`crate::atlas::TILE_SIZE`].
+    InvalidAtlasDimensions {
+        /// Width supplied by the caller, in pixels.
+        width: u32,
+        /// Height supplied by the caller, in pixels.
+        height: u32,
+    },
+    /// A terrain texture (fallback atlas or uploaded atlas) failed to upload.
     Texture(TextureUploadError),
     /// Acquiring the next surface texture did not yield a usable texture.
     AcquireFrame(&'static str),
@@ -77,7 +85,12 @@ impl std::fmt::Display for RendererError {
             Self::NoSceneFormat => {
                 write!(f, "no texture format supports the offscreen scene target")
             }
-            Self::Texture(e) => write!(f, "placeholder texture upload failed: {e}"),
+            Self::InvalidAtlasDimensions { width, height } => write!(
+                f,
+                "terrain atlas dimensions {width}x{height} must be non-zero multiples of {}",
+                crate::atlas::TILE_SIZE
+            ),
+            Self::Texture(e) => write!(f, "terrain texture upload failed: {e}"),
             Self::AcquireFrame(reason) => {
                 write!(f, "could not acquire a surface texture: {reason}")
             }
@@ -165,7 +178,7 @@ pub struct Renderer {
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     // Kept alive alongside the bind group that references it.
-    _placeholder_texture: GpuTexture,
+    terrain_texture: GpuTexture,
     texture_bind_group: wgpu::BindGroup,
     meshes: Vec<GpuMesh>,
 }
@@ -177,8 +190,8 @@ impl Renderer {
     /// the surface, selects the best compatible adapter under ADR-0004's
     /// hardware-over-software policy, requests the device/queue, configures
     /// the surface for the window's current inner size, builds the chunk
-    /// pipeline and depth buffer, and installs a 1x1 white placeholder
-    /// texture.
+    /// pipeline and depth buffer, and installs the clean-room fallback terrain
+    /// atlas from [`crate::atlas`].
     ///
     /// The display handle is required by `wgpu` 31 for GL/EGL presentation
     /// (especially on Wayland); omitting it makes the hardware GL adapter
@@ -287,24 +300,22 @@ impl Renderer {
         });
         let camera_bind_group = pipeline.create_camera_bind_group(&device, &camera_buffer);
 
-        let placeholder_texture = upload_rgba8(
+        let fallback_atlas = fallback_atlas_rgba();
+        let terrain_texture = upload_rgba8(
             &device,
             &queue,
-            "bol-render placeholder atlas",
-            1,
-            1,
-            &[255, 255, 255, 255],
+            "bol-render fallback terrain atlas",
+            ATLAS_WIDTH,
+            ATLAS_HEIGHT,
+            &fallback_atlas,
         )
         .map_err(RendererError::Texture)?;
-        let placeholder_sampler = placeholder_texture
+        let terrain_sampler = terrain_texture
             .sampler
             .as_ref()
             .expect("color texture always has a sampler");
-        let texture_bind_group = pipeline.create_texture_bind_group(
-            &device,
-            &placeholder_texture.view,
-            placeholder_sampler,
-        );
+        let texture_bind_group =
+            pipeline.create_texture_bind_group(&device, &terrain_texture.view, terrain_sampler);
 
         Ok(Self {
             window,
@@ -324,7 +335,7 @@ impl Renderer {
             camera,
             camera_buffer,
             camera_bind_group,
-            _placeholder_texture: placeholder_texture,
+            terrain_texture,
             texture_bind_group,
             meshes: Vec::new(),
         })
@@ -384,6 +395,55 @@ impl Renderer {
     #[must_use]
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
+    }
+
+    /// Current terrain atlas dimensions `(width, height)` in texels.
+    #[must_use]
+    pub fn terrain_atlas_dimensions(&self) -> (u32, u32) {
+        (self.terrain_texture.width, self.terrain_texture.height)
+    }
+
+    /// Replaces the terrain atlas texture used by the chunk pipeline.
+    ///
+    /// `rgba` must be a tightly-packed `width * height * 4` RGBA8 buffer, and
+    /// `width`/`height` must be non-zero multiples of [`crate::atlas::TILE_SIZE`]
+    /// (`16` px). The atlas is interpreted as a row-major grid of `16x16` tiles;
+    /// vertex `texture_layer_id` values outside the grid fall back to tile `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidAtlasDimensions`] if the dimensions are
+    /// zero or not multiples of `16`, or [`RendererError::Texture`] if `rgba`
+    /// length does not match `width * height * 4`. On error the previously
+    /// bound atlas remains active.
+    pub fn upload_terrain_atlas(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), RendererError> {
+        if width == 0 || height == 0 || width % TILE_SIZE != 0 || height % TILE_SIZE != 0 {
+            return Err(RendererError::InvalidAtlasDimensions { width, height });
+        }
+        let texture = upload_rgba8(
+            &self.device,
+            &self.queue,
+            "bol-render terrain atlas",
+            width,
+            height,
+            rgba,
+        )
+        .map_err(RendererError::Texture)?;
+        let sampler = texture
+            .sampler
+            .as_ref()
+            .expect("color texture always has a sampler");
+        let bind_group =
+            self.pipeline
+                .create_texture_bind_group(&self.device, &texture.view, sampler);
+        self.terrain_texture = texture;
+        self.texture_bind_group = bind_group;
+        Ok(())
     }
 
     /// Replaces all uploaded chunk meshes with the non-empty entries of
