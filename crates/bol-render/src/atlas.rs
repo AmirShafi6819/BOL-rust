@@ -4,8 +4,9 @@
 //! Layout is a row-major grid of `16x16` tiles: texture layer ID `N` maps to
 //! column `N % columns`, row `N / columns`. The default fallback atlas is
 //! `4 x 4` tiles (`64x64` RGBA8): tile `0` is the missing-texture checkerboard
-//! and tiles `1..=9` are the clean-room fallback tiles for the known block
-//! IDs. Unused slots contain the missing-texture tile so an out-of-catalog
+//! and tiles `1..=10` are the clean-room fallback tiles for the known block
+//! IDs (tile `10`, `minecraft:oak_leaves`, is an alpha-cutout tile with
+//! transparent gaps). Unused slots contain the missing-texture tile so an out-of-catalog
 //! layer never renders invisible.
 
 use bol_assets::{RgbaTile, generate_fallback_tile, missing_texture_tile};
@@ -43,9 +44,11 @@ pub const TILE_WATER: u16 = 7;
 pub const TILE_SAND: u16 = 8;
 /// Layer index for `"minecraft:bedrock"`.
 pub const TILE_BEDROCK: u16 = 9;
+/// Layer index for `"minecraft:oak_leaves"` (cutout tile with alpha holes).
+pub const TILE_OAK_LEAVES: u16 = 10;
 
 /// Block identifier -> fallback atlas tile index table.
-pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 9] = [
+pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 10] = [
     ("minecraft:stone", TILE_STONE),
     ("minecraft:cobblestone", TILE_COBBLESTONE),
     ("minecraft:dirt", TILE_DIRT),
@@ -55,6 +58,7 @@ pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 9] = [
     ("minecraft:water", TILE_WATER),
     ("minecraft:sand", TILE_SAND),
     ("minecraft:bedrock", TILE_BEDROCK),
+    ("minecraft:oak_leaves", TILE_OAK_LEAVES),
 ];
 
 /// Resolves a block identifier (e.g. `"minecraft:stone"`) to its fallback
@@ -139,12 +143,38 @@ mod tests {
         let x = 3 * TILE_SIZE;
         let y = 3 * TILE_SIZE;
         assert_eq!(atlas_pixel(&atlas, x, y), [0xF8, 0x00, 0xF8, 0xFF]);
+
+        // Slot 10 (col 2, row 2): cutout leaves tile carries opaque leaf
+        // texels and fully transparent gap texels.
+        let leaves_origin_x = 2 * TILE_SIZE;
+        let leaves_origin_y = 2 * TILE_SIZE;
+        let mut transparent = 0;
+        let mut opaque = 0;
+        for ty in 0..TILE_SIZE {
+            for tx in 0..TILE_SIZE {
+                let px = atlas_pixel(&atlas, leaves_origin_x + tx, leaves_origin_y + ty);
+                if px[3] == 0 {
+                    transparent += 1;
+                } else if px[3] == 0xFF {
+                    opaque += 1;
+                }
+            }
+        }
+        assert!(
+            transparent > 0,
+            "leaves atlas slot must contain alpha-0 texels"
+        );
+        assert!(opaque > 0, "leaves atlas slot must contain opaque texels");
     }
 
     #[test]
     fn block_lookup_covers_catalog_and_falls_back_to_missing() {
         assert_eq!(tile_index_for_block("minecraft:stone"), TILE_STONE);
         assert_eq!(tile_index_for_block("minecraft:bedrock"), TILE_BEDROCK);
+        assert_eq!(
+            tile_index_for_block("minecraft:oak_leaves"),
+            TILE_OAK_LEAVES
+        );
         assert_eq!(
             tile_index_for_block("minecraft:unknown_block"),
             MISSING_TILE_INDEX

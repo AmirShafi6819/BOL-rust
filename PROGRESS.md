@@ -136,3 +136,27 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs sync in progress: task registry IMPL-014, parity SYS-08/SYS-15, evidence EV-026 (X11 cursor grab retry), unknowns count, workspace layering, HANDOVER next task IMPL-015.
 
 - Docs sync completed: task registry (IMPL-014 row, IMPL-006 remaining), parity (SYS-08 client loop/input, SYS-15 input controller tests), evidence EV-026 (X11 cursor grab retry), UNK-012 counts, HANDOVER rewritten for Wave 11 with next task IMPL-015 (opaque/cutout/translucent material passes + per-bucket SubChunkMesh upload).
+
+## 2026-12-29 — Wave 11 merged (IMPL-014)
+
+- PR #19 checks all green (2x check + build); merged into `main` (merge commit, branch deleted), local `main` fast-forwarded, `main == origin/main` verified.
+- IMPL-014 complete: `bol-client` L5 persistent main-thread winit run loop + `CameraController` + real `bol-world` demo subchunk, 23/23 tests, real-window hardware GL smoke verified. Next: IMPL-015 (material passes) per HANDOVER.md §9.
+
+## 2026-12-29 — IMPL-015 started (branch feat/wave12-material-passes)
+
+- `bol-render`: `ChunkPipeline` now builds 3 pipelines sharing the shader/layouts: opaque (`fs_main`, REPLACE, depth write), cutout (`fs_cutout` alpha discard < 0.5, REPLACE, depth write), translucent (`fs_main`, `ALPHA_BLENDING`, depth test Less, depth write disabled); `MaterialPass::{Opaque,Cutout,Translucent}`, `MaterialPass::ALL` draw order, `pipeline_for`.
+- `bol-render::Renderer`: per-pass GPU mesh buckets `[Vec<GpuMesh>; 3]`, draws opaque -> cutout -> translucent; `upload_chunk_meshes` stays opaque-only compat; new `upload_subchunk_mesh` / `upload_subchunk_meshes`, `mesh_count_for_pass`.
+- `bol-assets`: `minecraft:oak_leaves` clean-room cutout tile (deterministic alpha-0 gaps + opaque green pixels); `bol-render::atlas`: `TILE_OAK_LEAVES = 10`, catalog now 10 entries (tile 10, slot 15 still missing).
+- Unit tests PASS: bol-assets 5/5, bol-render lib 35/35.
+- `bol-render` real-window integration test `crates/bol-render/tests/material_passes.rs` PASS: cutout alpha discard (<0.5), opaque pass unaffected (no alpha test), discarded cutout doesn't write depth, translucent blend over opaque with no depth write (front green + back blue both blend over red), translucent depth-tested against closer opaque, opaque depth test + back-face culling unchanged.
+- `bol-client` demo scene updated: palette len 9 / bpb 4, adds oak leaf canopy (x/z 5..=8, y 11..=13, Cutout) and water pond (x/z 2..=5, y 6, Translucent), resolver maps layers, `build_demo_mesh() -> SubChunkMesh`, app uploads via `upload_subchunk_mesh` and logs per-pass mesh counts. `clippy -p bol-client` PASS, `cargo test -p bol-client --all-targets` 23/23 PASS.
+- Full workspace gates PASS: fmt --check, clippy --workspace --all-targets -D warnings, cargo test --workspace with DISPLAY=:0.0 (bol-render 40/40 = 35 lib + 5 integration incl. new material_passes; bol-assets 5/5; bol-client 23/23), check_layers (15 crates), check_public_tree.
+- Real-window client smoke PASS: `DISPLAY=:0.0 cargo run -p bol-client -- --frames 5` -> hardware GL radeonsi, atlas (64,64), `meshes=3 (demo subchunk pass buffers: opaque=1 cutout=1 translucent=1)`, rendered 5 frames, exit 0.
+- Next: commit code path, push branch, open PR, sync docs (task registry IMPL-015, parity SYS-08/SYS-09, evidence EV-027, UNK-012 counts, HANDOVER next task).
+
+## 2026-12-29 — IMPL-015 code committed, PR #22 opened
+
+- Code commit `e9ff7aa` pushed to `feat/wave12-material-passes`; PR #22 opened: feat(bol-render): opaque/cutout/translucent material passes.
+- Docs synced: task registry IMPL-015 row + IMPL-006 remaining, parity SYS-08/SYS-09, evidence EV-027 (wgpu 31 multi-entry pipelines + cutout threshold + translucent blend/depth-write), UNK-012 test counts.
+- Remaining: rewrite HANDOVER.md for Wave 12 with next task IMPL-016, commit docs, wait PR #22 checks, merge + verify main == origin/main.
+- HANDOVER.md rewritten for Wave 12 with next task IMPL-016 (world-driven multi-subchunk client scene + view-frustum culling).

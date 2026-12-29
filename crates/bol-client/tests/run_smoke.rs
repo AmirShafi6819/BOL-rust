@@ -38,8 +38,8 @@ fn client_binary_renders_frames_on_real_window_and_exits() {
         "expected renderer adapter log in stdout, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("meshes=1"),
-        "expected one uploaded demo subchunk mesh, got:\n{stdout}"
+        stdout.contains("meshes=3"),
+        "expected opaque/cutout/translucent demo meshes, got:\n{stdout}"
     );
 }
 

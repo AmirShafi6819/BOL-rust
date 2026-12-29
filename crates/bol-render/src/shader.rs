@@ -60,6 +60,11 @@ pub fn compile_wgsl(
 ///   `(1,0)`, `2` = top-right `(1,1)`, `3` = top-left `(0,1)`. The UV is
 ///   interpolated across the face and quantized to a texel center so nearest
 ///   sampling never bleeds into adjacent atlas tiles.
+///
+/// Material entry points: `fs_main` returns straight-alpha lit color (used
+/// by the opaque and alpha-blended translucent pipelines) and `fs_cutout`
+/// discards fragments whose sampled atlas alpha is below `0.5` (cutout
+/// pipeline, e.g. leaves).
 pub const CHUNK_SHADER_SOURCE: &str = r#"
 const ATLAS_TILE_SIZE: u32 = 16u;
 
@@ -120,8 +125,7 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn sample_terrain(in: VertexOutput) -> vec4<f32> {
     let dims = textureDimensions(atlas_texture);
     let cols = max(dims.x / ATLAS_TILE_SIZE, 1u);
     let rows = max(dims.y / ATLAS_TILE_SIZE, 1u);
@@ -141,6 +145,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(atlas_texture, atlas_sampler, atlas_uv);
     let lit = sampled.rgb * in.tint * max(in.light, 0.05);
     return vec4<f32>(lit, sampled.a);
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return sample_terrain(in);
+}
+
+@fragment
+fn fs_cutout(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = sample_terrain(in);
+    if (color.a < 0.5) {
+        discard;
+    }
+    return color;
 }
 "#;
 

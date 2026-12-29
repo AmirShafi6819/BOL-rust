@@ -9,17 +9,67 @@ use crate::shader::{BLIT_SHADER_SOURCE, CHUNK_SHADER_SOURCE, ShaderCompileError,
 /// in lockstep.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// The chunk terrain pipeline plus the bind group layouts callers need to
-/// build matching bind groups (camera uniform in group 0, texture+sampler in
-/// group 1).
+/// Material pass for chunk terrain geometry (`IMPL-015`).
+///
+/// [`MaterialPass::ALL`] is the required draw order within the scene render
+/// pass: opaque first (writes depth), cutout next (alpha test, writes depth),
+/// translucent last (alpha blend, no depth write).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaterialPass {
+    /// Fully opaque terrain: `BlendState::REPLACE`, depth write enabled.
+    Opaque,
+    /// Alpha-tested cutout terrain: same as [`MaterialPass::Opaque`], but the
+    /// fragment shader discards fragments with sampled alpha `< 0.5`.
+    Cutout,
+    /// Translucent terrain: `BlendState::ALPHA_BLENDING`, depth test `Less`,
+    /// depth write disabled, drawn last so it blends over resolved opaque
+    /// geometry (and never hides geometry behind it in the depth buffer).
+    Translucent,
+}
+
+impl MaterialPass {
+    /// All material passes in required draw order.
+    pub const ALL: [Self; 3] = [Self::Opaque, Self::Cutout, Self::Translucent];
+
+    /// Human-readable pass name for labels/diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::Cutout => "cutout",
+            Self::Translucent => "translucent",
+        }
+    }
+}
+
+/// The chunk terrain pipelines (one per [`MaterialPass`], sharing one shader
+/// module and identical bind group layouts) plus the bind group layouts
+/// callers need to build matching bind groups (camera uniform in group 0,
+/// texture+sampler in group 1).
 #[derive(Debug)]
 pub struct ChunkPipeline {
-    /// The compiled, depth-tested render pipeline.
-    pub pipeline: wgpu::RenderPipeline,
+    /// Opaque terrain pipeline (`fs_main`, `BlendState::REPLACE`, depth write).
+    pub opaque: wgpu::RenderPipeline,
+    /// Cutout terrain pipeline (`fs_cutout` alpha discard, depth write).
+    pub cutout: wgpu::RenderPipeline,
+    /// Translucent terrain pipeline (`fs_main`, `ALPHA_BLENDING`, no depth write).
+    pub translucent: wgpu::RenderPipeline,
     /// Group 0: a single `view_proj` uniform buffer binding.
     pub camera_bind_group_layout: wgpu::BindGroupLayout,
     /// Group 1: a texture + sampler binding pair (the block/terrain atlas).
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
+}
+
+impl ChunkPipeline {
+    /// Returns the render pipeline for `pass`.
+    #[must_use]
+    pub fn pipeline_for(&self, pass: MaterialPass) -> &wgpu::RenderPipeline {
+        match pass {
+            MaterialPass::Opaque => &self.opaque,
+            MaterialPass::Cutout => &self.cutout,
+            MaterialPass::Translucent => &self.translucent,
+        }
+    }
 }
 
 /// Errors building a [`ChunkPipeline`].
@@ -125,44 +175,71 @@ impl ChunkPipeline {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("bol-render chunk pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(packed_chunk_vertex_layout())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let build_pass = |pass: MaterialPass| {
+            let fragment_entry = match pass {
+                // Cutout uses a fragment entry point that discards fragments
+                // whose sampled alpha is below 0.5; opaque and translucent
+                // share the straight-alpha fragment entry.
+                MaterialPass::Cutout => "fs_cutout",
+                MaterialPass::Opaque | MaterialPass::Translucent => "fs_main",
+            };
+            let label = match pass {
+                MaterialPass::Opaque => "bol-render chunk opaque pipeline",
+                MaterialPass::Cutout => "bol-render chunk cutout pipeline",
+                MaterialPass::Translucent => "bol-render chunk translucent pipeline",
+            };
+            let blend = match pass {
+                MaterialPass::Opaque | MaterialPass::Cutout => wgpu::BlendState::REPLACE,
+                MaterialPass::Translucent => wgpu::BlendState::ALPHA_BLENDING,
+            };
+            // Translucent geometry must not write depth so it never occludes
+            // geometry behind it; it still depth-tests against opaque/cutout.
+            let depth_write_enabled = pass != MaterialPass::Translucent;
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(packed_chunk_vertex_layout())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(depth_write_enabled),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let opaque = build_pass(MaterialPass::Opaque);
+        let cutout = build_pass(MaterialPass::Cutout);
+        let translucent = build_pass(MaterialPass::Translucent);
 
         Ok(Self {
-            pipeline,
+            opaque,
+            cutout,
+            translucent,
             camera_bind_group_layout,
             texture_bind_group_layout,
         })
@@ -321,6 +398,21 @@ mod tests {
     }
 
     #[test]
+    fn material_passes_have_stable_draw_order_and_names() {
+        assert_eq!(
+            MaterialPass::ALL,
+            [
+                MaterialPass::Opaque,
+                MaterialPass::Cutout,
+                MaterialPass::Translucent
+            ]
+        );
+        assert_eq!(MaterialPass::Opaque.name(), "opaque");
+        assert_eq!(MaterialPass::Cutout.name(), "cutout");
+        assert_eq!(MaterialPass::Translucent.name(), "translucent");
+    }
+
+    #[test]
     fn camera_and_texture_bind_groups_can_be_created() {
         let Some((device, queue)) = crate::test_support::request_test_device() else {
             eprintln!("skipping: no wgpu adapter available in this environment");
@@ -328,6 +420,13 @@ mod tests {
         };
         let pipeline = ChunkPipeline::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb)
             .expect("pipeline must build");
+        // Each material pass must resolve to its own distinct pipeline.
+        let opaque_ptr = pipeline.pipeline_for(MaterialPass::Opaque) as *const _;
+        let cutout_ptr = pipeline.pipeline_for(MaterialPass::Cutout) as *const _;
+        let translucent_ptr = pipeline.pipeline_for(MaterialPass::Translucent) as *const _;
+        assert_ne!(opaque_ptr, cutout_ptr);
+        assert_ne!(opaque_ptr, translucent_ptr);
+        assert_ne!(cutout_ptr, translucent_ptr);
 
         use wgpu::util::DeviceExt;
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
