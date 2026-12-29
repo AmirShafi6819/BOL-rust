@@ -157,7 +157,7 @@ impl Drop for TempPack {
 fn face_quad_vertices(
     face: Face,
     tile: u16,
-    tint_rgb: [u8; 3],
+    tint: [u8; 3],
     tinted: bool,
 ) -> Vec<PackedChunkVertex> {
     let corners: [[u8; 3]; 4] = match face {
@@ -173,7 +173,7 @@ fn face_quad_vertices(
         .into_iter()
         .enumerate()
         .map(|(corner, [x, y, z])| {
-            PackedChunkVertex::pack(x, y, z, face, 3, corner as u8, 15, 15, tile, flags, tint_rgb)
+            PackedChunkVertex::pack(x, y, z, face, 3, corner as u8, 15, 15, tile, flags, tint)
         })
         .collect()
 }

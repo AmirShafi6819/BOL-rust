@@ -186,7 +186,10 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     };
     let face_tint_overrides = if block_id == "minecraft:grass_block" {
         FaceTintOverrides {
-            top: Some(FaceTintSpec { tint_rgb: GRASS_TINT_RGB, tinted: true }),
+            top: Some(FaceTintSpec {
+                tint_rgb: GRASS_TINT_RGB,
+                tinted: true,
+            }),
             bottom: None,
             sides: None,
         }
@@ -586,7 +589,10 @@ mod tests {
                 tinted: false,
                 emissive_light: 0,
                 face_tint_overrides: FaceTintOverrides {
-                    top: Some(FaceTintSpec { tint_rgb: GRASS_TINT_RGB, tinted: true }),
+                    top: Some(FaceTintSpec {
+                        tint_rgb: GRASS_TINT_RGB,
+                        tinted: true,
+                    }),
                     bottom: None,
                     sides: None,
                 },
