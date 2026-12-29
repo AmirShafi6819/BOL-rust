@@ -40,6 +40,10 @@ pub enum SubChunkError {
     },
     /// `Data3D` payload shorter than the 512-byte heightmap.
     TruncatedHeightmap,
+    /// Invalid `Data3D` biome section header byte (expected `0xFF` or `(bpb << 1) | 1`).
+    InvalidBiomeHeader(u8),
+    /// Too many `Data3D` biome sections (exceeds `MAX_BIOME_SECTIONS`).
+    TooManyBiomeSections(usize),
 }
 
 impl From<CodecError> for SubChunkError {
@@ -65,6 +69,10 @@ impl fmt::Display for SubChunkError {
                 write!(f, "palette index {index} out of bounds (len {palette_len})")
             }
             Self::TruncatedHeightmap => f.write_str("Data3D payload shorter than 512 bytes"),
+            Self::InvalidBiomeHeader(h) => {
+                write!(f, "invalid Data3D biome section header 0x{h:02X}")
+            }
+            Self::TooManyBiomeSections(n) => write!(f, "too many Data3D biome sections ({n})"),
         }
     }
 }
