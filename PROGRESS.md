@@ -69,6 +69,12 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 
 ## Next: design and implement the sans-I/O `Engine` driver + `Files` wiring for `bol-world`'s LevelDB adapter, with real tests, as its own focused task.
 
+## IMPL-005 IMPLEMENTED (2026-12-29)
+
+`crates/bol-world/src/storage.rs`: real `WorldStore<F: Files>` driving `leveldb::engine::Engine` by hand (`StdFiles` disk / `MemFiles` test backends), wired to our chunk/actor/digp key codecs. 11 tests passing incl. real on-disk close+reopen persistence. Found and fixed a real bug (open failures were being silently swallowed by copying the reference example's happy-path-only `Output::Ready` handling). fmt+clippy clean on full workspace and on `bol-world --features leveldb-storage`. Merged via PR #8. `Data3D` biome decoder (second half of IMPL-005) not yet started.
+
+## Next: IMPL-006 (Rendering/Linux) starting now.
+
 ## Blockers
 
-- None currently. No destructive operations performed. Files modified this session: this progress log, `docs/research/open-unknowns.md` (UNK-004 status updates, with evidence).
+- None currently. No destructive operations performed.
