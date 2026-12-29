@@ -147,7 +147,7 @@ python3 tools/check_public_tree.py                                             -
   4. `bol-client::demo_scene`: add cutout leaves (`BlockRenderLayer::Cutout`) and translucent water (`BlockRenderLayer::Translucent`, `tile_index_for_block("minecraft:water")`) blocks to the demo subchunk, resolve their layers/tints, and upload via the new subchunk/bucket API. Keep `--frames N` smoke working on this host.
   5. Tests: real-window integration test(s) in a new per-process integration binary proving (a) cutout tile texels with alpha 0 let the clear color/background through while opaque texels draw, (b) translucent quad blends over an opaque quad (observed color between both) and does not occlude geometry behind it, (c) opaque draw still depth-tests/culls as before; unit tests for atlas slot mapping/tile indices and pass classification. Update existing smoke/demo tests if mesh counts change.
   6. Docs: task registry `IMPL-015` + refresh `IMPL-006` remaining list; parity `SYS-08` (and `SYS-09` if fallback tiles change); evidence ledger for whatever wgpu state/override behavior is verified; `PROGRESS.md`; `HANDOVER.md`; run fmt/clippy/test/layers/public-tree; commit/push/PR/merge.
-- **Do not:** add proprietary assets, change the `uv_corner` mapping, use `unsafe`/async runtime, put `with_any_thread` in production code, or add `common` crates to layers without updating `tools/layers.json` + `docs/architecture/workspace.md`.
+- **Do not:** add proprietary assets, change the `uv_corner` mapping, use `unsafe`/an async runtime, put `with_any_thread` in production code, or add new workspace crate dependencies without updating `tools/layers.json` + `docs/architecture/workspace.md`.
 
 ## 10. Git state
 
