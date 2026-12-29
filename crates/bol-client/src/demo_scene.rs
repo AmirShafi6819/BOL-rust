@@ -23,6 +23,7 @@
 use bol_mesh::mesher::{
     BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
 };
+use bol_mesh::vertex::Face;
 use bol_render::atlas::{TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, tile_index_for_block};
 use bol_render::renderer::PlacedSubChunk;
 use bol_world::subchunk::{PaletteEntry, PalettedStorage};
@@ -118,6 +119,18 @@ pub fn build_demo_storage() -> PalettedStorage {
     }
 }
 
+/// Clean-room grass-top biome tint (`IMPL-022`). Packs cannot express tints
+/// in `terrain_texture.json`, so these are documented clean-room choices;
+/// real biome-driven tinting needs `bol-world` biome data (future work). The
+/// shader multiplies them into the sampled tile color.
+pub const GRASS_TINT_RGB: [u8; 3] = [124, 189, 107];
+
+/// Clean-room oak-leaves biome tint (`IMPL-022`).
+pub const LEAVES_TINT_RGB: [u8; 3] = [96, 160, 84];
+
+/// Clean-room water biome tint (`IMPL-022`).
+pub const WATER_TINT_RGB: [u8; 3] = [44, 110, 200];
+
 /// Resolves a demo palette entry to its render descriptor.
 ///
 /// Known runtime IDs map to their material layer and are textured with
@@ -126,9 +139,11 @@ pub fn build_demo_storage() -> PalettedStorage {
 /// and water is [`BlockRenderLayer::Translucent`]. `minecraft:grass_block`
 /// uses per-face tiles (`IMPL-022`): [`TILE_GRASS_BLOCK`] on `Up`,
 /// [`TILE_DIRT`] on `Down`, and [`TILE_GRASS_SIDE`] on `North`, `South`,
-/// `West`, and `East`. All other blocks use one tile on every face. Air,
-/// unknown runtime IDs, and persistent (NBT) entries are treated as
-/// [`BlockRenderInfo::AIR`].
+/// `West`, and `East`. Only the grass top face carries [`GRASS_TINT_RGB`];
+/// its sides and bottom stay untinted. Oak leaves and water carry
+/// [`LEAVES_TINT_RGB`] and [`WATER_TINT_RGB`] on all faces. All other blocks
+/// use one tile on every face and stay untinted. Air, unknown runtime IDs,
+/// and persistent (NBT) entries are treated as [`BlockRenderInfo::AIR`].
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     let (block_id, layer) = match entry {
@@ -158,12 +173,19 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     } else {
         [tile_index_for_block(block_id); 6]
     };
+    let (tint_rgb, tinted, tint_face_mask) = match block_id {
+        "minecraft:grass_block" => (GRASS_TINT_RGB, true, 1u8 << (Face::Up as u8)),
+        "minecraft:oak_leaves" => (LEAVES_TINT_RGB, true, BlockRenderInfo::ALL_FACES_TINT_MASK),
+        "minecraft:water" => (WATER_TINT_RGB, true, BlockRenderInfo::ALL_FACES_TINT_MASK),
+        _ => ([255, 255, 255], false, BlockRenderInfo::ALL_FACES_TINT_MASK),
+    };
     BlockRenderInfo {
         layer,
         face_texture_layers,
-        tint_rgb: [255, 255, 255],
-        tinted: false,
+        tint_rgb,
+        tinted,
         emissive_light: 0,
+        tint_face_mask,
     }
 }
 
@@ -235,7 +257,7 @@ pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT, Face};
+    use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TINTED, FLAG_TRANSLUCENT};
     use bol_render::atlas::{
         MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE,
         TILE_OAK_LEAVES, TILE_OAK_PLANKS, TILE_SAND, TILE_STONE, TILE_WATER,
@@ -377,14 +399,29 @@ mod tests {
                 Face::Up => TILE_GRASS_BLOCK,
                 Face::North | Face::South | Face::West | Face::East => TILE_GRASS_SIDE,
             };
-            let layers: Vec<u16> = mesh
+            let face_vertices: Vec<_> = mesh
                 .opaque
                 .vertices
                 .iter()
                 .filter(|v| v.face() == face)
-                .map(|v| v.texture_layer())
                 .collect();
-            assert_eq!(layers, vec![expected; 4], "face {face:?}");
+            assert_eq!(face_vertices.len(), 4, "face {face:?}");
+            for vertex in &face_vertices {
+                assert_eq!(vertex.texture_layer(), expected, "face {face:?}");
+                let tinted = face == Face::Up;
+                let expected_tint = if tinted {
+                    GRASS_TINT_RGB
+                } else {
+                    [255, 255, 255]
+                };
+                assert_eq!(vertex.tint_rgb(), expected_tint, "face {face:?}");
+                let flags = (vertex.word1 >> 16) as u16;
+                assert_eq!(
+                    flags & FLAG_TINTED != 0,
+                    tinted,
+                    "tint flag on face {face:?}"
+                );
+            }
         }
     }
 
@@ -518,8 +555,8 @@ mod tests {
             BlockRenderInfo::uniform(
                 BlockRenderLayer::Cutout,
                 TILE_OAK_LEAVES,
-                [255, 255, 255],
-                false,
+                LEAVES_TINT_RGB,
+                true,
                 0
             )
         );
@@ -528,8 +565,8 @@ mod tests {
             BlockRenderInfo::uniform(
                 BlockRenderLayer::Translucent,
                 TILE_WATER,
-                [255, 255, 255],
-                false,
+                WATER_TINT_RGB,
+                true,
                 0
             )
         );
@@ -546,9 +583,10 @@ mod tests {
                     TILE_GRASS_SIDE,
                     TILE_GRASS_SIDE,
                 ],
-                tint_rgb: [255, 255, 255],
-                tinted: false,
+                tint_rgb: GRASS_TINT_RGB,
+                tinted: true,
                 emissive_light: 0,
+                tint_face_mask: 1u8 << (Face::Up as u8),
             }
         );
         assert_eq!(grass.texture_layer_for_face(Face::Down), TILE_DIRT);

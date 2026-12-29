@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bol_mesh::mesher::{BlockRenderInfo, BlockRenderLayer, MeshBuffer, SubChunkMesh};
-use bol_mesh::vertex::{Face, PackedChunkVertex};
+use bol_mesh::vertex::{FLAG_TINTED, Face, PackedChunkVertex};
 use bol_render::atlas::{TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, TILE_SAND, TILE_STONE};
 use bol_render::renderer::{CapturedFrame, Renderer};
 use glam::Vec3;
@@ -34,6 +34,10 @@ const GRASS_TOP_GREEN: [u8; 4] = [40, 200, 40, 255];
 const DIRT_BROWN: [u8; 4] = [160, 90, 40, 255];
 const GRASS_SIDE_TOP: [u8; 4] = [40, 200, 40, 255];
 const GRASS_SIDE_BOTTOM: [u8; 4] = [160, 90, 40, 255];
+/// Clean-room grass-top biome tint (mirrors `demo_scene::GRASS_TINT_RGB`).
+const GRASS_TINT_RGB: [u8; 3] = [124, 189, 107];
+const PACK_WHITE: [u8; 4] = [255, 255, 255, 255];
+const PACK_RED: [u8; 4] = [255, 0, 0, 255];
 
 fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
@@ -191,6 +195,39 @@ fn solid_chunk(tile: u16) -> SubChunkMesh {
     }
 }
 
+/// Packs one `4..=12` axis-aligned face quad, mirroring the mesher's corner
+/// order, AO, and light flags for the tint proof.
+fn face_quad(face: Face, tile: u16, tint_rgb: [u8; 3], tinted: bool) -> Vec<PackedChunkVertex> {
+    let corners: [[u8; 3]; 4] = match face {
+        Face::Up => [[4, 12, 4], [4, 12, 12], [12, 12, 12], [12, 12, 4]],
+        Face::South => [[4, 4, 12], [12, 4, 12], [12, 12, 12], [4, 12, 12]],
+        _ => unreachable!("tint proof renders only top and south faces"),
+    };
+    let mut flags = 0u16;
+    if tinted {
+        flags |= FLAG_TINTED;
+    }
+    corners
+        .into_iter()
+        .enumerate()
+        .map(|(corner, [x, y, z])| {
+            PackedChunkVertex::pack(
+                x,
+                y,
+                z,
+                face,
+                3,
+                corner as u8,
+                15,
+                15,
+                tile,
+                flags,
+                tint_rgb,
+            )
+        })
+        .collect()
+}
+
 fn pixel_at(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * frame.width + x) * 4) as usize;
     [
@@ -236,6 +273,19 @@ fn is_grass_side_top_green(px: [u8; 4]) -> bool {
 
 fn is_grass_side_bottom_brown(px: [u8; 4]) -> bool {
     is_dirt_brown(px)
+}
+
+/// White tile multiplied by the green grass tint: green dominates red, red
+/// dominates blue, and the pixel is neither white (untinted) nor red.
+fn is_tinted_grass_green(px: [u8; 4]) -> bool {
+    let r = i32::from(px[0]);
+    let g = i32::from(px[1]);
+    let b = i32::from(px[2]);
+    g > r + 20 && r > b + 10 && g > 90 && px[3] == 255
+}
+
+fn is_pure_red(px: [u8; 4]) -> bool {
+    px[0] >= 180 && px[1] <= 80 && px[2] <= 80 && px[3] == 255
 }
 
 struct Harness {
@@ -431,6 +481,7 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
+        tint_face_mask: BlockRenderInfo::ALL_FACES_TINT_MASK,
     };
     // Side face uses slot 11; its PNG's top rows are green and bottom rows
     // brown, and the rendered quad must be upright (green above brown).
@@ -471,6 +522,97 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
             "grass {label} face must sample its per-face pack PNG, got {px:?}"
         );
     }
+
+    // Per-face biome tint (adapted from PR #35): a synthetic pack supplies a
+    // white grass-top tile (slot 4) and a solid red side tile (slot 11). A
+    // mesh with a tinted top quad and an untinted south quad must render the
+    // white top multiplied by the green biome tint from above, and the red
+    // side tile untinted from the horizon, without re-uploading between views.
+    let tint_pack = TempPack::new();
+    tint_pack.write(
+        "textures/terrain_texture.json",
+        br#"{"texture_data":{
+            "grass_top":{"textures":"textures/blocks/grass_top"},
+            "grass_side":{"textures":"textures/blocks/grass_side"}
+        }}"#,
+    );
+    tint_pack.write(
+        "textures/blocks/grass_top.png",
+        &encode_solid_rgba_png(16, 16, PACK_WHITE),
+    );
+    tint_pack.write(
+        "textures/blocks/grass_side.png",
+        &encode_solid_rgba_png(16, 16, PACK_RED),
+    );
+    let tint_atlas = bol_assets::build_pack_atlas_from_dir(&tint_pack.root)
+        .map_err(|e| format!("tint pack atlas build failed: {e}"))?;
+    assert_eq!(
+        tint_atlas.pack_blocks,
+        vec!["minecraft:grass_block", "minecraft:grass_block_side"]
+    );
+    assert_eq!(tint_atlas.fallback_tile_count(), 9);
+    assert_eq!(
+        tint_atlas.tile_pixel(TILE_GRASS_BLOCK, 0, 0),
+        Some(PACK_WHITE)
+    );
+    assert_eq!(tint_atlas.tile_pixel(TILE_GRASS_SIDE, 0, 0), Some(PACK_RED));
+    renderer
+        .upload_terrain_atlas(tint_atlas.width, tint_atlas.height, &tint_atlas.rgba)
+        .map_err(|e| format!("tint atlas upload failed: {e}"))?;
+
+    let tint_mesh = SubChunkMesh {
+        opaque: MeshBuffer {
+            vertices: face_quad(Face::Up, TILE_GRASS_BLOCK, GRASS_TINT_RGB, true)
+                .into_iter()
+                .chain(face_quad(
+                    Face::South,
+                    TILE_GRASS_SIDE,
+                    [255, 255, 255],
+                    false,
+                ))
+                .collect(),
+            indices: vec![0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4],
+        },
+        ..SubChunkMesh::default()
+    };
+    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &tint_mesh);
+
+    // Straight down: the +Y face samples the white tile x green biome tint.
+    let mut camera = *renderer.camera();
+    camera.position = Vec3::new(8.0, 24.0, 8.0);
+    camera.yaw = 0.0;
+    camera.pitch = -std::f32::consts::FRAC_PI_2;
+    renderer.update_camera(&camera);
+    let top_frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("tint top capture failed: {e}"))?;
+    let top_px = center_pixel(&top_frame);
+    assert!(
+        is_tinted_grass_green(top_px),
+        "top face must render the white tile multiplied by the green biome tint, got {top_px:?}"
+    );
+    assert!(
+        !is_pure_red(top_px),
+        "top face must not sample the grass-side tile, got {top_px:?}"
+    );
+
+    // Horizon view: the south face samples the red side tile untinted.
+    camera.position = Vec3::new(8.0, 8.0, 24.0);
+    camera.yaw = 0.0;
+    camera.pitch = 0.0;
+    renderer.update_camera(&camera);
+    let side_frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("tint side capture failed: {e}"))?;
+    let side_px = center_pixel(&side_frame);
+    assert!(
+        is_pure_red(side_px),
+        "side face must render the untinted red grass-side tile, got {side_px:?}"
+    );
+    assert!(
+        !is_tinted_grass_green(side_px),
+        "side face must not carry the grass top tint, got {side_px:?}"
+    );
 
     Ok(())
 }

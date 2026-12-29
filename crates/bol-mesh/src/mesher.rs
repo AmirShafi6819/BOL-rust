@@ -31,13 +31,22 @@ pub struct BlockRenderInfo {
     pub face_texture_layers: [u16; 6],
     /// Biome RGB tint (use `[255, 255, 255]` when untinted).
     pub tint_rgb: [u8; 3],
-    /// Whether biome tint applies.
+    /// Whether biome tint applies (master switch for [`Self::tint_face_mask`]).
     pub tinted: bool,
     /// Local emitted block light (`0..=15`).
     pub emissive_light: u8,
+    /// Bitmask of faces that receive [`Self::tint_rgb`] when [`Self::tinted`]
+    /// is true; bit `1 << (Face as u8)`. Use [`Self::ALL_FACES_TINT_MASK`] to
+    /// tint every face, or e.g. `1 << Face::Up as u8` to tint only the top
+    /// face (grass block). Untinted faces emit white tint RGB and no
+    /// `FLAG_TINTED` vertex flag.
+    pub tint_face_mask: u8,
 }
 
 impl BlockRenderInfo {
+    /// Bitmask selecting all six faces for [`Self::tint_face_mask`].
+    pub const ALL_FACES_TINT_MASK: u8 = 0b0011_1111;
+
     /// Convenience descriptor for air.
     pub const AIR: Self = Self {
         layer: BlockRenderLayer::Air,
@@ -45,6 +54,7 @@ impl BlockRenderInfo {
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
+        tint_face_mask: Self::ALL_FACES_TINT_MASK,
     };
 
     /// Creates a descriptor that uses `texture_layer` on all six faces.
@@ -62,6 +72,7 @@ impl BlockRenderInfo {
             tint_rgb,
             tinted,
             emissive_light,
+            tint_face_mask: Self::ALL_FACES_TINT_MASK,
         }
     }
 
@@ -230,9 +241,6 @@ pub fn mesh_subchunk(
                     continue;
                 }
                 let mut flags = 0u16;
-                if info.tinted {
-                    flags |= FLAG_TINTED;
-                }
                 if info.layer == BlockRenderLayer::Cutout {
                     flags |= FLAG_CUTOUT;
                 } else if info.layer == BlockRenderLayer::Translucent {
@@ -281,6 +289,15 @@ pub fn mesh_subchunk(
                         BlockRenderLayer::Translucent => &mut mesh.translucent,
                         BlockRenderLayer::Air => unreachable!(),
                     };
+                    let face_tinted =
+                        info.tinted && (info.tint_face_mask & (1u8 << (face as u8))) != 0;
+                    let mut face_flags = flags;
+                    let face_tint_rgb = if face_tinted {
+                        face_flags |= FLAG_TINTED;
+                        info.tint_rgb
+                    } else {
+                        [255, 255, 255]
+                    };
                     let base = bucket.vertices.len() as u32;
                     for i in 0..4 {
                         bucket.vertices.push(PackedChunkVertex::pack(
@@ -293,8 +310,8 @@ pub fn mesh_subchunk(
                             info.emissive_light,
                             15,
                             info.texture_layer_for_face(face),
-                            flags,
-                            info.tint_rgb,
+                            face_flags,
+                            face_tint_rgb,
                         ));
                     }
                     // Flip diagonal when needed to eliminate AO interpolation anisotropy.
@@ -346,6 +363,7 @@ mod tests {
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
+                tint_face_mask: BlockRenderInfo::ALL_FACES_TINT_MASK,
             },
             _ => BlockRenderInfo::AIR,
         }
@@ -491,6 +509,46 @@ mod tests {
     }
 
     #[test]
+    fn per_face_tint_mask_controls_flags_and_tint_rgb() {
+        // One grass-like block: only the top face carries the biome tint;
+        // the sides and bottom emit white tint RGB with `FLAG_TINTED` clear.
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(4, 4, 4)] = 1;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
+            indices: idx,
+        };
+        let mesh = mesh_subchunk(
+            &storage,
+            SubChunkNeighbors::default(),
+            |entry| match entry {
+                PaletteEntry::Runtime(1) => BlockRenderInfo {
+                    layer: BlockRenderLayer::Opaque,
+                    face_texture_layers: [3, 4, 11, 11, 11, 11],
+                    tint_rgb: [124, 189, 107],
+                    tinted: true,
+                    emissive_light: 0,
+                    tint_face_mask: 1u8 << (Face::Up as u8),
+                },
+                _ => BlockRenderInfo::AIR,
+            },
+        );
+        assert_eq!(mesh.quad_count(), 6);
+        for vertex in &mesh.opaque.vertices {
+            let flags = (vertex.word1 >> 16) as u16;
+            if vertex.face() == Face::Up {
+                assert_eq!(vertex.tint_rgb(), [124, 189, 107]);
+                assert_eq!(flags & FLAG_TINTED, FLAG_TINTED);
+            } else {
+                assert_eq!(vertex.tint_rgb(), [255, 255, 255]);
+                assert_eq!(flags & FLAG_TINTED, 0);
+            }
+        }
+    }
+
+    #[test]
     fn translucent_face_culling_compares_touching_face_layers() {
         // Runtime(4) is translucent with Down=2, Up=3, sides=2.
         let resolver = |entry: &PaletteEntry| match entry {
@@ -500,6 +558,7 @@ mod tests {
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
+                tint_face_mask: BlockRenderInfo::ALL_FACES_TINT_MASK,
             },
             _ => BlockRenderInfo::AIR,
         };
