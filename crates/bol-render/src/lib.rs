@@ -10,6 +10,9 @@
 //! exposes it, so the same policy stays correct on a host where Vulkan *is*
 //! the hardware path.
 
+pub mod device;
+pub mod offscreen;
+
 /// A graphics backend/API that `wgpu` can use to talk to a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Backend {
