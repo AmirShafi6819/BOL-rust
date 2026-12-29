@@ -23,6 +23,14 @@
     "bol-world": {
       "layer": 2,
       "allowed_deps": ["bol-core", "bol-codec", "bol-nbt"]
+    },
+    "bol-protocol": {
+      "layer": 1,
+      "allowed_deps": ["bol-codec"]
+    },
+    "bol-auth": {
+      "layer": 1,
+      "allowed_deps": ["bol-core"]
     }
   }
 }

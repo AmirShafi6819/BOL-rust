@@ -1,0 +1,19 @@
+[package]
+name = "bol-protocol"
+description = "Bedrock Edition 1.21.50/1.21.51 (protocol 766) raw DEFLATE framing, AES-256-CTR transport encryption, and verified handshake/login packets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-codec = { path = "../bol-codec" }
+flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
+aes = "0.9"
+ctr = "0.10"
+sha2 = "0.11"
+zeroize = "1"
+
+[lints]
+workspace = true
