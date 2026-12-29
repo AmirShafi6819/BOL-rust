@@ -4,6 +4,8 @@
 //! - `Data3D` heightmap (`256 x i16 LE`) header parsing
 
 pub mod keys;
+#[cfg(feature = "leveldb-storage")]
+pub mod storage;
 pub mod subchunk;
 
 pub use keys::{

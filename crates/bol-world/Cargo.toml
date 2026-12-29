@@ -11,13 +11,14 @@ repository.workspace = true
 bol-core = { path = "../bol-core" }
 bol-codec = { path = "../bol-codec" }
 bol-nbt = { path = "../bol-nbt" }
-leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb", optional = true }
+leveldb = { git = "https://github.com/bedrock-crustaceans/leveldb", optional = true, features = ["zlib"] }
+leveldb-files = { git = "https://github.com/bedrock-crustaceans/leveldb", optional = true }
 
 [features]
 # Gated: pulls in the bedrock-crustaceans/leveldb sans-I/O engine for persistence (IMPL-005).
 # Disabled by default so plain `cargo build`/`check`/`test` stay fast on the low-RAM dev host;
 # enable explicitly to work on the storage adapter.
-leveldb-storage = ["dep:leveldb"]
+leveldb-storage = ["dep:leveldb", "dep:leveldb-files"]
 
 [lints]
 workspace = true
