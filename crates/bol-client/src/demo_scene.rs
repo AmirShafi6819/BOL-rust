@@ -1,14 +1,17 @@
-//! Clean-room demo scene for the client loop (`IMPL-014`).
+//! Clean-room demo scene for the client loop (`IMPL-014`, extended for
+//! material passes in `IMPL-015`).
 //!
 //! Builds one real `16x16x16` [`PalettedStorage`] subchunk from
 //! [`bol_world`], resolves its runtime block IDs to [`BlockRenderInfo`] using
 //! the clean-room fallback atlas tile indices from [`bol_render::atlas`], and
 //! meshes it with [`bol_mesh::mesher::mesh_subchunk`] (neighbor face culling
-//! and per-vertex AO). No proprietary assets or hand-authored quads are
-//! involved.
+//! and per-vertex AO). The scene contains opaque terrain, an alpha-cutout oak
+//! leaf canopy (`BlockRenderLayer::Cutout`) and a translucent water pond
+//! (`BlockRenderLayer::Translucent`), so all three material passes are
+//! exercised. No proprietary assets or hand-authored quads are involved.
 
 use bol_mesh::mesher::{
-    BlockRenderInfo, BlockRenderLayer, MeshBuffer, SubChunkNeighbors, mesh_subchunk,
+    BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
 };
 use bol_render::atlas::tile_index_for_block;
 use bol_world::subchunk::{PaletteEntry, PalettedStorage};
@@ -20,16 +23,20 @@ const BLOCK_DIRT: u16 = 3;
 const BLOCK_GRASS: u16 = 4;
 const BLOCK_OAK_PLANKS: u16 = 5;
 const BLOCK_SAND: u16 = 6;
-const PALETTE_LEN: u16 = 7;
+const BLOCK_OAK_LEAVES: u16 = 7;
+const BLOCK_WATER: u16 = 8;
+const PALETTE_LEN: u16 = 9;
 
 const BLOCK_COUNT: usize = 16;
 
 /// Builds the deterministic `16x16x16` demo subchunk.
 ///
 /// Layout: bedrock floor at `y = 0`, stone at `y = 1..=3`, dirt at `y = 4`,
-/// grass at `y = 5` (with a `4x4` sand patch in the `+X/+Z` corner), and a
-/// `2x2x5` oak-plank pillar at `x/z = 6..=7`, `y = 6..=10`. Runtime palette IDs
-/// are `0 = air`, then the block constants above in declaration order.
+/// grass at `y = 5` (with a `4x4` sand patch in the `+X/+Z` corner), a `2x2x5`
+/// oak-plank pillar at `x/z = 6..=7`, `y = 6..=10`, an alpha-cutout oak-leaf
+/// canopy at `x/z = 5..=8`, `y = 11..=13`, and a translucent `4x4` water pond
+/// at `x/z = 2..=5`, `y = 6`. Runtime palette IDs are `0 = air`, then the
+/// block constants above in declaration order.
 #[must_use]
 pub fn build_demo_storage() -> PalettedStorage {
     let mut indices = vec![0u16; SUBCHUNK_VOLUME];
@@ -61,13 +68,29 @@ pub fn build_demo_storage() -> PalettedStorage {
         }
     }
 
+    // Alpha-cutout leaf canopy on top of the pillar.
+    for y in 11..=13 {
+        for x in 5..=8 {
+            for z in 5..=8 {
+                set(x, y, z, BLOCK_OAK_LEAVES);
+            }
+        }
+    }
+
+    // Translucent water pond resting on the grass surface.
+    for x in 2..=5 {
+        for z in 2..=5 {
+            set(x, 6, z, BLOCK_WATER);
+        }
+    }
+
     let palette = (0..PALETTE_LEN)
         .map(|id| PaletteEntry::Runtime(i32::from(id)))
         .collect();
     PalettedStorage {
         is_runtime: true,
-        // 7 palette entries fit in 3 bits (`VALID_BPB` includes 3).
-        bits_per_block: 3,
+        // 9 palette entries need 4 bits (`VALID_BPB` includes 4).
+        bits_per_block: 4,
         palette,
         indices,
     }
@@ -75,25 +98,29 @@ pub fn build_demo_storage() -> PalettedStorage {
 
 /// Resolves a demo palette entry to its render descriptor.
 ///
-/// Known runtime IDs map to opaque blocks textured with
-/// [`bol_render::atlas::tile_index_for_block`]; air, unknown runtime IDs, and
-/// persistent (NBT) entries are treated as [`BlockRenderInfo::AIR`].
+/// Known runtime IDs map to their material layer and are textured with
+/// [`bol_render::atlas::tile_index_for_block`]: terrain is
+/// [`BlockRenderLayer::Opaque`], oak leaves are [`BlockRenderLayer::Cutout`],
+/// and water is [`BlockRenderLayer::Translucent`]. Air, unknown runtime IDs,
+/// and persistent (NBT) entries are treated as [`BlockRenderInfo::AIR`].
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
-    let block_id = match entry {
+    let (block_id, layer) = match entry {
         PaletteEntry::Runtime(id) => match u16::try_from(*id) {
-            Ok(BLOCK_BEDROCK) => "minecraft:bedrock",
-            Ok(BLOCK_STONE) => "minecraft:stone",
-            Ok(BLOCK_DIRT) => "minecraft:dirt",
-            Ok(BLOCK_GRASS) => "minecraft:grass_block",
-            Ok(BLOCK_OAK_PLANKS) => "minecraft:oak_planks",
-            Ok(BLOCK_SAND) => "minecraft:sand",
+            Ok(BLOCK_BEDROCK) => ("minecraft:bedrock", BlockRenderLayer::Opaque),
+            Ok(BLOCK_STONE) => ("minecraft:stone", BlockRenderLayer::Opaque),
+            Ok(BLOCK_DIRT) => ("minecraft:dirt", BlockRenderLayer::Opaque),
+            Ok(BLOCK_GRASS) => ("minecraft:grass_block", BlockRenderLayer::Opaque),
+            Ok(BLOCK_OAK_PLANKS) => ("minecraft:oak_planks", BlockRenderLayer::Opaque),
+            Ok(BLOCK_SAND) => ("minecraft:sand", BlockRenderLayer::Opaque),
+            Ok(BLOCK_OAK_LEAVES) => ("minecraft:oak_leaves", BlockRenderLayer::Cutout),
+            Ok(BLOCK_WATER) => ("minecraft:water", BlockRenderLayer::Translucent),
             _ => return BlockRenderInfo::AIR,
         },
         PaletteEntry::Persistent(_) => return BlockRenderInfo::AIR,
     };
     BlockRenderInfo {
-        layer: BlockRenderLayer::Opaque,
+        layer,
         texture_layer: tile_index_for_block(block_id),
         tint_rgb: [255, 255, 255],
         tinted: false,
@@ -101,27 +128,25 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     }
 }
 
-/// Builds the demo subchunk and returns its non-empty render-pass mesh
-/// buffers (ready for [`bol_render::renderer::Renderer::upload_chunk_meshes`]).
+/// Builds the demo subchunk and returns its per-material-pass meshes
+/// (opaque terrain, cutout leaf canopy, translucent water pond), ready for
+/// [`bol_render::renderer::Renderer::upload_subchunk_mesh`].
 ///
 /// Neighbors are left empty (`SubChunkNeighbors::default()`), so outer faces
 /// of the subchunk are emitted.
 #[must_use]
-pub fn build_demo_meshes() -> Vec<MeshBuffer> {
+pub fn build_demo_mesh() -> SubChunkMesh {
     let storage = build_demo_storage();
-    let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve_block);
-    [mesh.opaque, mesh.cutout, mesh.translucent]
-        .into_iter()
-        .filter(|buffer| !buffer.vertices.is_empty() && !buffer.indices.is_empty())
-        .collect()
+    mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve_block)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT};
     use bol_render::atlas::{
-        MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_OAK_PLANKS, TILE_SAND,
-        TILE_STONE,
+        MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_OAK_LEAVES,
+        TILE_OAK_PLANKS, TILE_SAND, TILE_STONE, TILE_WATER,
     };
 
     const BLOCK_AIR: u16 = 0;
@@ -134,7 +159,7 @@ mod tests {
     fn demo_storage_matches_layout_and_palette() {
         let storage = build_demo_storage();
         assert!(storage.is_runtime);
-        assert_eq!(storage.bits_per_block, 3);
+        assert_eq!(storage.bits_per_block, 4);
         assert_eq!(storage.indices.len(), SUBCHUNK_VOLUME);
         assert_eq!(storage.palette.len(), usize::from(PALETTE_LEN));
         assert!(storage.indices.iter().all(|&index| index < PALETTE_LEN));
@@ -148,34 +173,63 @@ mod tests {
         assert_eq!(count_block(&storage, BLOCK_SAND), 4 * 4);
         assert_eq!(count_block(&storage, BLOCK_GRASS), 16 * 16 - 16);
         assert_eq!(count_block(&storage, BLOCK_OAK_PLANKS), 2 * 2 * 5);
+        assert_eq!(count_block(&storage, BLOCK_OAK_LEAVES), 4 * 4 * 3);
+        assert_eq!(count_block(&storage, BLOCK_WATER), 4 * 4);
+        let terrain = count_block(&storage, BLOCK_BEDROCK)
+            + count_block(&storage, BLOCK_STONE)
+            + count_block(&storage, BLOCK_DIRT)
+            + count_block(&storage, BLOCK_SAND)
+            + count_block(&storage, BLOCK_GRASS)
+            + count_block(&storage, BLOCK_OAK_PLANKS);
         assert_eq!(
             count_block(&storage, BLOCK_AIR),
-            SUBCHUNK_VOLUME - 16 * 16 * 6 - 20
+            SUBCHUNK_VOLUME - terrain - 4 * 4 * 3 - 4 * 4
         );
     }
 
     #[test]
-    fn demo_mesh_is_well_formed_and_textured_from_atlas() {
-        let meshes = build_demo_meshes();
-        assert_eq!(meshes.len(), 1, "demo scene only uses opaque blocks");
-        let mesh = &meshes[0];
-        assert!(!mesh.vertices.is_empty());
-        assert_eq!(mesh.vertices.len() % 4, 0, "quads are 4 packed vertices");
-        assert_eq!(mesh.indices.len() % 6, 0, "quads are 2 triangles");
-        assert!(mesh.indices.len() >= 6 * 100);
-        assert!(
-            mesh.indices
-                .iter()
-                .all(|&index| (index as usize) < mesh.vertices.len())
-        );
+    fn demo_mesh_is_well_formed_and_separated_by_material_pass() {
+        let mesh = build_demo_mesh();
+        for (name, buffer) in [
+            ("opaque", &mesh.opaque),
+            ("cutout", &mesh.cutout),
+            ("translucent", &mesh.translucent),
+        ] {
+            assert!(
+                !buffer.vertices.is_empty() && !buffer.indices.is_empty(),
+                "{name} bucket must not be empty"
+            );
+            assert_eq!(
+                buffer.vertices.len() % 4,
+                0,
+                "{name}: quads are 4 packed vertices"
+            );
+            assert_eq!(buffer.indices.len() % 6, 0, "{name}: quads are 2 triangles");
+            assert!(
+                buffer
+                    .indices
+                    .iter()
+                    .all(|&index| (index as usize) < buffer.vertices.len()),
+                "{name}: indices in range"
+            );
+            for vertex in &buffer.vertices {
+                let [x, y, z] = vertex.pos();
+                assert!(
+                    x <= 16 && y <= 16 && z <= 16,
+                    "{name}: packed local coords in 0..=16"
+                );
+            }
+        }
+        assert!(mesh.opaque.indices.len() >= 6 * 100);
 
         let mut layers = std::collections::BTreeSet::new();
-        for vertex in &mesh.vertices {
-            let [x, y, z] = vertex.pos();
-            assert!(
-                x <= 16 && y <= 16 && z <= 16,
-                "packed local coords in 0..=16"
-            );
+        for vertex in mesh
+            .opaque
+            .vertices
+            .iter()
+            .chain(mesh.cutout.vertices.iter())
+            .chain(mesh.translucent.vertices.iter())
+        {
             layers.insert(vertex.texture_layer());
         }
         for expected in [
@@ -185,15 +239,31 @@ mod tests {
             TILE_GRASS_BLOCK,
             TILE_OAK_PLANKS,
             TILE_SAND,
+            TILE_OAK_LEAVES,
+            TILE_WATER,
         ] {
             assert!(layers.contains(&expected), "missing tile layer {expected}");
         }
         assert!(!layers.contains(&MISSING_TILE_INDEX));
+
+        // Material-specific flags and tile layers stay in their buckets.
+        for vertex in &mesh.cutout.vertices {
+            assert_eq!(vertex.texture_layer(), TILE_OAK_LEAVES);
+            assert_ne!(((vertex.word1 >> 16) as u16) & FLAG_CUTOUT, 0);
+        }
+        for vertex in &mesh.translucent.vertices {
+            assert_eq!(vertex.texture_layer(), TILE_WATER);
+            assert_ne!(((vertex.word1 >> 16) as u16) & FLAG_TRANSLUCENT, 0);
+        }
+        for vertex in &mesh.opaque.vertices {
+            let flags = (vertex.word1 >> 16) as u16;
+            assert_eq!(flags & (FLAG_CUTOUT | FLAG_TRANSLUCENT), 0);
+        }
     }
 
     #[test]
-    fn demo_meshes_are_deterministic() {
-        assert_eq!(build_demo_meshes(), build_demo_meshes());
+    fn demo_mesh_is_deterministic() {
+        assert_eq!(build_demo_mesh(), build_demo_mesh());
     }
 
     #[test]
@@ -203,6 +273,26 @@ mod tests {
             BlockRenderInfo {
                 layer: BlockRenderLayer::Opaque,
                 texture_layer: TILE_STONE,
+                tint_rgb: [255, 255, 255],
+                tinted: false,
+                emissive_light: 0,
+            }
+        );
+        assert_eq!(
+            resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_OAK_LEAVES))),
+            BlockRenderInfo {
+                layer: BlockRenderLayer::Cutout,
+                texture_layer: TILE_OAK_LEAVES,
+                tint_rgb: [255, 255, 255],
+                tinted: false,
+                emissive_light: 0,
+            }
+        );
+        assert_eq!(
+            resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_WATER))),
+            BlockRenderInfo {
+                layer: BlockRenderLayer::Translucent,
+                texture_layer: TILE_WATER,
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,

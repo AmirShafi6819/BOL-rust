@@ -67,12 +67,20 @@ pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
         "minecraft:oak_planks" | "minecraft:pale_oak_planks" => [0xB4, 0x93, 0x5E, 0xFF],
         "minecraft:water" => [0x2C, 0x6E, 0xC8, 0xCC],
         "minecraft:sand" => [0xDB, 0xCF, 0x9E, 0xFF],
+        "minecraft:oak_leaves" => [0x4E, 0x8F, 0x31, 0xFF],
         "minecraft:bedrock" => [0x45, 0x45, 0x45, 0xFF],
         _ => return missing_texture_tile(),
     };
+    // Cutout foliage: deterministic transparent gaps (alpha 0) between opaque
+    // leaf pixels so the cutout pipeline's alpha test produces visible holes.
+    let cutout = block_id == "minecraft:oak_leaves";
     let mut pixels = Vec::with_capacity(FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE * 4);
     for y in 0..FALLBACK_TILE_SIZE {
         for x in 0..FALLBACK_TILE_SIZE {
+            if cutout && ((x * 3 + y * 5) % 11) < 3 {
+                pixels.extend_from_slice(&[base[0], base[1], base[2], 0]);
+                continue;
+            }
             // Subtle deterministic bevel/grain pattern (zero proprietary art).
             let edge = x == 0 || y == 0 || x == 15 || y == 15;
             let grain = (((x * 37) ^ (y * 17)) & 0x07) as i16 - 4;
@@ -97,5 +105,29 @@ mod tests {
         let stone = generate_fallback_tile("minecraft:stone");
         assert_eq!(stone.pixels.len(), 1024);
         assert_ne!(stone.pixel(0, 0), stone.pixel(7, 7));
+    }
+
+    #[test]
+    fn leaves_tile_has_transparent_gaps_and_opaque_pixels() {
+        let leaves = generate_fallback_tile("minecraft:oak_leaves");
+        assert_eq!(leaves.pixels.len(), 1024);
+        let mut transparent = 0usize;
+        let mut opaque = 0usize;
+        for y in 0..FALLBACK_TILE_SIZE {
+            for x in 0..FALLBACK_TILE_SIZE {
+                let px = leaves.pixel(x, y).expect("in-bounds pixel");
+                match px[3] {
+                    0 => transparent += 1,
+                    0xFF => opaque += 1,
+                    other => panic!("unexpected alpha {other} at ({x}, {y})"),
+                }
+            }
+        }
+        assert!(transparent > 0, "leaves tile must have transparent gaps");
+        assert!(opaque > 0, "leaves tile must have opaque leaf pixels");
+        assert_eq!(
+            transparent + opaque,
+            FALLBACK_TILE_SIZE * FALLBACK_TILE_SIZE
+        );
     }
 }

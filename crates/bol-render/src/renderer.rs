@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use bol_mesh::mesher::MeshBuffer;
+use bol_mesh::mesher::{MeshBuffer, SubChunkMesh};
 use wgpu::util::DeviceExt;
 use wgpu::{
     Color, CompositeAlphaMode, Device, Instance, PresentMode, Queue, Surface, SurfaceConfiguration,
@@ -26,7 +26,7 @@ use crate::atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TILE_SIZE, fallback_atlas_rgba};
 use crate::camera::{Camera, CameraUniform};
 use crate::device::request_device;
 use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
-use crate::pipeline::{BlitPipeline, ChunkPipeline, PipelineError};
+use crate::pipeline::{BlitPipeline, ChunkPipeline, MaterialPass, PipelineError};
 use crate::texture::{
     GpuTexture, TextureUploadError, create_color_target, create_depth_texture, upload_rgba8,
 };
@@ -105,6 +105,15 @@ impl std::fmt::Display for RendererError {
 
 impl std::error::Error for RendererError {}
 
+/// Array index of a [`MaterialPass`] in the renderer's per-pass mesh buckets.
+const fn pass_index(pass: MaterialPass) -> usize {
+    match pass {
+        MaterialPass::Opaque => 0,
+        MaterialPass::Cutout => 1,
+        MaterialPass::Translucent => 2,
+    }
+}
+
 /// Bytes per row for a `width`-pixel RGBA8 texture copy, padded up to
 /// `wgpu`'s required [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`] (256 bytes).
 fn padded_bytes_per_row(width: u32) -> u32 {
@@ -180,7 +189,9 @@ pub struct Renderer {
     // Kept alive alongside the bind group that references it.
     terrain_texture: GpuTexture,
     texture_bind_group: wgpu::BindGroup,
-    meshes: Vec<GpuMesh>,
+    /// Uploaded GPU meshes bucketed by [`MaterialPass`] (opaque, cutout,
+    /// translucent), drawn in [`MaterialPass::ALL`] order each frame.
+    meshes: [Vec<GpuMesh>; 3],
 }
 
 impl Renderer {
@@ -337,7 +348,7 @@ impl Renderer {
             camera_bind_group,
             terrain_texture,
             texture_bind_group,
-            meshes: Vec::new(),
+            meshes: [Vec::new(), Vec::new(), Vec::new()],
         })
     }
 
@@ -391,10 +402,41 @@ impl Renderer {
     }
 
     /// Number of non-empty chunk meshes currently uploaded and drawn each
-    /// frame.
+    /// frame across all material passes.
     #[must_use]
     pub fn mesh_count(&self) -> usize {
-        self.meshes.len()
+        self.meshes.iter().map(Vec::len).sum()
+    }
+
+    /// Number of uploaded GPU meshes in one [`MaterialPass`] bucket.
+    #[must_use]
+    pub fn mesh_count_for_pass(&self, pass: MaterialPass) -> usize {
+        self.meshes[pass_index(pass)].len()
+    }
+
+    fn clear_meshes(&mut self) {
+        for bucket in &mut self.meshes {
+            bucket.clear();
+        }
+    }
+
+    /// Uploads one non-empty [`MeshBuffer`] into `pass`'s bucket; empty
+    /// buffers are skipped and return `false`.
+    fn upload_pass_buffer(
+        &mut self,
+        pass: MaterialPass,
+        index: usize,
+        buffer: &MeshBuffer,
+    ) -> bool {
+        let Some(gpu_mesh) = upload_mesh_buffer(
+            &self.device,
+            &format!("bol-render {} chunk mesh {index}", pass.name()),
+            buffer,
+        ) else {
+            return false;
+        };
+        self.meshes[pass_index(pass)].push(gpu_mesh);
+        true
     }
 
     /// Current terrain atlas dimensions `(width, height)` in texels.
@@ -447,22 +489,48 @@ impl Renderer {
     }
 
     /// Replaces all uploaded chunk meshes with the non-empty entries of
-    /// `meshes` and returns how many GPU meshes are now bound for drawing.
+    /// `meshes` in the [`MaterialPass::Opaque`] bucket and returns how many
+    /// GPU meshes are now bound for drawing.
+    ///
+    /// This is the opaque-only compatibility entry point; use
+    /// [`Renderer::upload_subchunk_mesh`] or
+    /// [`Renderer::upload_subchunk_meshes`] when geometry is separated into
+    /// the opaque/cutout/translucent buckets produced by `bol-mesh`.
     ///
     /// Empty [`MeshBuffer`]s are skipped (matching [`upload_mesh_buffer`]'s
     /// contract) so they do not become undrawable zero-sized GPU buffers.
     pub fn upload_chunk_meshes(&mut self, meshes: &[MeshBuffer]) -> usize {
-        self.meshes.clear();
+        self.clear_meshes();
         for (index, buffer) in meshes.iter().enumerate() {
-            if let Some(gpu_mesh) = upload_mesh_buffer(
-                &self.device,
-                &format!("bol-render chunk mesh {index}"),
-                buffer,
-            ) {
-                self.meshes.push(gpu_mesh);
-            }
+            self.upload_pass_buffer(MaterialPass::Opaque, index, buffer);
         }
-        self.meshes.len()
+        self.mesh_count()
+    }
+
+    /// Replaces all uploaded chunk meshes with the non-empty buckets of one
+    /// [`SubChunkMesh`] and returns the total number of GPU meshes uploaded.
+    ///
+    /// Each non-empty bucket is drawn with its matching [`MaterialPass`]
+    /// pipeline in [`MaterialPass::ALL`] order: opaque, then cutout
+    /// (alpha-tested), then translucent (alpha-blended, no depth write).
+    pub fn upload_subchunk_mesh(&mut self, mesh: &SubChunkMesh) -> usize {
+        self.upload_subchunk_meshes(std::slice::from_ref(mesh))
+    }
+
+    /// Replaces all uploaded chunk meshes with the non-empty bucket entries
+    /// of every [`SubChunkMesh`] in `meshes` and returns the total number of
+    /// GPU meshes uploaded.
+    ///
+    /// Draw order is always opaque -> cutout -> translucent across all
+    /// uploaded subchunks, regardless of the order of `meshes`.
+    pub fn upload_subchunk_meshes(&mut self, meshes: &[SubChunkMesh]) -> usize {
+        self.clear_meshes();
+        for (index, subchunk) in meshes.iter().enumerate() {
+            self.upload_pass_buffer(MaterialPass::Opaque, index, &subchunk.opaque);
+            self.upload_pass_buffer(MaterialPass::Cutout, index, &subchunk.cutout);
+            self.upload_pass_buffer(MaterialPass::Translucent, index, &subchunk.translucent);
+        }
+        self.mesh_count()
     }
 
     /// Handles a surface size change: reconfigures the surface, recreates the
@@ -571,13 +639,21 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline.pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.texture_bind_group, &[]);
-            for mesh in &self.meshes {
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            if self.mesh_count() > 0 {
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_bind_group(1, &self.texture_bind_group, &[]);
+            }
+            for material in MaterialPass::ALL {
+                let bucket = &self.meshes[pass_index(material)];
+                if bucket.is_empty() {
+                    continue;
+                }
+                pass.set_pipeline(self.pipeline.pipeline_for(material));
+                for mesh in bucket {
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
             }
         }
 

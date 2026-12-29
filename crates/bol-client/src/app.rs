@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bol_render::AdapterSummary;
+use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{Renderer, RendererError};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -346,15 +347,18 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
-        let meshes = demo_scene::build_demo_meshes();
-        let mesh_count = renderer.upload_chunk_meshes(&meshes);
+        let mesh = demo_scene::build_demo_mesh();
+        let mesh_count = renderer.upload_subchunk_mesh(&mesh);
+        let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
+        let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
+        let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);
         let adapter_name = renderer.adapter_name().to_string();
         let adapter_summary = renderer.adapter_summary();
         println!(
             "bol-client: adapter=\"{adapter_name}\" summary={adapter_summary:?} \
-             atlas={:?} meshes={mesh_count} ({} demo subchunk buffer(s))",
+             atlas={:?} meshes={mesh_count} (demo subchunk pass buffers: \
+             opaque={opaque_meshes} cutout={cutout_meshes} translucent={translucent_meshes})",
             renderer.terrain_atlas_dimensions(),
-            meshes.len(),
         );
 
         self.window = Some(window.clone());
