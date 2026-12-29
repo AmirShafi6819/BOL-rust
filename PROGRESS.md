@@ -1,0 +1,68 @@
+# BOL-rust Progress Log
+
+## 2026-12-29 — Takeover Audit Complete
+
+- Read-only takeover audit completed and delivered to project owner (Git state, architecture, crate-by-crate status, CI/test results, open risks, doc/code discrepancies, recommended next task, migration plan).
+- Verified: `cargo fmt --check` clean, `cargo clippy --workspace --all-targets -D warnings` clean, `cargo test --workspace` 63/63 passing across 12 crates.
+- Verified: local `main` was stale vs `origin/main`; fetched and reconciled. All 4 wave branches confirmed merged into `origin/main` (`fb95a5d`).
+- Owner approved continuing the project (re-affirmed full master directive: autonomous multi-agent engineering, recursive system discovery, evidence-driven research, anti-fake-implementation rules, Git discipline).
+
+## Current State
+
+- 12 workspace crates implemented and tested: bol-core, bol-codec, bol-nbt, bol-raknet, bol-protocol, bol-auth, bol-world, bol-physics, bol-assets, bol-mesh, bol-session, bol-text, bol-cli.
+- Not yet started: bol-game, bol-render, bol-audio, bol-ui, bol-client.
+- Biggest gap identified: protocol test suite validates internal roundtrips only, not external interoperability against a golden/reference source (gophertunnel / pmmp / official changelog).
+
+## Next Task (In Progress)
+
+**Close UNK-004 remainder**: validate `StartGame` (0x0B), `PlayerAuthInput` (0x90), `CorrectPlayerMovePrediction` (0xA1) field layouts in `crates/bol-protocol/src/packets.rs` and `crates/bol-protocol/src/input.rs` against an external pinned reference (gophertunnel commit `e181313e71` / pmmp/BedrockProtocol v766 schema), not just internal roundtrip tests.
+
+Status: RESEARCHING — gathering reference schema details before touching any code.
+
+### Finding (2026-12-29): live references do not match protocol 766
+
+- Fetched `gophertunnel` `master` branch `StartGame`/`PlayerAuthInput` packet source and the live Mojang bedrock-protocol-docs page for `PlayerAuthInputPacket`.
+- **Both reflect the CURRENT live protocol (observed protocol ids 2193-2272), not protocol 766 (Bedrock 1.21.50/1.21.51).** gophertunnel's README confirms it tracks only the latest Minecraft release on `master`; field counts, enum values, and even the packet's field count (19 fields vs our target's handful) differ massively from 766.
+- Using these live sources directly to "correct" `bol-protocol` would inject wrong, newer-protocol behavior into a 766 client — this would violate the anti-fake-implementation / evidence-quality rules.
+- Need a `gophertunnel` commit/tag pinned to when it supported 1.21.50 (protocol 766), or an archived `pmmp/BedrockProtocol` release for 766, before any golden-vector comparison can be trusted. Initial search did not surface the exact tag.
+
+## UNK-004 Golden-Vector Verification — RESULT (2026-12-29)
+
+**Found and verified a protocol-766-pinned reference**: `pmmp/BedrockProtocol` tag `35.0.3+bedrock-1.21.50` (https://github.com/pmmp/BedrockProtocol/releases/tag/35.0.3%2Bbedrock-1.21.50). Confirmed NOT by tag name alone but by reading `src/ProtocolInfo.php` at that tag, which self-declares `CURRENT_PROTOCOL = 766` and `MINECRAFT_VERSION = 'v1.21.50'` — an in-source, verifiable match to our target, not an assumption.
+
+Cross-checked field-by-field against `crates/bol-protocol/src/input.rs` and `crates/bol-protocol/src/post_login.rs`:
+
+- **`StartGame` (`0x0B`) leading fields** — `src/StartGamePacket.php` decodePayload order: actorUniqueId, actorRuntimeId, playerGamemode, playerPosition, pitch, yaw. **Exact match** to `StartGamePrefix::decode`.
+- **`PlayerAuthInput` (`0x90`) full field layout** — `src/PlayerAuthInputPacket.php` decodePayload order: pitch, yaw, position, moveVecX, moveVecZ, headYaw, inputFlags(65-bit), inputMode, playMode, interactionMode, interactRotation, tick, delta, [conditional payloads], analogMoveVecX, analogMoveVecZ, cameraOrientation, rawMove. **Exact match** to `PlayerAuthInput::encode`/`decode`, including the 65-bit flag width and the trailing analogue/camera/raw-move ordering.
+- **`PlayerAuthInput` bit-flag indices** — `src/types/PlayerAuthInputFlags.php` gives the full named bit table for protocol 766 (ASCEND=0 .. SNEAK_CURRENT_RAW=63). Checked every bit our code uses: JUMPING=6, SNEAKING=8, UP=10, DOWN=11, LEFT=12, RIGHT=13, SPRINTING=20, START_SPRINTING=25, STOP_SPRINTING=26, START_SNEAKING=27, STOP_SNEAKING=28, START_JUMPING=31, PERFORM_ITEM_INTERACTION=34, PERFORM_BLOCK_ACTIONS=35, PERFORM_ITEM_STACK_REQUEST=36, (IN_)CLIENT_PREDICTED_VEHICLE=45, BLOCK_BREAKING_DELAY_ENABLED=48, HORIZONTAL_COLLISION=49, VERTICAL_COLLISION=50. **Every single bit index matches exactly.**
+- **`CorrectPlayerMovePrediction` (`0xA1`) full field layout** — `src/CorrectPlayerMovePredictionPacket.php` decodePayload order: predictionType(byte), position(Vec3), delta(Vec3), [if VEHICLE: vehicleRotation(2xfloat), optional vehicleAngularVelocity], onGround(bool), tick(VarULong). **Exact match** to `CorrectPlayerMovePrediction::encode`/`decode` in `post_login.rs`, including the optional-vehicle-angular-velocity bool-prefix encoding.
+
+**Conclusion: zero discrepancies found.** `bol-protocol`'s encode/decode logic for all three packets is byte-for-byte consistent with an independently-sourced, protocol-766-verified reference implementation — this is real external validation, not just internal roundtrip self-consistency. `docs/research/open-unknowns.md` UNK-004 updated to "MOSTLY RESOLVED" with this evidence and exact source files cited.
+
+**What was searched and why alternatives were rejected:**
+- `gophertunnel` `master` branch and the live Mojang bedrock-protocol-docs site were both rejected as references because they track the CURRENT live protocol (observed IDs 2193–2272), not 766 — confirmed via gophertunnel's own README ("supports only one version at a time, generally the latest") and the live docs changelog showing dozens of enum-value shifts across that range.
+- Searched for a historical `gophertunnel` tag/commit pinned to 1.21.50/766 specifically (web searches for version tags, release notes) — did not find one with certainty in the time spent; did not use any unpinned/unverified gophertunnel source as a result.
+- `pmmp/BedrockProtocol`'s GitHub Releases page was the source that worked: paged through release history, found `35.0.3+bedrock-1.21.50` by name, then verified it in-source via `ProtocolInfo.php` rather than trusting the tag name alone.
+
+**`ResourcePacksInfo` (`0x06`) follow-up check (same session, continued):**
+
+- `src/ResourcePacksInfoPacket.php` (same pinned tag) decodePayload order: mustAccept, hasAddons, hasScripts, worldTemplateId(UUID), worldTemplateVersion(string), resourcePackCount(LShort/u16 LE), then per-entry `ResourcePackInfoEntry::read`. **Exact match** to `ResourcePacksInfo::decode` in `post_login.rs` (`texture_pack_required`, `has_addons`, `has_scripts`, `world_template_uuid`, `world_template_version`, `u16` count).
+- `src/types/resourcepacks/ResourcePackInfoEntry.php::read` order: packId(UUID), version(string), sizeBytes(LLong/u64), encryptionKey(string), subPackName(string), contentId(string), hasScripts(bool), isAddonPack(bool), isRtxCapable(bool), cdnUrl(string). **Exact match** to our `TexturePackInfo` struct field order (`uuid`, `version`, `size`, `content_key`, `sub_pack_name`, `content_identity`, `has_scripts`, `addon_pack`, `rtx_enabled`, `download_url`).
+- **Zero discrepancies.** `docs/research/open-unknowns.md` UNK-004 updated again to include this packet.
+
+**Still open / not fabricated:**
+- No second independent reference (e.g. a confirmed historical gophertunnel tag) was cross-checked against pmmp for these four packets — only one verified reference was used. If the user wants a second source for cross-validation, that remains to be found.
+- The full `StartGame` registry tables (block palette, item table, level settings sub-struct, game rules, experiments, etc. — beyond the 6 leading fields already verified) were not cross-checked this pass.
+- No claim of full interoperability with a live BDS 1.21.50/1.21.51 server is made — this is static source-level schema verification, not a live packet capture.
+
+## Second-Reference Cross-Validation Attempt (2026-12-29)
+
+Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21.50) to independently cross-check against the verified `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` findings above. The upstream `Sandertv/gophertunnel` repo does not publish a version-to-tag mapping table; a community fork (`WhiteGrouse/gophertunnel`) does publish one, but it only covers up to Minecraft `1.18.0` and does not list `1.21.50`. No version-pinned `gophertunnel` tag for 1.21.50/766 was found with confidence in the time spent.
+
+**Conclusion: only one independently-verified reference (`pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`) was used for UNK-004.** It is a strong reference (in-source protocol/version self-declaration, not just a tag name), but per the user's requirement to flag disagreement or lack of a second source rather than fabricate one, this is recorded honestly as a single-source verification. Not treated as a blocker — moving on to implementation-track tasks per standing instructions.
+
+## Next: IMPL-005 (World & Storage — LevelDB persistence) research starting now.
+
+## Blockers
+
+- None currently. No destructive operations performed. Files modified this session: this progress log, `docs/research/open-unknowns.md` (UNK-004 status updates, with evidence).
