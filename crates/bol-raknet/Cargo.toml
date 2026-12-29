@@ -1,0 +1,14 @@
+[package]
+name = "bol-raknet"
+description = "Clean-room Sans-I/O RakNet v11 transport codecs, reliability, ACK/NACK ranges, MOTD, and bounded split reassembly."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-codec = { path = "../bol-codec" }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "bol-nbt"
+description = "Bedrock Disk Little-Endian and Network Little-Endian NBT codecs, level.dat header, and canonical block-state FNV-1a hashing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-core = { path = "../bol-core" }
+bol-codec = { path = "../bol-codec" }
+
+[lints]
+workspace = true

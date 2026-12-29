@@ -1,0 +1,16 @@
+[package]
+name = "bol-world"
+description = "Bedrock LevelDB chunk/actor keys, SubChunk v8/v9 YZX paletted storage, and Data3D heightmap codecs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-core = { path = "../bol-core" }
+bol-codec = { path = "../bol-codec" }
+bol-nbt = { path = "../bol-nbt" }
+
+[lints]
+workspace = true

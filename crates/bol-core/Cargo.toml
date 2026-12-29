@@ -1,0 +1,11 @@
+[package]
+name = "bol-core"
+description = "Core types, version isolation (1.21.50/1.21.51 protocol 766), hashing, and Bedrock physics constants for BOL-rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

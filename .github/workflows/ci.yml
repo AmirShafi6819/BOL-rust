@@ -21,27 +21,20 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Verify Cargo workspace exists
-        id: ws
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Clean-room public tree guard
+        run: python3 tools/check_public_tree.py
 
       - name: Cache Cargo
-        if: steps.ws.outputs.exists == 'true'
         uses: Swatinem/rust-cache@v2
 
+      - name: Crate layer boundary guard
+        run: python3 tools/check_layers.py
+
       - name: Format check
-        if: steps.ws.outputs.exists == 'true'
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        if: steps.ws.outputs.exists == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        if: steps.ws.outputs.exists == 'true'
         run: cargo test --workspace

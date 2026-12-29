@@ -1,0 +1,28 @@
+{
+  "crates": {
+    "bol-core": {
+      "layer": 0,
+      "allowed_deps": []
+    },
+    "bol-codec": {
+      "layer": 0,
+      "allowed_deps": []
+    },
+    "bol-nbt": {
+      "layer": 1,
+      "allowed_deps": ["bol-core", "bol-codec"]
+    },
+    "bol-raknet": {
+      "layer": 1,
+      "allowed_deps": ["bol-codec"]
+    },
+    "bol-text": {
+      "layer": 0,
+      "allowed_deps": []
+    },
+    "bol-world": {
+      "layer": 2,
+      "allowed_deps": ["bol-core", "bol-codec", "bol-nbt"]
+    }
+  }
+}
