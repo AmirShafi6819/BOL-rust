@@ -9,8 +9,8 @@
 //! Input is wired synchronously: keyboard events feed
 //! [`CameraController::set_key`], raw mouse motion (`DeviceEvent::MouseMotion`
 //! while focused with a grabbed cursor) feeds
-//! [`CameraController::apply_mouse_delta`], and held movement keys advance
-//! the camera each frame with the measured frame delta. No async runtime, no
+//! [`CameraController::apply_mouse_delta`], and held movement keys advance the
+//! camera each frame with the measured frame delta. No async runtime, no
 //! `unsafe`, and no `with_any_thread` (production event loops must stay on
 //! the real main thread).
 
