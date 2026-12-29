@@ -5,20 +5,20 @@ Statuses:
 
 | ID | Domain | Component | `1.21.51` Status | `1.21.50` Status | Automated Tests | Reference Verification | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `SYS-01` | Networking | RakNet v11 Transport | Investigated | Investigated | None | None | `RES-003` active |
-| `SYS-02` | Networking | Bedrock Protocol Framing & Codecs | Investigated | Investigated | None | None | `RES-002` active |
-| `SYS-03` | Auth | Offline Username Login | Investigated | Investigated | None | None | `RES-004` active |
-| `SYS-04` | Auth | Microsoft / XBL / MC Auth | Investigated | Investigated | None | None | `RES-004` active |
-| `SYS-05` | World | LevelDB Persistence & `level.dat` | Investigated | Investigated | None | None | `RES-005` active |
-| `SYS-06` | World | Chunks, SubChunks v8/v9, `Data3D` | Investigated | Investigated | None | None | `RES-005` active |
-| `SYS-07` | Registries | Block, Item, Biome & Entity Data | Investigated | Investigated | None | None | `RES-005` active |
-| `SYS-08` | Rendering | Graphics Backend (Vulkan + GL) | Investigated | Investigated | None | None | `RES-006` active; GL critical on host |
-| `SYS-09` | Assets | Resource Packs, Textures, Models | Investigated | Investigated | None | None | `RES-006` active |
-| `SYS-10` | Gameplay | Movement, Physics & `PlayerAuthInput` | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-11` | Gameplay | Inventory, Crafting & Containers | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-12` | Gameplay | Entities, AI, Combat & Effects | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-13` | UI / HUD | Menus, HUD, Screens, Chat | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-14` | Audio | Sound Events, Music, Vorbis | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-15` | Input | Keyboard, Mouse, Controllers | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-16` | Singleplayer | Local World Generation & Server Loop | Not Investigated | Not Investigated | None | None | Pending taxonomy |
-| `SYS-17` | Platform | Linux Integration, Config, Crash Diag | Investigated | Investigated | None | None | `ENV-001` complete |
+| `SYS-01` | Networking | RakNet v11 Transport | Specified | Specified | In progress (`bol-raknet`) | None | Clean-room Sans-I/O |
+| `SYS-02` | Networking | Bedrock Protocol `766` Framing & Codecs | Specified | Specified | In progress (`bol-codec`) | None | `bol-protocol` next |
+| `SYS-03` | Auth | Offline Username Login | Understood | Understood | None | None | `bol-auth` planned |
+| `SYS-04` | Auth | Microsoft / XBL / MC Auth | Understood | Understood | None | None | Legacy P-384 JWT chain |
+| `SYS-05` | World | LevelDB Persistence & `level.dat` | Specified | Specified | In progress (`bol-nbt`, `bol-world`) | None | Needs type `4` raw deflate |
+| `SYS-06` | World | Chunks, SubChunks v8/v9, `Data3D` | Specified | Specified | In progress (`bol-world`) | None | Verify `Data3D` order (`UNK-005`) |
+| `SYS-07` | Registries | Block, Item, Biome & Entity Data | Understood | Understood | None | None | `ItemData` stays in `StartGame` |
+| `SYS-08` | Rendering | Graphics Backend (GL + Vulkan) | Understood | Understood | None | None | `wgpu` GL-first on host |
+| `SYS-09` | Assets | Resource Packs, Textures, Models | Understood | Understood | None | None | User-supplied + fallback |
+| `SYS-10` | Gameplay | Movement, Physics & `PlayerAuthInput` | Understood | Understood | Constants (`bol-core`) | None | `0.5625` step, `f32`, Haste/Fatigue |
+| `SYS-11` | Gameplay | Inventory, Crafting & Containers | Understood | Understood | None | None | `ItemStackRequest` (`0x93`/`0x94`) |
+| `SYS-12` | Gameplay | Entities, AI, Combat & Effects | Understood | Understood | None | None | No attack cooldown/sweep |
+| `SYS-13` | UI / HUD | Menus, HUD, Screens, Chat, Forms | Understood | Understood | `bol-text` in progress | None | Clean-room native UI; no Gameface |
+| `SYS-14` | Audio | Sound Events, Music, Vorbis | Understood | Understood | None | None | `kira` + `cpal` + `lewton` |
+| `SYS-15` | Input | Keyboard, Mouse, Controllers | Understood | Understood | None | None | `winit` + `gilrs` |
+| `SYS-16` | Singleplayer | Local World Generation & Server Loop | Investigated | Investigated | None | None | Requires `bol-world` + `bol-game` |
+| `SYS-17` | Platform | Linux Integration, Config, Crash Diag | Understood | Understood | None | None | `ENV-001` complete |

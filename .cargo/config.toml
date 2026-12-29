@@ -1,0 +1,3 @@
+[build]
+# Cap parallel rustc jobs for 4-core / 4.8 GiB RAM Linux hosts
+jobs = 2
