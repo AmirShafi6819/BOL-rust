@@ -12,7 +12,7 @@ Statuses:
 | `SYS-05` | World | LevelDB Persistence & `level.dat` | Specified | Specified | In progress (`bol-nbt`, `bol-world`) | None | Needs type `4` raw deflate |
 | `SYS-06` | World | Chunks, SubChunks v8/v9, `Data3D` | Specified | Specified | In progress (`bol-world`) | None | Verify `Data3D` order (`UNK-005`) |
 | `SYS-07` | Registries | Block, Item, Biome & Entity Data | Understood | Understood | None | None | `ItemData` stays in `StartGame` |
-| `SYS-08` | Rendering | Graphics Backend (GL + Vulkan) | Understood | Understood | None | None | `wgpu` GL-first on host |
+| `SYS-08` | Rendering | Graphics Backend (GL + Vulkan) | Understood | Understood | `bol-render` 34 tests (real window + hardware GL) | None | `wgpu` 31 + winit 0.30 `Renderer` API (`new(window, display_handle)`, camera, multi-mesh upload, resize, capture) with depth-tested chunk pipeline, offscreen scene target + fullscreen blit, hardware GL (`radeonsi`) selected per ADR-0004; placeholder 1x1 white texture / no atlas UV sampling yet; no client loop/input/frustum culling |
 | `SYS-09` | Assets | Resource Packs, Textures, Models | Understood | Understood | None | None | User-supplied + fallback |
 | `SYS-10` | Gameplay | Movement, Physics & `PlayerAuthInput` | Understood | Understood | Constants (`bol-core`) | None | `0.5625` step, `f32`, Haste/Fatigue |
 | `SYS-11` | Gameplay | Inventory, Crafting & Containers | Understood | Understood | None | None | `ItemStackRequest` (`0x93`/`0x94`) |

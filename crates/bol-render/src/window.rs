@@ -1,39 +1,25 @@
-//! Real window + surface integration (`IMPL-006`): opens an actual OS window
-//! via winit's `ApplicationHandler` event-loop (0.30+ API, synchronous --
-//! no async runtime, so this stays ADR-0002-compliant), creates a `wgpu`
-//! surface from it, configures it, builds the real chunk render pipeline
-//! (`crate::pipeline::ChunkPipeline`), uploads a real mesh and texture,
-//! renders it with a depth buffer and a camera, handles resize, and reads
-//! the rendered pixels back so tests can assert on real on-screen output.
+//! Real window + smoke-test harness (`IMPL-006`): opens an actual OS window
+//! via winit's `ApplicationHandler` event-loop (0.30+ API, synchronous -- no
+//! async runtime, so this stays ADR-0002-compliant), drives a persistent
+//! [`Renderer`] against it, renders depth-tested frames with the real chunk
+//! pipeline, handles resize, and reads rendered pixels back for tests.
+//!
+//! This module is a **test/smoke-test harness**, not the production client
+//! loop: each public `render_*` function opens its own window and blocks the
+//! calling thread until the event loop exits. A real `bol-client` creates
+//! [`Renderer`] once inside its own `ApplicationHandler::resumed` and calls
+//! [`Renderer::render`] from `RedrawRequested`.
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use wgpu::util::DeviceExt;
-use wgpu::{
-    Color, CompositeAlphaMode, Device, Instance, PresentMode, Queue, RequestAdapterOptions,
-    Surface, SurfaceConfiguration, TextureFormat, TextureUsages,
-};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::camera::{Camera, CameraUniform};
-use crate::device::request_device;
-use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
-use crate::pipeline::ChunkPipeline;
-use crate::texture::{GpuTexture, create_depth_texture, upload_rgba8};
-
-/// Clear color used behind the rendered geometry, so tests have a known
-/// background value to assert against at pixels the quad doesn't cover.
-pub const CLEAR_COLOR: Color = Color {
-    r: 0.0,
-    g: 0.0,
-    b: 0.0,
-    a: 1.0,
-};
+pub use crate::renderer::{CLEAR_COLOR, CapturedFrame};
+use crate::renderer::{Renderer, RendererError};
 
 /// Errors from opening a real window and rendering into it.
 #[derive(Debug)]
@@ -42,18 +28,10 @@ pub enum WindowRenderError {
     EventLoop(winit::error::EventLoopError),
     /// winit could not create the window itself.
     Window(winit::error::OsError),
-    /// `wgpu` could not create a surface from the window handle.
-    Surface(wgpu::CreateSurfaceError),
-    /// No adapter was compatible with the created surface.
-    NoCompatibleAdapter,
-    /// The compatible adapter could not produce a device/queue.
-    Device(wgpu::RequestDeviceError),
-    /// The chunk render pipeline failed to build (e.g. shader validation).
-    Pipeline(crate::pipeline::PipelineError),
+    /// The reusable [`Renderer`] failed to initialize or render a frame.
+    Renderer(RendererError),
     /// The event loop exited before a frame was rendered.
     NoFrameRendered,
-    /// Acquiring the next surface texture did not yield a usable texture.
-    AcquireFrame(&'static str),
 }
 
 impl std::fmt::Display for WindowRenderError {
@@ -61,30 +39,18 @@ impl std::fmt::Display for WindowRenderError {
         match self {
             Self::EventLoop(e) => write!(f, "winit event loop failed: {e}"),
             Self::Window(e) => write!(f, "window creation failed: {e}"),
-            Self::Surface(e) => write!(f, "surface creation failed: {e}"),
-            Self::NoCompatibleAdapter => write!(f, "no adapter was compatible with the surface"),
-            Self::Device(e) => write!(f, "device request failed: {e}"),
-            Self::Pipeline(e) => write!(f, "chunk pipeline build failed: {e}"),
+            Self::Renderer(e) => write!(f, "{e}"),
             Self::NoFrameRendered => write!(f, "the window closed before a frame was rendered"),
-            Self::AcquireFrame(reason) => {
-                write!(f, "could not acquire a surface texture: {reason}")
-            }
         }
     }
 }
 
 impl std::error::Error for WindowRenderError {}
 
-/// Tightly-packed pixel bytes read back from a rendered frame.
-pub struct CapturedFrame {
-    /// Width of the captured frame, in pixels.
-    pub width: u32,
-    /// Height of the captured frame, in pixels.
-    pub height: u32,
-    /// Pixel format the `pixels` bytes are encoded in.
-    pub format: TextureFormat,
-    /// Tightly-packed pixel bytes, row-major, top-to-bottom.
-    pub pixels: Vec<u8>,
+impl From<RendererError> for WindowRenderError {
+    fn from(error: RendererError) -> Self {
+        Self::Renderer(error)
+    }
 }
 
 fn smoke_test_quad() -> bol_mesh::mesher::MeshBuffer {
@@ -99,22 +65,10 @@ fn smoke_test_quad() -> bol_mesh::mesher::MeshBuffer {
 }
 
 struct FrameApp {
-    instance: Instance,
     width: u32,
     height: u32,
     window: Option<Arc<Window>>,
-    surface: Option<Surface<'static>>,
-    device: Option<Device>,
-    queue: Option<Queue>,
-    format: TextureFormat,
-    depth_texture: Option<GpuTexture>,
-    pipeline: Option<ChunkPipeline>,
-    camera: Camera,
-    camera_buffer: Option<wgpu::Buffer>,
-    camera_bind_group: Option<wgpu::BindGroup>,
-    texture_bind_group: Option<wgpu::BindGroup>,
-    mesh: Option<GpuMesh>,
-    last_frame_at: Option<Instant>,
+    renderer: Option<Renderer>,
     frames_to_render: u32,
     frames_rendered: u32,
     resize_after_first_frame: Option<(u32, u32)>,
@@ -124,22 +78,10 @@ struct FrameApp {
 impl FrameApp {
     fn new(width: u32, height: u32) -> Self {
         Self {
-            instance: Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()),
             width,
             height,
             window: None,
-            surface: None,
-            device: None,
-            queue: None,
-            format: TextureFormat::Rgba8UnormSrgb,
-            depth_texture: None,
-            pipeline: None,
-            camera: Camera::new(width as f32 / height.max(1) as f32),
-            camera_buffer: None,
-            camera_bind_group: None,
-            texture_bind_group: None,
-            mesh: None,
-            last_frame_at: None,
+            renderer: None,
             frames_to_render: 1,
             frames_rendered: 0,
             resize_after_first_frame: None,
@@ -158,181 +100,9 @@ impl FrameApp {
         }
         self.width = new_width;
         self.height = new_height;
-        self.camera.resize(new_width, new_height);
-        if let (Some(surface), Some(device)) = (&self.surface, &self.device) {
-            surface.configure(
-                device,
-                &SurfaceConfiguration {
-                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                    format: self.format,
-                    color_space: wgpu::SurfaceColorSpace::Auto,
-                    width: new_width,
-                    height: new_height,
-                    present_mode: PresentMode::Fifo,
-                    alpha_mode: CompositeAlphaMode::Opaque,
-                    view_formats: vec![],
-                    desired_maximum_frame_latency: 2,
-                },
-            );
-            self.depth_texture = Some(create_depth_texture(device, new_width, new_height));
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(new_width, new_height);
         }
-    }
-
-    fn render_and_capture(&mut self) -> Result<CapturedFrame, WindowRenderError> {
-        let surface = self
-            .surface
-            .as_ref()
-            .expect("surface configured in resumed()");
-        let device = self
-            .device
-            .as_ref()
-            .expect("device configured in resumed()");
-        let queue = self.queue.as_ref().expect("queue configured in resumed()");
-        let pipeline = self.pipeline.as_ref().expect("pipeline built in resumed()");
-        let depth_texture = self
-            .depth_texture
-            .as_ref()
-            .expect("depth texture built in resumed()");
-        let camera_buffer = self
-            .camera_buffer
-            .as_ref()
-            .expect("camera buffer built in resumed()");
-        let camera_bind_group = self
-            .camera_bind_group
-            .as_ref()
-            .expect("camera bind group built in resumed()");
-        let texture_bind_group = self
-            .texture_bind_group
-            .as_ref()
-            .expect("texture bind group built in resumed()");
-        let mesh = self.mesh.as_ref().expect("mesh uploaded in resumed()");
-
-        let now = Instant::now();
-        let _dt = self
-            .last_frame_at
-            .map_or(0.0, |prev| (now - prev).as_secs_f32());
-        self.last_frame_at = Some(now);
-
-        let mut camera_uniform = CameraUniform::identity();
-        camera_uniform.update(&self.camera);
-        queue.write_buffer(camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
-
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                return Err(WindowRenderError::AcquireFrame("timeout"));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                return Err(WindowRenderError::AcquireFrame("occluded"));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                return Err(WindowRenderError::AcquireFrame("outdated"));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(WindowRenderError::AcquireFrame("lost"));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(WindowRenderError::AcquireFrame("validation error"));
-            }
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("bol-render window encoder"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bol-render window pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_texture.view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, camera_bind_group, &[]);
-            pass.set_bind_group(1, texture_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-        }
-
-        let bytes_per_row = self.width * 4;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bol-render window readback buffer"),
-            size: u64::from(bytes_per_row) * u64::from(self.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &frame.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .expect("device poll failed");
-        rx.recv()
-            .expect("map_async callback never fired")
-            .expect("buffer mapping failed");
-        let pixels = slice
-            .get_mapped_range()
-            .expect("mapped range unavailable after a successful map_async")
-            .to_vec();
-        buffer.unmap();
-
-        queue.present(frame);
-
-        Ok(CapturedFrame {
-            width: self.width,
-            height: self.height,
-            format: self.format,
-            pixels,
-        })
     }
 }
 
@@ -350,112 +120,31 @@ impl ApplicationHandler for FrameApp {
             Err(e) => return self.fail(event_loop, WindowRenderError::Window(e)),
         };
 
-        let surface = match self.instance.create_surface(window.clone()) {
-            Ok(s) => s,
-            Err(e) => return self.fail(event_loop, WindowRenderError::Surface(e)),
+        let mut renderer = match Renderer::new(window.clone(), event_loop.owned_display_handle()) {
+            Ok(r) => r,
+            Err(e) => return self.fail(event_loop, e.into()),
         };
 
-        let adapter_result =
-            pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            }));
-        let adapter = match adapter_result {
-            Ok(a) => a,
-            Err(_) => return self.fail(event_loop, WindowRenderError::NoCompatibleAdapter),
-        };
+        let mut camera = *renderer.camera();
+        camera.position = glam::Vec3::new(8.0, 8.0, 24.0);
+        renderer.update_camera(&camera);
+        renderer.upload_chunk_meshes(&[smoke_test_quad()]);
 
-        let (device, queue) = match request_device(&adapter, "bol-render window device") {
-            Ok(dq) => dq,
-            Err(e) => return self.fail(event_loop, WindowRenderError::Device(e)),
-        };
-
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .first()
-            .copied()
-            .unwrap_or(TextureFormat::Bgra8UnormSrgb);
-        let config = SurfaceConfiguration {
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            width: self.width,
-            height: self.height,
-            present_mode: caps
-                .present_modes
-                .first()
-                .copied()
-                .unwrap_or(PresentMode::Fifo),
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(CompositeAlphaMode::Opaque),
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
-
-        let pipeline = match ChunkPipeline::new(&device, format) {
-            Ok(p) => p,
-            Err(e) => return self.fail(event_loop, WindowRenderError::Pipeline(e)),
-        };
-        let depth_texture = create_depth_texture(&device, self.width, self.height);
-
-        self.camera = Camera::new(self.width as f32 / self.height.max(1) as f32);
-        self.camera.position = glam::Vec3::new(8.0, 8.0, 24.0);
-        let camera_uniform = CameraUniform::identity();
-        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bol-render window camera buffer"),
-            contents: bytemuck::bytes_of(&camera_uniform),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let camera_bind_group = pipeline.create_camera_bind_group(&device, &camera_buffer);
-
-        let atlas = upload_rgba8(
-            &device,
-            &queue,
-            "bol-render smoke-test atlas",
-            1,
-            1,
-            &[255, 255, 255, 255],
-        )
-        .expect("1x1 white texture upload must succeed");
-        let atlas_sampler = atlas
-            .sampler
-            .as_ref()
-            .expect("color texture always has a sampler");
-        let texture_bind_group =
-            pipeline.create_texture_bind_group(&device, &atlas.view, atlas_sampler);
-
-        let mesh_buffer = smoke_test_quad();
-        let mesh = upload_mesh_buffer(&device, "bol-render smoke-test quad", &mesh_buffer)
-            .expect("smoke-test quad is non-empty");
-
-        self.format = format;
         self.window = Some(window.clone());
-        self.surface = Some(surface);
-        self.device = Some(device);
-        self.queue = Some(queue);
-        self.pipeline = Some(pipeline);
-        self.depth_texture = Some(depth_texture);
-        self.camera_buffer = Some(camera_buffer);
-        self.camera_bind_group = Some(camera_bind_group);
-        self.texture_bind_group = Some(texture_bind_group);
-        self.mesh = Some(mesh);
-
+        self.renderer = Some(renderer);
         window.request_redraw();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested => {
-                let result = self.render_and_capture();
+                let result = self
+                    .renderer
+                    .as_mut()
+                    .expect("renderer is initialized in resumed()")
+                    .render_and_capture();
                 let is_err = result.is_err();
-                self.results.push(result);
+                self.results.push(result.map_err(WindowRenderError::from));
                 self.frames_rendered += 1;
 
                 if !is_err {
@@ -533,100 +222,4 @@ pub fn render_frames_with_options(
         return Err(WindowRenderError::NoFrameRendered);
     }
     app.results.into_iter().collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn has_display_server() -> bool {
-        std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
-    }
-
-    #[test]
-    fn opens_a_real_window_and_reads_back_the_cleared_frame() {
-        if !has_display_server() {
-            eprintln!("no display server available in this environment; skipping");
-            return;
-        }
-        const W: u32 = 64;
-        const H: u32 = 64;
-        let frame = match render_one_frame_with_options(W, H, true) {
-            Ok(f) => f,
-            Err(WindowRenderError::EventLoop(e)) => {
-                eprintln!("event loop unavailable ({e}); skipping");
-                return;
-            }
-            Err(e) => panic!("render_one_frame failed: {e}"),
-        };
-        assert_eq!(frame.width, W);
-        assert_eq!(frame.height, H);
-        assert_eq!(frame.pixels.len(), (W * H * 4) as usize);
-        let px = &frame.pixels[0..4];
-        assert!(
-            px[0] < 10 && px[1] < 10 && px[2] < 10,
-            "expected clear color at top-left corner, got {px:?}"
-        );
-    }
-
-    #[test]
-    fn renders_a_lit_textured_quad_distinguishable_from_the_background() {
-        if !has_display_server() {
-            eprintln!("no display server available in this environment; skipping");
-            return;
-        }
-        const W: u32 = 64;
-        const H: u32 = 64;
-        let frame = match render_one_frame_with_options(W, H, true) {
-            Ok(f) => f,
-            Err(WindowRenderError::EventLoop(e)) => {
-                eprintln!("event loop unavailable ({e}); skipping");
-                return;
-            }
-            Err(e) => panic!("render_one_frame failed: {e}"),
-        };
-        let idx = ((H / 2 * W + W / 2) * 4) as usize;
-        let center = &frame.pixels[idx..idx + 4];
-        let corner = &frame.pixels[0..4];
-        let center_brightness: u32 =
-            u32::from(center[0]) + u32::from(center[1]) + u32::from(center[2]);
-        let corner_brightness: u32 =
-            u32::from(corner[0]) + u32::from(corner[1]) + u32::from(corner[2]);
-        assert!(
-            center_brightness > corner_brightness,
-            "expected quad brighter than background: center={center:?} corner={corner:?}"
-        );
-    }
-
-    #[test]
-    fn resize_between_frames_reconfigures_surface_and_depth_buffer() {
-        if !has_display_server() {
-            eprintln!("no display server available in this environment; skipping");
-            return;
-        }
-        const W: u32 = 64;
-        const H: u32 = 64;
-        const RESIZED_W: u32 = 96;
-        const RESIZED_H: u32 = 48;
-        let frames = match render_frames_with_options(W, H, true, 2, Some((RESIZED_W, RESIZED_H))) {
-            Ok(f) => f,
-            Err(WindowRenderError::EventLoop(e)) => {
-                eprintln!("event loop unavailable ({e}); skipping");
-                return;
-            }
-            Err(e) => panic!("render_frames_with_options failed: {e}"),
-        };
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].width, W);
-        assert_eq!(frames[0].height, H);
-        assert_eq!(
-            frames[1].width, RESIZED_W,
-            "second frame must reflect resized width"
-        );
-        assert_eq!(
-            frames[1].height, RESIZED_H,
-            "second frame must reflect resized height"
-        );
-        assert_eq!(frames[1].pixels.len(), (RESIZED_W * RESIZED_H * 4) as usize);
-    }
 }

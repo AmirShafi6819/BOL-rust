@@ -140,6 +140,46 @@ pub fn upload_rgba8(
     })
 }
 
+/// Creates an offscreen color render target usable for scene rendering,
+/// readback (`COPY_SRC`), and sampling (for the presentation blit). Used so
+/// rendering never depends on the swapchain surface supporting `COPY_SRC`
+/// (GL surfaces support render-attachment only).
+#[must_use]
+pub fn create_color_target(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> GpuTexture {
+    let size = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bol-render offscreen scene target"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    GpuTexture {
+        texture,
+        view,
+        sampler: None,
+        format,
+        width: size.width,
+        height: size.height,
+    }
+}
+
 /// Creates a `Depth32Float` depth-test target sized to the surface. Has no
 /// sampler: depth buffers in this renderer are render-attachment-only (no
 /// shadow-map sampling yet), so a sampler would be unused dead weight.

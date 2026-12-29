@@ -78,3 +78,19 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 ## Blockers
 
 - None currently. No destructive operations performed.
+
+## 2026-12-29 — Session Resume (post-IMPL-006 handover)
+
+- Read `HANDOVER.md`, `PROGRESS.md`, task registry, and `bol-render` source. Working tree clean at `4c7170d` (main == origin/main).
+- Baseline re-verified: `cargo fmt --check` PASS; `cargo test -p bol-render --all-targets` 32/32 PASS with real display `:0.0`.
+- Branch created: `feat/wave9-bol-render-renderer-api`.
+- Next (from HANDOVER §9): extract `FrameApp` per-frame logic out of `crates/bol-render/src/window.rs` into a public reusable `Renderer` (`new`/`update_camera`/`upload_chunk_meshes`/`render`/`render_and_capture`/`resize`) in `crates/bol-render/src/renderer.rs`; reimplement `FrameApp` on top of it; add direct `Renderer` tests.
+
+## 2026-12-29 — Wave 9 renderer API + real hardware GL (`IMPL-012`)
+
+- Extracted public `Renderer` (`da9bf5b`), fixed 256-byte readback row alignment, moved windowed tests to per-process integration binaries (34 tests now: 31 unit + 3 real-window).
+- Fixed CI layer guard (`97f3eb9`, `bol-render` L4 -> `bol-mesh` L3).
+- Found and fixed a real graphics defect: `InstanceDescriptor::new_without_display_handle()` made the hardware GL adapter report the surface unsupported, so rendering ran on CPU `llvmpipe` Vulkan. `Renderer::new(window, display_handle)` now takes winit's `OwnedDisplayHandle`; verified selected adapter is hardware GL `radeonsi, kabini, ACO` (backend Gl).
+- GL swapchain surfaces are render-attachment-only (reject `COPY_SRC`), so added an offscreen scene target (`create_color_target`) + fullscreen blit `BlitPipeline`; scene renders to the offscreen texture, blit presents to surface, capture reads back from the scene texture. Surface usage is now `RENDER_ATTACHMENT` only.
+- `cargo clippy -p bol-render --all-targets -- -D warnings` PASS; `cargo test -p bol-render --all-targets` 34/34 PASS on real display/GPU.
+- Next: full workspace fmt/clippy/test, docs sync (HANDOVER/task-registry/UNK/evidence/parity), push/update PR #17 and merge.

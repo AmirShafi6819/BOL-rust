@@ -2,7 +2,7 @@
 //! and the depth-tested `wgpu::RenderPipeline` that draws `bol-mesh` output
 //! using [`crate::shader::CHUNK_SHADER_SOURCE`] (`IMPL-006`).
 
-use crate::shader::{CHUNK_SHADER_SOURCE, ShaderCompileError, compile_wgsl};
+use crate::shader::{BLIT_SHADER_SOURCE, CHUNK_SHADER_SOURCE, ShaderCompileError, compile_wgsl};
 
 /// Depth buffer format used throughout the renderer; kept as a single
 /// constant so the pipeline, the depth texture, and the render pass all stay
@@ -40,6 +40,32 @@ impl std::fmt::Display for PipelineError {
 }
 
 impl std::error::Error for PipelineError {}
+
+/// Group layout for a filterable 2D texture + sampler pair, shared by the
+/// chunk terrain texture binding and the presentation blit.
+fn texture_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("bol-render texture bind group layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
 
 /// The 12-byte (`3 x u32`) vertex buffer layout matching
 /// [`bol_mesh::PackedChunkVertex`] exactly: one `Uint32` attribute per word,
@@ -88,28 +114,7 @@ impl ChunkPipeline {
                 }],
             });
 
-        let texture_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("bol-render texture bind group layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+        let texture_bind_group_layout = texture_bind_group_layout(device);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bol-render chunk pipeline layout"),
@@ -190,6 +195,96 @@ impl ChunkPipeline {
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bol-render texture bind group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+}
+
+/// Presentation blit pipeline: draws a fullscreen triangle sampling the
+/// offscreen scene color target onto the swapchain surface. Surface textures
+/// only need `RENDER_ATTACHMENT`; all readback/capture happens on the scene
+/// target instead.
+#[derive(Debug)]
+pub struct BlitPipeline {
+    /// The compiled blit render pipeline.
+    pub pipeline: wgpu::RenderPipeline,
+    /// Group 0: the offscreen scene texture + sampler.
+    pub texture_bind_group_layout: wgpu::BindGroupLayout,
+}
+
+impl BlitPipeline {
+    /// Builds the blit pipeline targeting a surface with `target_format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::Shader`] if the blit shader fails validation.
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<Self, PipelineError> {
+        let shader = compile_wgsl(device, "bol-render blit shader", BLIT_SHADER_SOURCE)
+            .map_err(PipelineError::Shader)?;
+        let texture_bind_group_layout = texture_bind_group_layout(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bol-render blit pipeline layout"),
+            bind_group_layouts: &[Some(&texture_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bol-render blit pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Ok(Self {
+            pipeline,
+            texture_bind_group_layout,
+        })
+    }
+
+    /// Builds the group-0 bind group binding the scene texture + sampler.
+    #[must_use]
+    pub fn create_texture_bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bol-render blit bind group"),
             layout: &self.texture_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
