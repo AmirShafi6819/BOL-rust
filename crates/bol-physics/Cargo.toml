@@ -1,0 +1,14 @@
+[package]
+name = "bol-physics"
+description = "Bedrock Edition 1.21.50/1.21.51 f32 movement physics, Y->X->Z AABB collision with 0.5625 auto-step, mining speed formulas, and rewind history buffer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-core = { path = "../bol-core" }
+
+[lints]
+workspace = true

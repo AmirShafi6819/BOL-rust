@@ -31,6 +31,14 @@
     "bol-auth": {
       "layer": 1,
       "allowed_deps": ["bol-core"]
+    },
+    "bol-physics": {
+      "layer": 1,
+      "allowed_deps": ["bol-core"]
+    },
+    "bol-session": {
+      "layer": 2,
+      "allowed_deps": ["bol-core", "bol-codec", "bol-raknet", "bol-protocol", "bol-auth"]
     }
   }
 }
