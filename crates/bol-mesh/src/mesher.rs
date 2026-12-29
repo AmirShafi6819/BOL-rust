@@ -366,4 +366,67 @@ mod tests {
         assert_eq!(mesh.opaque.indices.len(), 0);
         assert_eq!(mesh.translucent.indices.len() / 6, 10);
     }
+
+    #[test]
+    fn cross_subchunk_neighbor_culls_boundary_face() {
+        // One opaque block on the east chunk edge (x = 15): all 6 faces are
+        // emitted when no neighbor storage is supplied.
+        let edge = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
+            indices: {
+                let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+                idx[yzx_index(15, 4, 4)] = 1;
+                idx
+            },
+        };
+        assert_eq!(
+            mesh_subchunk(&edge, SubChunkNeighbors::default(), test_resolver).quad_count(),
+            6
+        );
+
+        // The +X neighbor's local x = 0 column maps to the east boundary: a
+        // solid block there culls the block's east face (6 - 1 = 5 quads).
+        let east = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
+            indices: {
+                let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+                idx[yzx_index(0, 4, 4)] = 1;
+                idx
+            },
+        };
+        let mesh = mesh_subchunk(
+            &edge,
+            SubChunkNeighbors {
+                east: Some(&east),
+                ..SubChunkNeighbors::default()
+            },
+            test_resolver,
+        );
+        assert_eq!(mesh.quad_count(), 5);
+
+        // ...and an opaque block at a different y does not cull it.
+        let east_misaligned = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
+            indices: {
+                let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+                idx[yzx_index(0, 8, 4)] = 1;
+                idx
+            },
+        };
+        let mesh = mesh_subchunk(
+            &edge,
+            SubChunkNeighbors {
+                east: Some(&east_misaligned),
+                ..SubChunkNeighbors::default()
+            },
+            test_resolver,
+        );
+        assert_eq!(mesh.quad_count(), 6);
+    }
 }
