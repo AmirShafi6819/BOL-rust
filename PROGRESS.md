@@ -91,7 +91,7 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Extracted public `Renderer` (`da9bf5b`), fixed 256-byte readback row alignment, moved windowed tests to per-process integration binaries (34 tests now: 31 unit + 3 real-window).
 - Fixed CI layer guard (`97f3eb9`, `bol-render` L4 -> `bol-mesh` L3).
 - Found and fixed a real graphics defect: `InstanceDescriptor::new_without_display_handle()` made the hardware GL adapter report the surface unsupported, so rendering ran on CPU `llvmpipe` Vulkan. `Renderer::new(window, display_handle)` now takes winit's `OwnedDisplayHandle`; verified selected adapter is hardware GL `radeonsi, kabini, ACO` (backend Gl).
-- GL swapchain surfaces are render-attachment-only (reject `COPY_SRC`), so added an offscreen scene target (`create_color_target`) + fullscreen blit `BlitPipeline`; scene renders to the offscreen texture, blit presents to surface, capture reads back from the scene texture. Surface usage is now `RENDER_ATTACHMENT` only.
+- GL swapchain surfaces are render-attachment-only (reject `COPY_SRC`), so added an offscreen scene target (`create_color_target`) + fullscreen blit `BlitPipeline`; scene renders offscreen, blit presents to surface, capture reads back from the scene texture. Surface usage is now `RENDER_ATTACHMENT` only.
 - `cargo clippy -p bol-render --all-targets -- -D warnings` PASS; `cargo test -p bol-render --all-targets` 34/34 PASS on real display/GPU.
 - Next: full workspace fmt/clippy/test, docs sync (HANDOVER/task-registry/UNK/evidence/parity), push/update PR #17 and merge.
 
@@ -136,3 +136,12 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs sync in progress: task registry IMPL-014, parity SYS-08/SYS-15, evidence EV-026 (X11 cursor grab retry), unknowns count, workspace layering, HANDOVER next task IMPL-015.
 
 - Docs sync completed: task registry (IMPL-014 row, IMPL-006 remaining), parity (SYS-08 client loop/input, SYS-15 input controller tests), evidence EV-026 (X11 cursor grab retry), UNK-012 counts, HANDOVER rewritten for Wave 11 with next task IMPL-015 (opaque/cutout/translucent material passes + per-bucket SubChunkMesh upload).
+
+## 2026-12-30 — Wave 11b `bol-client` verification + benchmark follow-up
+
+- A parallel agent had also implemented the wave-11 client loop and merged it as PR #19; rebased onto that instead of pushing a duplicate, and built a small additive follow-up in their API shape (`AppConfig`/`run`/`RunSummary`) rather than a rewrite.
+- `--capture` flag: the configured final frame is read back via `Renderer::render_and_capture` and returned in `RunSummary::last_frame`; the binary prints `captured frame {w}x{h}: center_brightness={c} corner_brightness={k}`. This closes a real verification gap: the merged smoke test asserted only stdout text, so all-black frames would have passed.
+- `RunSummary::elapsed` + binary frame-time/fps line (`frame time: X total (Y fps over N frame(s))`) — first client-level performance measurement point (e.g. 581.6 fps over 60 frames at 320x200 on this host's GL device).
+- `--width`/`--height` flags (default 960x600 unchanged) — enables small-window smoke/benchmark runs.
+- New `tests/run_smoke.rs` cases: `client_binary_capture_proves_visible_geometry_in_the_final_frame` (pixel-level: center > corner) and `client_binary_rejects_bad_window_flags_headlessly`; 3 new `parse_args` unit tests.
+- Verified on Xvfb + real `wgpu` GL device (llvmpipe): all 4 integration tests genuinely render (no skips), capture asserts `center_brightness=499 > corner_brightness=0`; direct run exits 0. Full workspace fmt / clippy `-D warnings` / `cargo test --workspace` (35 test binaries) / `check_layers.py` / `check_public_tree.py` pass.

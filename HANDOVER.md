@@ -154,3 +154,30 @@ python3 tools/check_public_tree.py                                             -
 - Branch `feat/wave11-client-loop`; PR #19 (`feat(bol-client): persistent main-thread run loop and camera input`) open against `main`; docs commit with this handover pushed after the code commit. Verify with `gh pr view 19`, wait for checks, merge with `gh pr merge 19 --merge --delete-branch`, then `git checkout main && git pull --ff-only origin main` and confirm `main == origin/main` before starting the next wave.
 - Other agents may work in the same repo concurrently: always check `git status`/`git log` before committing, stage only your own paths, and never run destructive git commands. If `main` advanced concurrently, rebase/merge as needed before opening/merging the PR.
 - Commits on this branch: `7c05bb1` (`feat(bol-client): persistent main-thread run loop and camera input`) + docs commit on top; parent `a2db9e0` (Wave 10 merge on `main`).
+
+---
+
+# Wave 11b addendum — client verification + benchmark follow-up (`IMPL-014`)
+
+**Date:** 2026-12-30 (same day, after PR #19 merged)
+**Branch:** `feat/wave11b-bol-client-capture-benchmark`
+**Scope:** additive `bol-client`-only follow-up to the merged wave-11 client loop. No `bol-render`/`bol-mesh`/`bol-world`/demo-scene changes; deliberately does **not** touch the material-pass work queued as `IMPL-015` below.
+
+## Why
+
+The merged wave-11 smoke test asserted only stdout text (`rendered 3 frame(s)`, `adapter=`, `meshes=1`) — a run that rendered nothing but black frames would still pass. The client also had no frame-time measurement, and the window size was hardcoded, forcing smoke runs at 960x600.
+
+## What was added (in the merged PR's API shape)
+
+- `AppConfig { max_frames, width, height, capture_last_frame }` with `--width W`, `--height H`, `--capture` flags (defaults unchanged: 960x600, unbounded, no capture).
+- `RunSummary::elapsed: Option<Duration>` and `RunSummary::last_frame: Option<CapturedFrame>`; the run loop captures only the configured final frame (`render_and_capture`) so steady-state frames keep the cheap present-only path.
+- Binary output additions: `frame time: {s}s total ({fps} fps over N frame(s))` and `captured frame {w}x{h}: center_brightness={c} corner_brightness={k}`.
+- Tests: `client_binary_capture_proves_visible_geometry_in_the_final_frame` (pixel-level: center > corner, so all-black frames fail), `client_binary_rejects_bad_window_flags_headlessly`, and three new `parse_args` unit tests.
+
+## Verification
+
+All gates pass (fmt, workspace clippy `-D warnings`, `cargo test --workspace` — 35 test binaries, `check_layers.py`, `check_public_tree.py`). On Xvfb + a real `wgpu` GL device (llvmpipe): all four `run_smoke` tests genuinely render; the capture diagnostic reports `center_brightness=499 > corner_brightness=0`; `bol-client --frames 60 --width 320 --height 200 --capture` exits 0 at `581.6 fps`.
+
+## Note for the `IMPL-015` agent
+
+`RunSummary` is no longer `Clone` (it may own a captured frame's pixel buffer) — derive `Clone` on a wrapper or capture separately if you need to clone summaries. The `--capture` path composes with whatever upload API change you make; only `render_frame`'s final-frame branch touches rendering calls.
