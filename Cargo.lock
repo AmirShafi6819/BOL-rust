@@ -243,6 +243,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bol-client"
+version = "0.1.0"
+dependencies = [
+ "bol-mesh",
+ "bol-render",
+ "bol-world",
+ "glam",
+ "winit",
+]
+
+[[package]]
 name = "bol-codec"
 version = "0.1.0"
 

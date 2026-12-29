@@ -1,0 +1,27 @@
+[package]
+name = "bol-client"
+description = "Bedrock on Linux client: persistent main-thread winit run loop and camera input on top of bol-render (IMPL-014)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bol-client"
+path = "src/main.rs"
+
+[dependencies]
+# Persistent GPU renderer (window/surface/device/pipeline/atlas) driven per frame.
+bol-render = { path = "../bol-render" }
+# Demo scene upload uses packed chunk meshes / mesh buffers from the mesher.
+bol-mesh = { path = "../bol-mesh" }
+# Demo scene builds a real PalettedStorage subchunk from the world format crate.
+bol-world = { path = "../bol-world" }
+# Vector math for camera-relative movement (same version as bol-render).
+glam = "0.30"
+# ApplicationHandler event loop with raw mouse motion and keyboard events.
+winit = "0.30"
+
+[lints]
+workspace = true

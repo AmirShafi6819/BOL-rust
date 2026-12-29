@@ -15,6 +15,7 @@ members = [
     "crates/bol-mesh",
     "crates/bol-cli",
     "crates/bol-render",
+    "crates/bol-client",
 ]
 
 [workspace.package]

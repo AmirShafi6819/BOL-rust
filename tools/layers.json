@@ -10,11 +10,16 @@
     },
     "bol-nbt": {
       "layer": 1,
-      "allowed_deps": ["bol-core", "bol-codec"]
+      "allowed_deps": [
+        "bol-core",
+        "bol-codec"
+      ]
     },
     "bol-raknet": {
       "layer": 1,
-      "allowed_deps": ["bol-codec"]
+      "allowed_deps": [
+        "bol-codec"
+      ]
     },
     "bol-text": {
       "layer": 0,
@@ -22,23 +27,39 @@
     },
     "bol-world": {
       "layer": 2,
-      "allowed_deps": ["bol-core", "bol-codec", "bol-nbt"]
+      "allowed_deps": [
+        "bol-core",
+        "bol-codec",
+        "bol-nbt"
+      ]
     },
     "bol-protocol": {
       "layer": 1,
-      "allowed_deps": ["bol-codec"]
+      "allowed_deps": [
+        "bol-codec"
+      ]
     },
     "bol-auth": {
       "layer": 1,
-      "allowed_deps": ["bol-core"]
+      "allowed_deps": [
+        "bol-core"
+      ]
     },
     "bol-physics": {
       "layer": 1,
-      "allowed_deps": ["bol-core"]
+      "allowed_deps": [
+        "bol-core"
+      ]
     },
     "bol-session": {
       "layer": 2,
-      "allowed_deps": ["bol-core", "bol-codec", "bol-raknet", "bol-protocol", "bol-auth"]
+      "allowed_deps": [
+        "bol-core",
+        "bol-codec",
+        "bol-raknet",
+        "bol-protocol",
+        "bol-auth"
+      ]
     },
     "bol-assets": {
       "layer": 0,
@@ -46,15 +67,34 @@
     },
     "bol-mesh": {
       "layer": 3,
-      "allowed_deps": ["bol-world"]
+      "allowed_deps": [
+        "bol-world"
+      ]
     },
     "bol-cli": {
       "layer": 3,
-      "allowed_deps": ["bol-core", "bol-raknet"]
+      "allowed_deps": [
+        "bol-core",
+        "bol-raknet"
+      ]
     },
     "bol-render": {
       "layer": 4,
-      "allowed_deps": ["bol-core", "bol-mesh", "bol-assets"]
+      "allowed_deps": [
+        "bol-core",
+        "bol-mesh",
+        "bol-assets"
+      ]
+    },
+    "bol-client": {
+      "layer": 5,
+      "allowed_deps": [
+        "bol-render",
+        "bol-mesh",
+        "bol-world",
+        "bol-assets",
+        "bol-core"
+      ]
     }
   }
 }
