@@ -33,6 +33,12 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      - name: Dump format diff to summary
+        if: failure()
+        run: |
+          cargo fmt --all -- --check > fmt_diff.txt 2>&1 || true
+          cat fmt_diff.txt >> "$GITHUB_STEP_SUMMARY"
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
