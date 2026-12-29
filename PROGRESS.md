@@ -114,3 +114,25 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 
 - Full workspace verification PASS: fmt --check, clippy --workspace --all-targets -D warnings, cargo test --workspace, check_layers, check_public_tree.
 - Code commit `5443143` pushed; PR #18 opened. HANDOVER.md rewritten for Wave 10 with next task IMPL-014 (`bol-client` persistent main-thread loop + camera input).
+
+## 2026-12-29 — Wave 11 client loop (`IMPL-014`) started
+
+- Branch `feat/wave11-client-loop` from `main@a2db9e0` (PR #18 merged, main == origin/main).
+- Plan: new `bol-client` crate (L5; allowed deps `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core`): `camera_controller` (WASD+arrows movement relative to yaw, mouse delta look with pitch clamp, headless unit tests), `demo_scene` (real `bol-world` `PalettedStorage` subchunk meshed with `bol-mesh::mesh_subchunk` using atlas tile indices), `app` (winit 0.30 `ApplicationHandler` main-thread loop: create `Renderer` in `resumed`, resize/redraw/close/focus/keyboard/raw-mouse events, continuous redraw, optional `--frames N` smoke run), thin `main.rs`.
+
+- Created `crates/bol-client`: `camera_controller` (WASD+arrows relative to yaw, Space/Shift vertical, mouse look with pitch clamp ±(π/2−0.01), movement dt cap 0.25s; 14 unit tests), `demo_scene` (16x16x16 PalettedStorage: bedrock/stone/dirt/grass/sand patch/oak-plank pillar meshed via `mesh_subchunk` with atlas tiles; 4 unit tests), `app` (winit ApplicationHandler main-thread loop: Renderer::new in resumed, resize/redraw/close/Escape/focus/keyboard/raw-mouse, cursor grab Locked->Confined fallback, continuous redraw, `--frames N` smoke mode; 3 arg tests), `main.rs`.
+- Registered in workspace Cargo.toml + tools/layers.json as L5 (allowed deps bol-render/bol-mesh/bol-world/bol-assets/bol-core) + docs/architecture/workspace.md.
+- `clippy -p bol-client --all-targets -D warnings` PASS; `cargo test -p bol-client` 21/21 PASS.
+- Next: real-window `cargo run -p bol-client -- --frames 3` smoke verification (running now), then docs + workspace gates + PR.
+
+- Cursor grab fix during real-window smoke: X11 rejects `Locked` (NotSupported) and initial `Confined` during `Focused(true)` failed before the window was mapped; retrying the grab on subsequent frames succeeds (5-frame smoke run: no warning by frame 3, 5 frames rendered, exit 0).
+- Real-window smoke verified: `DISPLAY=:0.0 cargo run -p bol-client -- --frames 5` selects hardware GL `(radeonsi, kabini, ACO)`, atlas 64x64, 1 demo subchunk mesh, renders 5 frames, exits 0.
+- Added `crates/bol-client/tests/run_smoke.rs`: spawns `bol-client --frames 3` in a child process (real-window test, skips when headless) + help/bad-arg CLI test.
+
+## 2026-12-29 — IMPL-014 complete, full verification + PR #19
+
+- Full workspace verification PASS: fmt --check, clippy --workspace --all-targets -D warnings, cargo test --workspace (bol-client 23/23: 21 unit + 2 integration), check_layers (15 crates), check_public_tree.
+- Code commit `7c05bb1` pushed; PR #19 opened: feat(bol-client): persistent main-thread run loop and camera input.
+- Docs sync in progress: task registry IMPL-014, parity SYS-08/SYS-15, evidence EV-026 (X11 cursor grab retry), unknowns count, workspace layering, HANDOVER next task IMPL-015.
+
+- Docs sync completed: task registry (IMPL-014 row, IMPL-006 remaining), parity (SYS-08 client loop/input, SYS-15 input controller tests), evidence EV-026 (X11 cursor grab retry), UNK-012 counts, HANDOVER rewritten for Wave 11 with next task IMPL-015 (opaque/cutout/translucent material passes + per-bucket SubChunkMesh upload).
