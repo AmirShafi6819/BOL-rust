@@ -9,8 +9,8 @@
 //! Input is wired synchronously: keyboard events feed
 //! [`CameraController::set_key`], raw mouse motion (`DeviceEvent::MouseMotion`
 //! while focused with a grabbed cursor) feeds
-//! [`CameraController::apply_mouse_delta`], and held movement keys advance the
-//! camera each frame with the measured frame delta. No async runtime, no
+//! [`CameraController::apply_mouse_delta`], and held movement keys advance
+//! the camera each frame with the measured frame delta. No async runtime, no
 //! `unsafe`, and no `with_any_thread` (production event loops must stay on
 //! the real main thread).
 
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bol_render::AdapterSummary;
-use bol_render::renderer::{Renderer, RendererError};
+use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -45,29 +45,53 @@ pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 /// Command-line usage text (also printed by `--help`).
-pub const USAGE: &str = "usage: bol-client [--frames N]\n\n\
+pub const USAGE: &str = "usage: bol-client [--frames N] [--width W] [--height H] [--capture]\n\n\
     Options:\n  \
       --frames N  render N frames, print a summary, and exit (smoke check)\n  \
+      --width W   initial window width in physical pixels (default 960)\n  \
+      --height H  initial window height in physical pixels (default 600)\n  \
+      --capture   with --frames: read back the final frame and print a\n  \
+                  brightness diagnostic (visible-geometry verification)\n  \
       -h, --help  show this help\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// Configuration for one client run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppConfig {
     /// When set, exit the event loop after rendering this many frames.
     pub max_frames: Option<u32>,
+    /// Initial window width in physical pixels.
+    pub width: u32,
+    /// Initial window height in physical pixels.
+    pub height: u32,
+    /// With `max_frames` set, read the final rendered frame back to host
+    /// memory and return it in [`RunSummary::last_frame`] (smoke-test and
+    /// diagnostic path; steady-state frames never pay readback cost).
+    pub capture_last_frame: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            max_frames: None,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            capture_last_frame: false,
+        }
+    }
 }
 
 impl AppConfig {
     /// Parses command-line arguments (excluding `argv[0]`).
     ///
     /// `--help` is handled by the binary before calling this; here only
-    /// `--frames N` (with `N >= 1`) is accepted.
+    /// `--frames N` (with `N >= 1`), `--width W`/`--height H` (with
+    /// `W/H >= 1`), and `--capture` are accepted.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message for unknown arguments, a missing
-    /// `--frames` value, or a non-numeric/zero frame count.
+    /// value, or a non-numeric/zero frame count or window dimension.
     pub fn parse_args<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -89,6 +113,29 @@ impl AppConfig {
                     }
                     config.max_frames = Some(frames);
                 }
+                "--width" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--width requires a pixel count\n{USAGE}".to_string())?;
+                    config.width = value.as_ref().parse().map_err(|_| {
+                        format!("invalid --width value '{}'\n{USAGE}", value.as_ref())
+                    })?;
+                    if config.width == 0 {
+                        return Err("--width must be at least 1\n{USAGE}".to_string());
+                    }
+                }
+                "--height" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--height requires a pixel count\n{USAGE}".to_string())?;
+                    config.height = value.as_ref().parse().map_err(|_| {
+                        format!("invalid --height value '{}'\n{USAGE}", value.as_ref())
+                    })?;
+                    if config.height == 0 {
+                        return Err("--height must be at least 1\n{USAGE}".to_string());
+                    }
+                }
+                "--capture" => config.capture_last_frame = true,
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
         }
@@ -123,16 +170,25 @@ impl std::fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 /// Summary of a completed client run, returned by [`run`].
-#[derive(Debug, Clone)]
+/// Not `Clone`: the optional captured frame owns a large pixel buffer that
+/// must not be duplicated implicitly.
+#[derive(Debug)]
 pub struct RunSummary {
     /// Number of frames rendered and presented.
     pub frames_rendered: u32,
+    /// Wall-clock time from renderer startup to loop exit, when the loop
+    /// ever started. With `--frames N` this is the denominator for
+    /// frames-per-second benchmarking.
+    pub elapsed: Option<Duration>,
     /// Number of GPU chunk meshes uploaded for the demo scene.
     pub mesh_count: usize,
     /// Renderer adapter name selected under ADR-0004.
     pub adapter_name: String,
     /// Backend + device-type classification of the selected adapter.
     pub adapter_summary: AdapterSummary,
+    /// The final frame's pixels, when `capture_last_frame` was configured and
+    /// the final frame was reached.
+    pub last_frame: Option<CapturedFrame>,
 }
 
 /// Builds the event loop on the current (main) thread and runs the client
@@ -160,9 +216,11 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
     };
     Ok(RunSummary {
         frames_rendered: app.frames_rendered,
+        elapsed: app.started_at.map(|started| started.elapsed()),
         mesh_count: app.mesh_count,
         adapter_name,
         adapter_summary,
+        last_frame: app.last_capture,
     })
 }
 
@@ -171,6 +229,7 @@ struct ClientApp {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     controller: CameraController,
+    started_at: Option<Instant>,
     last_frame: Instant,
     frames_rendered: u32,
     mesh_count: usize,
@@ -181,6 +240,7 @@ struct ClientApp {
     cursor_grab_error: Option<String>,
     cursor_grab_warned: bool,
     fatal_error: Option<ClientError>,
+    last_capture: Option<CapturedFrame>,
 }
 
 impl ClientApp {
@@ -190,6 +250,7 @@ impl ClientApp {
             window: None,
             renderer: None,
             controller: CameraController::new(),
+            started_at: None,
             last_frame: Instant::now(),
             frames_rendered: 0,
             mesh_count: 0,
@@ -200,6 +261,7 @@ impl ClientApp {
             cursor_grab_error: None,
             cursor_grab_warned: false,
             fatal_error: None,
+            last_capture: None,
         }
     }
 
@@ -273,11 +335,26 @@ impl ClientApp {
         let mut camera = *renderer.camera();
         self.controller.apply_movement(&mut camera, dt);
         renderer.update_camera(&camera);
-        let result = renderer.render();
-        if let Err(error) = result {
-            self.fatal_error = Some(ClientError::Renderer(error));
-            event_loop.exit();
-            return;
+        // On the configured final frame, read the frame back (visible-
+        // geometry verification / screenshots); every other frame takes the
+        // cheap present-only path.
+        let is_final_frame = self
+            .config
+            .max_frames
+            .is_some_and(|max| self.frames_rendered + 1 >= max);
+        let result = if is_final_frame && self.config.capture_last_frame {
+            renderer.render_and_capture().map(Some)
+        } else {
+            renderer.render().map(|()| None)
+        };
+        match result {
+            Ok(Some(frame)) => self.last_capture = Some(frame),
+            Ok(None) => {}
+            Err(error) => {
+                self.fatal_error = Some(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
         }
 
         self.frames_rendered += 1;
@@ -317,10 +394,7 @@ impl ApplicationHandler for ClientApp {
 
         let attributes = WindowAttributes::default()
             .with_title(WINDOW_TITLE)
-            .with_inner_size(PhysicalSize::new(
-                DEFAULT_WINDOW_WIDTH,
-                DEFAULT_WINDOW_HEIGHT,
-            ))
+            .with_inner_size(PhysicalSize::new(self.config.width, self.config.height))
             .with_visible(true);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
@@ -362,6 +436,7 @@ impl ApplicationHandler for ClientApp {
         self.mesh_count = mesh_count;
         self.adapter_name = Some(adapter_name);
         self.adapter_summary = Some(adapter_summary);
+        self.started_at = Some(Instant::now());
         self.last_frame = Instant::now();
         window.request_redraw();
     }
@@ -433,5 +508,38 @@ mod tests {
         assert!(AppConfig::parse_args(["--frames", "0"]).is_err());
         assert!(AppConfig::parse_args(["--frames", "abc"]).is_err());
         assert!(AppConfig::parse_args(["--nope"]).is_err());
+    }
+
+    #[test]
+    fn parse_args_defaults_window_size_to_the_documented_constants() {
+        let config = AppConfig::default();
+        assert_eq!(config.width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(config.height, DEFAULT_WINDOW_HEIGHT);
+        assert!(!config.capture_last_frame);
+    }
+
+    #[test]
+    fn parse_args_accepts_window_size_and_capture() {
+        let config = AppConfig::parse_args(["--width", "96", "--height", "64", "--capture"])
+            .expect("valid flags");
+        assert_eq!(config.width, 96);
+        assert_eq!(config.height, 64);
+        assert!(config.capture_last_frame);
+        // Flags are independent: --capture alone keeps the default size.
+        let config = AppConfig::parse_args(["--capture"]).expect("valid flags");
+        assert_eq!(
+            (config.width, config.height),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_window_dimensions() {
+        assert!(AppConfig::parse_args(["--width"]).is_err());
+        assert!(AppConfig::parse_args(["--width", "0"]).is_err());
+        assert!(AppConfig::parse_args(["--width", "tiny"]).is_err());
+        assert!(AppConfig::parse_args(["--height"]).is_err());
+        assert!(AppConfig::parse_args(["--height", "0"]).is_err());
+        assert!(AppConfig::parse_args(["--height", "-4"]).is_err());
     }
 }
