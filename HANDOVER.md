@@ -1,7 +1,7 @@
 # HANDOVER — Wave 22: Dynamic Horizontal Subchunk-Window Streaming (`IMPL-025`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave22-chunk-streaming` (from `main@4d8d2a6`; PR TBD)
+**Branch / PR:** `feat/wave22-chunk-streaming` (from `main@4d8d2a6`; PR #43, unmerged)
 **Scope:** `bol-client` no longer renders a static `3x1x3` demo grid. A new `bol-client::streaming` module owns a horizontal subchunk window around the camera's floor-divided subchunk center, loads chunks through a caller-supplied loader, neighbor-meshes only loaded window cells, skips work while the center is unchanged, and re-uploads the whole placed mesh set through the existing `Renderer::upload_subchunk_meshes_placed` when the camera crosses a `16`-block boundary. `bol-client` uses radius `1` seeded at the initial camera position so the initial `3x1x3` scene and logs are unchanged. No dependency or `bol-render`/`bol-world`/`bol-mesh` production-code changes.
 
 ## 1. What was implemented
