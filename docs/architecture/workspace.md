@@ -4,8 +4,9 @@
 
 Higher layers may depend on lower layers; cycles, upward edges, and
 dependencies missing from `tools/layers.json` are forbidden in CI. The table
-below reflects the current registry (`tools/layers.json`) after the
-`bol-render` (`L4`) -> `bol-mesh` (`L3`) registration in `IMPL-012`.
+below reflects the current registry (`tools/layers.json`); `IMPL-012`
+registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
+`bol-render` (`L4`) -> `bol-assets` (`L0`).
 
 | Layer | Crate | Allowed workspace dependencies |
 | :--- | :--- | :--- |
@@ -19,7 +20,7 @@ below reflects the current registry (`tools/layers.json`) after the
 | 2 | `bol-session` | `bol-core`, `bol-codec`, `bol-raknet`, `bol-protocol`, `bol-auth` |
 | 3 | `bol-mesh` | `bol-world` |
 | 3 | `bol-cli` | `bol-core`, `bol-raknet` |
-| 4 | `bol-render` | `bol-core`, `bol-mesh` |
+| 4 | `bol-render` | `bol-core`, `bol-mesh`, `bol-assets` |
 
 Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
 (future platform layers), `bol-client` (application layer above `bol-render`).

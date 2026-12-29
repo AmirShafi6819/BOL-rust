@@ -94,3 +94,23 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - GL swapchain surfaces are render-attachment-only (reject `COPY_SRC`), so added an offscreen scene target (`create_color_target`) + fullscreen blit `BlitPipeline`; scene renders to the offscreen texture, blit presents to surface, capture reads back from the scene texture. Surface usage is now `RENDER_ATTACHMENT` only.
 - `cargo clippy -p bol-render --all-targets -- -D warnings` PASS; `cargo test -p bol-render --all-targets` 34/34 PASS on real display/GPU.
 - Next: full workspace fmt/clippy/test, docs sync (HANDOVER/task-registry/UNK/evidence/parity), push/update PR #17 and merge.
+
+## 2026-12-29 — Wave 10 terrain atlas (`IMPL-013`) started
+
+- Branch `feat/wave10-terrain-atlas` from `main@b85ad5a`.
+- Plan: new `bol-render/src/atlas.rs` building 4x4 clean-room fallback atlas from `bol-assets` tiles; shader decodes `uv_corner` + `texture_layer_id` to sample the atlas grid; `Renderer::new` binds fallback atlas by default; `Renderer::upload_terrain_atlas(width,height,rgba)` replaces it (validates multiples of 16); new `tests/renderer_atlas.rs` verifies tile selection, corner mapping, invalid uploads; update smoke quads to proper corners + stone tile.
+
+## 2026-12-29 — IMPL-013 terrain atlas implemented
+
+- New `bol-render/src/atlas.rs`: 4x4 (64x64) clean-room fallback atlas from `bol-assets` 16x16 tiles (slot 0 missing checkerboard, 1..=9 catalog blocks, unused slots missing), `tile_index_for_block`, tile size 16 contract.
+- Shader now samples atlas using `texture_layer_id` and `uv_corner` in bol-mesh `face_corners` order (0=BL,1=BR,2=TR,3=TL); textureDimensions-derived grid; nearest-safe texel-center quantization; out-of-grid layer -> tile 0.
+- `Renderer::new` binds fallback atlas by default; `upload_terrain_atlas(width,height,rgba)` validates 16-multiples/length and keeps old atlas on error; `terrain_atlas_dimensions()`.
+- Caught/fixed real UV ordering bug via corner-texel test (uv_corner is Gray-code BL/BR/TR/TL, not binary bits). Smoke quads updated to correct corners + stone tile.
+- `bol-render` depends on `bol-assets` (layers.json + workspace docs updated).
+- Verified: clippy -p bol-render -D warnings PASS; `cargo test -p bol-render --all-targets` 38/38 PASS (34 unit + 4 integration).
+- Next: update task registry/parity/evidence/HANDOVER, full workspace verification, push/PR/merge.
+
+## 2026-12-29 — Wave 10 full verification + PR #18
+
+- Full workspace verification PASS: fmt --check, clippy --workspace --all-targets -D warnings, cargo test --workspace, check_layers, check_public_tree.
+- Code commit `5443143` pushed; PR #18 opened. HANDOVER.md rewritten for Wave 10 with next task IMPL-014 (`bol-client` persistent main-thread loop + camera input).
