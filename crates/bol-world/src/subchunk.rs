@@ -40,7 +40,8 @@ pub enum SubChunkError {
     },
     /// `Data3D` payload shorter than the 512-byte heightmap.
     TruncatedHeightmap,
-    /// Invalid `Data3D` biome section header byte (expected `0xFF` or `(bpb << 1) | 1`).
+    /// Invalid or misplaced `Data3D` biome section header (e.g. an inherit
+    /// sentinel in the first section).
     InvalidBiomeHeader(u8),
     /// Too many `Data3D` biome sections (exceeds `MAX_BIOME_SECTIONS`).
     TooManyBiomeSections(usize),

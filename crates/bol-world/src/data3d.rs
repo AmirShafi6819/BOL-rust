@@ -5,17 +5,40 @@
 //! - Heightmap: `512` bytes (`256` entries × 2-byte LE, column index `(z << 4) | x`).
 //!   Stored raw as `[i16; 256]` (caller applies dimension `min_y` semantics; verify
 //!   raw `u16` offset vs signed `i16` against a live `1.21.50`/`1.21.51` save).
-//! - Followed by bottom-to-top `16x16x16` 3D biome sections (`YZX` order):
-//!   - Header byte `0xFF` (`bpb == 0x7F`, bit `0 == 1`): inherit/copy from previous section.
-//!   - Header byte `(bpb << 1) | 1`: `bpb == 0` writes 1 `i32 LE` biome ID with no word array
-//!     and no palette length; `bpb > 0` writes `word_count` × `u32 LE`, `u32 LE` palette
-//!     length, and `palette_len` × `i32 LE` numeric biome IDs.
+//! - Followed by bottom-to-top `16x16x16` 3D biome sections (`YZX` order).
+//!   Modern chunk versions (`>= 40`, including `1.21.50`/`1.21.51`) carry `24`
+//!   sections covering world Y `-64..=319`; older `1.18` betas carried
+//!   `25`/`32`/`65`. This standalone codec is version-agnostic and accepts any
+//!   count up to [`MAX_BIOME_SECTIONS`]; the chunk/version layer enforces the
+//!   per-version count.
+//!   - Header byte is `bpb << 1` (bit `0 == 0` on disk); decoders take
+//!     `header >> 1` as the bits-per-block value.
+//!   - `bpb == 127` (header `0xFE` or `0xFF`): inherit/copy the previous section
+//!     verbatim, consuming no further bytes. A sentinel in the first section is
+//!     invalid.
+//!   - `bpb == 0` (header `0x00`): no packed words and **no palette length**;
+//!     one `i32 LE` biome ID follows and is repeated for all 4096 cells.
+//!   - `bpb > 0` (header `bpb << 1`): `word_count` × `u32 LE` packed `YZX`
+//!     indices, `i32 LE` palette length, then `palette_len` × `i32 LE` biome IDs.
+//!
+//! Wire format verified against pinned `pmmp/PocketMine-MP@5.44.3`
+//! `src/world/format/io/leveldb/LevelDB.php` (`deserialize3dBiomes`,
+//! `deserializeBiomePalette`, `serializeBiomePalette`,
+//! `getExpected3dBiomesCount`) and `src/world/format/Chunk.php`
+//! (`MIN_SUBCHUNK_INDEX = -4`, `MAX_SUBCHUNK_INDEX = 19`).
 
 use crate::subchunk::{SUBCHUNK_VOLUME, SubChunkError, VALID_BPB, yzx_index};
 use bol_codec::{ByteReader, ByteWriter};
 
 /// Wire header byte marking a biome section that inherits/copies the previous section.
+///
+/// Decoding checks `header >> 1 == 127`, so both `0xFE` and `0xFF` are
+/// accepted as the sentinel; encoding canonicalizes to `0xFF`.
 pub const BIOME_SECTION_INHERIT_HEADER: u8 = 0xFF;
+
+/// Sentinel bits-per-block value (`header >> 1 == 127`) meaning "copy the
+/// previous biome section verbatim".
+pub const BIOME_SENTINEL_BPB: u8 = 127;
 
 /// Maximum number of biome sections accepted when decoding an untrusted `Data3D` record.
 pub const MAX_BIOME_SECTIONS: usize = 32;
@@ -48,15 +71,15 @@ impl BiomeSection {
     }
 
     /// Decodes one `Data3D` biome section from `r`.
+    ///
+    /// The disk header is `bpb << 1`; decoding uses `header >> 1`, so the
+    /// inherit sentinel matches both `0xFE` and `0xFF` (PMMP-compatible).
     pub fn decode(r: &mut ByteReader<'_>) -> Result<Self, SubChunkError> {
         let header = r.read_u8()?;
-        if header == BIOME_SECTION_INHERIT_HEADER {
+        let bpb = header >> 1;
+        if bpb == BIOME_SENTINEL_BPB {
             return Ok(Self::Inherit);
         }
-        if (header & 0x01) == 0 {
-            return Err(SubChunkError::InvalidBiomeHeader(header));
-        }
-        let bpb = header >> 1;
         if !VALID_BPB.contains(&bpb) {
             return Err(SubChunkError::InvalidBitsPerBlock(bpb));
         }
@@ -111,7 +134,7 @@ impl BiomeSection {
         })
     }
 
-    /// Encodes this biome section into `w` using disk `Data3D` format (`bit 0 = 1`).
+    /// Encodes this biome section into `w` using disk `Data3D` format (`bpb << 1`).
     pub fn encode(&self, w: &mut ByteWriter) -> Result<(), SubChunkError> {
         match self {
             Self::Inherit => {
@@ -146,7 +169,7 @@ impl BiomeSection {
                             palette_len: 1,
                         });
                     }
-                    w.write_u8(0x01);
+                    w.write_u8(0x00);
                     w.write_i32_le(palette[0]);
                     return Ok(());
                 }
@@ -170,7 +193,7 @@ impl BiomeSection {
                     }
                 }
 
-                w.write_u8((bpb << 1) | 1);
+                w.write_u8(bpb << 1);
                 let blocks_per_word = 32usize / usize::from(bpb);
                 let mut cursor = 0usize;
                 while cursor < SUBCHUNK_VOLUME {
@@ -199,7 +222,8 @@ impl BiomeSection {
 pub struct Data3D {
     /// Raw 256-entry (`16x16`) heightmap (`(z << 4) | x`).
     pub heightmap: [i16; 256],
-    /// Bottom-to-top 3D biome sections (typically 25 sections in modern Bedrock).
+    /// Bottom-to-top 3D biome sections (`24` for modern chunk versions `>= 40`,
+    /// older betas used `25`/`32`/`65`).
     pub biome_sections: Vec<BiomeSection>,
 }
 
@@ -221,7 +245,13 @@ impl Data3D {
                     biome_sections.len() + 1,
                 ));
             }
-            biome_sections.push(BiomeSection::decode(&mut r)?);
+            let section = BiomeSection::decode(&mut r)?;
+            if biome_sections.is_empty() && matches!(section, BiomeSection::Inherit) {
+                return Err(SubChunkError::InvalidBiomeHeader(
+                    BIOME_SECTION_INHERIT_HEADER,
+                ));
+            }
+            biome_sections.push(section);
         }
         Ok(Self {
             heightmap,

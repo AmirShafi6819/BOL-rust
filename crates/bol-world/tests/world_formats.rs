@@ -26,7 +26,7 @@ fn data3d_round_trip_with_uniform_paletted_and_inherit() {
         },
         BiomeSection::Inherit, // inherits section 1
     ];
-    sections.resize(25, BiomeSection::Inherit);
+    sections.resize(24, BiomeSection::Inherit);
 
     let data = Data3D {
         heightmap,
@@ -41,8 +41,8 @@ fn data3d_round_trip_with_uniform_paletted_and_inherit() {
     assert_eq!(decoded.biome_at(0, 0, 0, 0), Some(1));
     assert_eq!(decoded.biome_at(1, 2, 4, 9), Some(42));
     assert_eq!(decoded.biome_at(2, 2, 4, 9), Some(42));
-    assert_eq!(decoded.biome_at(24, 15, 15, 15), Some(4));
-    assert_eq!(decoded.biome_at(25, 0, 0, 0), None);
+    assert_eq!(decoded.biome_at(23, 15, 15, 15), Some(4));
+    assert_eq!(decoded.biome_at(24, 0, 0, 0), None);
 }
 
 #[test]
@@ -52,11 +52,21 @@ fn data3d_golden_uniform_and_inherit_bytes() {
         biome_sections: vec![BiomeSection::uniform(1), BiomeSection::Inherit],
     };
     let bytes = data.encode().unwrap();
-    // 512-byte heightmap + [0x01, 0x01, 0x00, 0x00, 0x00] + [0xFF]
+    // 512-byte heightmap + even bpb=0 header [0x00] + i32 LE biome 1 + inherit header [0xFF]
     assert_eq!(bytes.len(), 512 + 5 + 1);
     assert_eq!(
         &bytes[512..],
-        &[0x01, 0x01, 0x00, 0x00, 0x00, BIOME_SECTION_INHERIT_HEADER]
+        &[0x00, 0x01, 0x00, 0x00, 0x00, BIOME_SECTION_INHERIT_HEADER]
+    );
+
+    // PMMP decodes the inherit sentinel from `header >> 1 == 127`, so 0xFE
+    // is accepted on read too.
+    let mut sentinel_fe = vec![0u8; 512];
+    sentinel_fe.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0xFE]);
+    let decoded = Data3D::decode(&sentinel_fe).unwrap();
+    assert_eq!(
+        decoded.biome_sections,
+        vec![BiomeSection::uniform(1), BiomeSection::Inherit]
     );
 }
 
@@ -68,26 +78,41 @@ fn data3d_rejects_truncated_and_excess_sections() {
     ));
 
     let mut too_many = vec![0u8; 512];
+    too_many.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00]);
     too_many.extend(std::iter::repeat_n(
         BIOME_SECTION_INHERIT_HEADER,
-        MAX_BIOME_SECTIONS + 1,
+        MAX_BIOME_SECTIONS,
     ));
-    assert!(Data3D::decode(&too_many).is_err());
+    assert!(matches!(
+        Data3D::decode(&too_many),
+        Err(SubChunkError::TooManyBiomeSections(33))
+    ));
 
-    // Invalid bpb byte (7 << 1 | 1 = 15)
+    // Invalid bpb value (7 << 1 = 14 -> bpb 7, not a valid width).
     let mut bad_bpb = vec![0u8; 512];
-    bad_bpb.push((7 << 1) | 1);
+    bad_bpb.push(7 << 1);
     assert!(matches!(
         Data3D::decode(&bad_bpb),
         Err(SubChunkError::InvalidBitsPerBlock(7))
     ));
 
-    // Cleared bit 0 header must be rejected on disk Data3D.
-    let mut bad_bit0 = vec![0u8; 512];
-    bad_bit0.push(0x04);
+    // A leading inherit sentinel has no previous section to copy.
+    let mut leading_inherit = vec![0u8; 512];
+    leading_inherit.push(BIOME_SECTION_INHERIT_HEADER);
     assert!(matches!(
-        Data3D::decode(&bad_bit0),
-        Err(SubChunkError::InvalidBiomeHeader(0x04))
+        Data3D::decode(&leading_inherit),
+        Err(SubChunkError::InvalidBiomeHeader(
+            BIOME_SECTION_INHERIT_HEADER
+        ))
+    ));
+
+    // A truncated even-header bpb=2 section reports a codec error, not a
+    // header-format rejection.
+    let mut truncated_bpb2 = vec![0u8; 512];
+    truncated_bpb2.push(2 << 1);
+    assert!(matches!(
+        Data3D::decode(&truncated_bpb2),
+        Err(SubChunkError::Codec(_))
     ));
 }
 
@@ -104,11 +129,11 @@ fn data3d_non_pow2_bpb_and_edge_cases() {
     };
     let d3 = Data3D {
         heightmap: [0i16; 256],
-        biome_sections: vec![BiomeSection::Inherit, sec3],
+        biome_sections: vec![sec3, BiomeSection::Inherit],
     };
     let decoded = Data3D::decode(&d3.encode().unwrap()).unwrap();
-    // Leading Inherit resolves to None.
-    assert_eq!(decoded.biome_at(0, 0, 0, 0), None);
+    assert_eq!(decoded.biome_at(0, 0, 0, 0), Some(6));
+    assert_eq!(decoded.biome_at(0, 15, 15, 15), Some(4));
     assert_eq!(decoded.biome_at(1, 0, 0, 0), Some(6));
     assert_eq!(decoded.biome_at(1, 15, 15, 15), Some(4));
 

@@ -279,3 +279,9 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy `-D warnings`; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 28, bol-assets 29, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
+
+## 2026-12-30 — PR #37 Data3D wire-format fix (`feat/pr25-world-data3d-leveldat`)
+
+- During PR review, compared PR #25/PR #37's `Data3D` codec against pinned `pmmp/PocketMine-MP@5.44.3` `LevelDB.php`/`Chunk.php` and found a wire-format defect: the codec required/emitted odd header bytes `(bpb << 1) | 1` and rejected even headers, while real Bedrock/PMMP writes `bpb << 1` and decodes `header >> 1`.
+- Fixed `crates/bol-world/src/data3d.rs`: decode uses `header >> 1` (`127` sentinel accepted for `0xFE`/`0xFF`; leading sentinel rejected with `InvalidBiomeHeader`), encode writes `bpb << 1` (`0x00` for `bpb==0`), updated module docs with pinned PMMP citations and 24-section modern layout (`MAX_BIOME_SECTIONS=32` still caps untrusted input; version-specific count left to chunk layer). Updated `crates/bol-world/tests/world_formats.rs` golden bytes and edge tests; `docs/research/evidence-ledger.md` `EV-038`; `UNK-005`; task-registry `IMPL-005` note; `subchunk.rs` error docs.
+- Fixes the Data3D half only; the `level_dat.rs` codec was unaffected. Also recorded (not on this branch) that unopened branch `feat/wave12b-world-data3d-chunk-assembly-v4` has the correct Data3D layout but keys subchunks by slot `0..24` instead of signed world section Y `-4..=19`.
