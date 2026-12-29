@@ -686,7 +686,7 @@ mod tests {
                 "grass_side": {"textures": "textures/blocks/grass_side"}
             }
         }"#;
-        pack.write("textures/terrain_texture.json", json.as_bytes());
+        pack.write("textures/terrain_texture.json", json);
         pack.write(
             "textures/blocks/grass_top.png",
             &solid_png(16, 16, [255, 255, 255, 255]),
@@ -704,7 +704,7 @@ mod tests {
         // clean-room procedural grass-side tile (green band over dirt).
         let pack2 = TempPack::new("grassside-fallback");
         let json2 = br#"{"texture_data":{"grass_top":{"textures":"textures/blocks/grass_top"}}}"#;
-        pack2.write("textures/terrain_texture.json", json2.as_bytes());
+        pack2.write("textures/terrain_texture.json", json2);
         pack2.write(
             "textures/blocks/grass_top.png",
             &solid_png(16, 16, [255, 255, 255, 255]),

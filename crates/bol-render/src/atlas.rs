@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(
             atlas_pixel(&atlas, TILE_SIZE, 3 * TILE_SIZE),
             [0xF8, 0x00, 0xF8, 0xFF],
-            "slot 12 (col 0, row 3) stays the missing-texture tile"
+            "slot 13 (col 1, row 3) stays the missing-texture tile"
         );
     }
 }
