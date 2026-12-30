@@ -541,6 +541,30 @@ impl<F: Files> WorldStore<F> {
     }
 }
 
+impl<F: Files> crate::chunk::ChunkRecordStore for WorldStore<F> {
+    fn get_record(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, crate::chunk::ChunkRecordError> {
+        self.get(key)
+            .map_err(|e| crate::chunk::ChunkRecordError::new(e.to_string()))
+    }
+
+    fn put_record(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), crate::chunk::ChunkRecordError> {
+        self.put(key, value)
+            .map_err(|e| crate::chunk::ChunkRecordError::new(e.to_string()))
+    }
+
+    fn delete_record(&mut self, key: &[u8]) -> Result<(), crate::chunk::ChunkRecordError> {
+        self.delete(key)
+            .map_err(|e| crate::chunk::ChunkRecordError::new(e.to_string()))
+    }
+}
+
 impl WorldStore<StdFiles> {
     /// Opens a world's LevelDB database on disk at `dir`.
     pub fn open_on_disk(
@@ -1839,5 +1863,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// End-to-end `IMPL-033` chunk column persistence on disk: version `41`,
+    /// `Data3D` with 24 biome sections, signed-Y subchunks (`-4` and `19`),
+    /// finalization byte, and block entities roundtrip across flush/close/reopen
+    /// and delete cleanly.
+    #[test]
+    fn full_chunk_column_roundtrips_and_deletes_on_disk() {
+        use crate::chunk::{
+            CHUNK_VERSION_1_21_40, ChunkColumn, ChunkFinalization, delete_chunk, load_chunk,
+            store_chunk,
+        };
+        use crate::data3d::{BIOME_SECTION_COUNT, BiomeSection, Data3D};
+        use crate::subchunk::{PaletteEntry, PalettedStorage, SUBCHUNK_VOLUME, SubChunk};
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bol-world-chunk-column-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        fn persistent_block(name: &str) -> BTreeMap<String, bol_nbt::Tag> {
+            let mut block = BTreeMap::new();
+            block.insert("name".into(), bol_nbt::Tag::String(name.into()));
+            block.insert("version".into(), bol_nbt::Tag::Int(18_100_000));
+            block
+        }
+
+        let pos = ChunkPos::new(12, -34);
+        let dim = DimensionId::Overworld;
+        let mut column = ChunkColumn::new(CHUNK_VERSION_1_21_40, pos, dim).unwrap();
+        let mut data3d = Data3D {
+            heightmap: [0i16; 256],
+            sections: vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+        };
+        data3d.heightmap[0] = -64;
+        data3d.heightmap[255] = 319;
+        data3d.sections[23] = BiomeSection::uniform(193);
+        column.data3d = Some(data3d);
+        column
+            .set_subchunk(
+                -4,
+                SubChunk {
+                    version: 9,
+                    subchunk_y: Some(-4),
+                    layers: vec![PalettedStorage {
+                        is_runtime: false,
+                        bits_per_block: 0,
+                        palette: vec![PaletteEntry::Persistent(persistent_block("minecraft:air"))],
+                        indices: vec![0; SUBCHUNK_VOLUME],
+                    }],
+                },
+            )
+            .unwrap();
+        column
+            .set_subchunk(
+                19,
+                SubChunk {
+                    version: 8,
+                    subchunk_y: None,
+                    layers: vec![PalettedStorage {
+                        is_runtime: false,
+                        bits_per_block: 0,
+                        palette: vec![PaletteEntry::Persistent(persistent_block(
+                            "minecraft:stone",
+                        ))],
+                        indices: vec![0; SUBCHUNK_VOLUME],
+                    }],
+                },
+            )
+            .unwrap();
+        column.finalization = ChunkFinalization::NeedsPopulation;
+        let mut chest = BTreeMap::new();
+        chest.insert("id".into(), bol_nbt::Tag::String("minecraft:chest".into()));
+        chest.insert("x".into(), bol_nbt::Tag::Int(12));
+        column.block_entities = vec![chest];
+
+        {
+            let mut store = WorldStore::open_on_disk(&dir, true).expect("create on-disk store");
+            store_chunk(&mut store, &column).expect("store column");
+            let minus_four_key = encode_chunk_key(LevelDbKey {
+                chunk: pos,
+                dimension: dim,
+                tag: ChunkKeyTag::SubChunkPrefix as u8,
+                subchunk_y: Some(-4),
+            });
+            assert_eq!(*minus_four_key.last().unwrap(), 0xFC);
+            assert!(store.get(&minus_four_key).unwrap().is_some());
+            store.flush().unwrap();
+            store.close(true).unwrap();
+        }
+
+        {
+            let mut reopened = WorldStore::open_on_disk(&dir, false).expect("reopen store");
+            let loaded = load_chunk(&mut reopened, pos, dim)
+                .expect("load column")
+                .expect("column exists after store");
+            assert_eq!(loaded, column);
+            assert_eq!(loaded.biome(0, 319, 0), Some(193));
+            assert!(delete_chunk(&mut reopened, pos, dim).expect("delete column"));
+            assert_eq!(load_chunk(&mut reopened, pos, dim).unwrap(), None);
+            reopened.flush().unwrap();
+            reopened.close(true).unwrap();
+        }
+
+        {
+            let mut reopened = WorldStore::open_on_disk(&dir, false).expect("final reopen");
+            assert_eq!(load_chunk(&mut reopened, pos, dim).unwrap(), None);
+            reopened.close(true).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

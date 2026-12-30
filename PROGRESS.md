@@ -357,3 +357,13 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: `IMPL-032`, `EV-045`, parity `SYS-05`, taxonomy `BOL.07.02`, `HANDOVER.md`.
 
 - PR #51 opened against `main` (unmerged, stacked on PR #50); docs synced and committed.
+
+## 2026-12-30 — Wave 30 (IMPL-033) full Data3D + signed-Y chunk records
+
+- Branch `feat/wave30-chunk-records` from `feat/wave29-legacy-actor-list@8bdb373` (stacked on PR #51).
+- Implemented `crates/bol-world/src/data3d.rs` (`Data3D` 24-section biome codec, YZX words, `127` repeat sentinel, `bpb == 0` single biome, biome queries) and `crates/bol-world/src/chunk.rs` (`ChunkColumn` signed-Y `-4..=19` with `-4 -> 0xFC`, `0x2C` versions 40/41, `0x2B` Data3D, `0x2F` subchunks, one-byte `0x36` finalization, concatenated `0x31` block entities, `load_chunk`/`store_chunk`/`delete_chunk`, `ChunkRecordStore`); hardened `SubChunk` trailing/palette/v9-Y validation; `WorldStore` implements `ChunkRecordStore`; corrected `0x36` docs.
+- Tests: `bol-world --features leveldb-storage` 40 unit + 3 `actor_storage` + new `tests/chunk_records.rs` 2 + 7 `level_dat`; all pass.
+- Gates passed: fmt check, workspace clippy, feature clippy, workspace tests (`DISPLAY=:0.0`, 43 `test result: ok` entries, 0 failures), feature tests (40+3+2+7), check_layers (15), check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: `IMPL-033`, `EV-046`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006`, `HANDOVER.md`.
+
+- PR #52 opened against `main` (unmerged, stacked on PR #51); docs synced and committed.
