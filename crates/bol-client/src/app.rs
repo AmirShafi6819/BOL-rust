@@ -3,11 +3,14 @@
 //! [`run`] builds a winit 0.30 [`EventLoop`] on the calling (main) thread,
 //! creates the OS window once in [`ApplicationHandler::resumed`], creates the
 //! long-lived [`Renderer`] bound to that window, uploads the world-placed
-//! clean-room demo subchunk scene (`3x1x3` grid at `16`-block spacing), and
-//! then drives frames from `WindowEvent::RedrawRequested` until
-//! `CloseRequested`, Escape, or the optional `--frames N` smoke limit. Each
-//! frame the renderer applies view-frustum culling to placed subchunks; the
-//! first frame logs drawn vs. culled mesh-bucket counts.
+//! clean-room demo subchunk scene (`3x1x3` grid at `16`-block spacing) through
+//! [`crate::streaming::ChunkStreamer`], and then drives frames from
+//! `WindowEvent::RedrawRequested` until `CloseRequested`, Escape, or the
+//! optional `--frames N` smoke limit. When camera movement crosses a subchunk
+//! boundary the streamer rebuilds the loaded window (load/unload + neighbor
+//! remesh) and the renderer replaces the uploaded mesh set. Each frame the
+//! renderer applies view-frustum culling to placed subchunks; the first frame
+//! logs drawn vs. culled mesh-bucket counts.
 //!
 //! Input is wired synchronously: keyboard events feed
 //! [`CameraController::set_key`], raw mouse motion (`DeviceEvent::MouseMotion`
@@ -34,6 +37,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
+use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS};
 
 /// Default inner window width in logical pixels.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 960;
@@ -306,6 +310,7 @@ struct ClientApp {
     config: AppConfig,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    streamer: Option<ChunkStreamer>,
     controller: CameraController,
     started_at: Option<Instant>,
     last_frame: Instant,
@@ -328,6 +333,7 @@ impl ClientApp {
             config,
             window: None,
             renderer: None,
+            streamer: None,
             controller: CameraController::new(),
             started_at: None,
             last_frame: Instant::now(),
@@ -415,6 +421,32 @@ impl ClientApp {
         let mut camera = *renderer.camera();
         self.controller.apply_movement(&mut camera, dt);
         renderer.update_camera(&camera);
+
+        if let Some(streamer) = self.streamer.as_mut()
+            && let Some(update) =
+                streamer.update(camera.position, |_| Some(demo_scene::build_demo_storage()))
+        {
+            let scene = streamer.scene();
+            let mesh_count = renderer.upload_subchunk_meshes_placed(scene);
+            let subchunk_count = scene.len();
+            println!(
+                "bol-client: stream window -> chunk ({}, {}): {} subchunk(s), {} mesh bucket(s) \
+                 (opaque={} cutout={} translucent={}; +{} loaded, -{} unloaded, generation {})",
+                update.center.x,
+                update.center.z,
+                subchunk_count,
+                mesh_count,
+                renderer.mesh_count_for_pass(MaterialPass::Opaque),
+                renderer.mesh_count_for_pass(MaterialPass::Cutout),
+                renderer.mesh_count_for_pass(MaterialPass::Translucent),
+                update.added,
+                update.removed,
+                update.generation,
+            );
+            self.mesh_count = mesh_count;
+            self.subchunk_count = subchunk_count;
+        }
+
         // On the configured final frame, read the frame back (visible-
         // geometry verification / screenshots); every other frame takes the
         // cheap present-only path.
@@ -582,9 +614,14 @@ impl ApplicationHandler for ClientApp {
             }
         }
 
-        let scene = demo_scene::build_demo_scene();
+        let mut streamer = ChunkStreamer::new(DEFAULT_STREAM_RADIUS);
+        let initial_stream = streamer
+            .update(camera.position, |_| Some(demo_scene::build_demo_storage()))
+            .expect("first stream update always establishes the center chunk");
+        let scene = streamer.scene();
         let subchunk_count = scene.len();
-        let mesh_count = renderer.upload_subchunk_meshes_placed(&scene);
+        debug_assert_eq!(initial_stream.loaded, subchunk_count);
+        let mesh_count = renderer.upload_subchunk_meshes_placed(scene);
         let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
         let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
         let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);
@@ -599,6 +636,7 @@ impl ApplicationHandler for ClientApp {
 
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
+        self.streamer = Some(streamer);
         self.mesh_count = mesh_count;
         self.subchunk_count = subchunk_count;
         self.adapter_name = Some(adapter_name);

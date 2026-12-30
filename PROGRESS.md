@@ -280,6 +280,22 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
 
+## 2026-12-30 — Wave 22 start: IMPL-025 dynamic subchunk-window streaming (branch `feat/wave22-chunk-streaming`)
+
+- Branch created from `main@4d8d2a6` (PR #42 left open/unmerged on `feat/wave21-cutout-mipmaps`).
+- Next task chosen from `IMPL-006` remaining gap: client still renders a fixed `3x1x3` demo grid with no dynamic chunk loading.
+- Plan: new `bol-client::streaming` (`ChunkPos`, `ChunkStreamer`, `StreamUpdate`) streams a configurable horizontal window around the camera's floor-divided subchunk center, loads chunks through a caller-provided loader, neighbor-meshes only loaded window chunks (loaded-neighbor culling, no unloaded-border culling), skips re-meshing while the center is unchanged, and replaces the renderer's placed mesh set when the window shifts. Client uses radius `1` centered on initial camera `(8, 13.5, 24)` -> center chunk `(0, 1)` so initial `3x1x3` scene/logs stay identical. Real-window test extension proves streamed mesh replacement on GPU. Docs: `IMPL-025`, parity, `EV-037`, UNK-012 counts, HANDOVER/PROGRESS; PR left unmerged.
+
+## 2026-12-30 — Wave 22 implementation complete: IMPL-025 dynamic horizontal subchunk streaming
+
+- New `crates/bol-client/src/streaming.rs`: `ChunkPos` (floor-divided X/Z + world origin), `StreamUpdate`, `ChunkStreamer` (`(2r+1)^2` window around camera center, same-center fast path skips loader/remesh, loader returns `Option<PalettedStorage>`, loaded-coord added/removed stats, loaded-neighbor-only neighbor meshing, deterministic row-major `PlacedSubChunk` scene + non-empty bucket count). 4 unit tests added (`bol-client` lib 25 -> 29, total 32 with 3 integration).
+- `bol-client::app` now seeds radius `1` at initial camera `(8, 13.5, 24)` -> chunk `(0, 1)` (identical initial 9 subchunks / 27 buckets / logs), and on camera chunk-boundary crossing rebuilds the window and replaces the renderer scene via `upload_subchunk_meshes_placed`, logging `stream window -> chunk (x, z) ... (+added, -removed, generation N)`.
+- Real-window proof: extended `crates/bol-render/tests/frustum_culling.rs` replaces the placed scene with a single shifted red chunk (`uploaded=1`, `mesh_count=1`, camera x=16), asserting drawn=1/culled=0, zero green pixels from old window, red pixels rendering — passed on hardware GL radeonsi.
+- Gates PASS: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (40 test-result groups all ok, 0 failures: bol-render 41 lib + 9 integration = 50, bol-client 29 lib + 3 integration = 32, bol-mesh 11, bol-assets 29); `check_layers.py` (15 crates); `check_public_tree.py`; hardware GL `bol-client --frames 5` (radeonsi, atlas 64x64, 27 buckets, 18 drawn / 9 culled, exit 0).
+- Docs synced: task-registry `IMPL-025` + `IMPL-006`; parity `SYS-08`; evidence `EV-037`; `UNK-012`; `HANDOVER.md` rewritten for Wave 22.
+- Next: commit, push branch, open unmerged PR, verify CI, report.
+- PR opened unmerged: #43 `feat(client): stream dynamic horizontal subchunk window (IMPL-025)` (https://github.com/AmirShafi6819/BOL-rust/pull/43); commit `2ea18ea`; docs updated with PR number and pushed.
+- CI on PR #43 (`2a77105`): `build` pass (3m31s), both `check` jobs pass; mergeable, left open/unmerged for review.
 ## 2026-12-29 — PR integration delivery + Wave 21 start (IMPL-024 cutout-aware mipmaps)
 
 - PR safety audit + dedicated integration branches delivered (not merged; main untouched at `4d8d2a6`): PR #41 tint subset (`feat/pr35-biome-tint-palette`, `1a2b184`; closes gap from closed PR #35), PR #40 capture/fps/window flags port of #23 (`ad5b813`), PR #38 gameplay/world packet codecs port of #21 (`a481611`), PR #37 Data3D/`level.dat` codecs port of #25 (`01fee40`). Concurrent duplicate PR #39 fails CI (`check` fmt + `build` missing `face_tint_overrides` in `pack_atlas.rs:421`) and is not merged.
