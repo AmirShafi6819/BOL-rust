@@ -104,7 +104,7 @@
   - `BOL.07.03` SubChunk v8/v9 paletted storage (`bpb` `0/1/2/3/4/5/6/8/16`, `u32 LE` no-overflow packing, YZX `(x<<8)|(z<<4)|y`, multi-layer waterlogging, disk NBT vs network ZigZag palettes) — `[STRONG]`, `Specified`
   - `BOL.07.04` `Data3D` heightmap (256 × `i16 LE`) & 3D biome section reader — `[STRONG]` / `[HYPOTHESIS]`, `Specified`
   - `BOL.07.05` LevelDB storage engine adapter (`bedrock-crustaceans/leveldb` pure-Rust type `0/1/2/4` blocks) — `[VERIFIED]`, `Planned`
-  - `BOL.07.06` World lifecycle (`level.dat` + `db/` creation defaults, `create`/`open_existing`/`save`/`delete`, metadata validation and symlink-safe delete implemented via `WorldDirectory`, `IMPL-028`/`IMPL-029`; live BDS crash recovery/`level.dat_old`/`levelname.txt` planned) — `[VERIFIED]`, `Partially Implemented`
+  - `BOL.07.06` World lifecycle (`level.dat` + `db/` creation defaults, `create`/`open_existing`/`save`/`delete`, metadata validation, symlink-safe delete, and resilient sorted world discovery via `list_worlds`, `IMPL-028`..`IMPL-030`; live BDS crash recovery/`level.dat_old`/`levelname.txt` planned) — `[VERIFIED]`, `Partially Implemented`
   - `BOL.07.07` Block, Item, Biome (`pale_garden = 193`), and Recipe registries — `[STRONG]`, `Planned`
 - **Dependencies:** `BOL.01`, `BOL.02`, `BOL.03` (Layer 2)
 - **Known Unknowns:** `Data3D` biome axis order (Y-fastest vs X-fastest), `0xFF` sentinel, `0x2C` version byte, `bpb == 0` palette length.

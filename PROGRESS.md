@@ -311,3 +311,16 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; feature `bol-world` clippy; `DISPLAY=:0.0 cargo test --workspace`; `cargo test -p bol-world --features leveldb-storage`; `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
 - Docs synced: task-registry `IMPL-029` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-042`; `UNK-006`; taxonomy `BOL.07.06`; `HANDOVER.md` updated.
 - PR #48 opened against `main` (unmerged); docs sync commit updates registry/handover PR number and triggers PR CI checks.
+
+## 2026-12-30 — Wave 27 (IMPL-030) world discovery/listing started
+
+- Branched `feat/wave27-world-listing` from `feat/wave26-world-lifecycle@aeb565e` (IMPL-028/029 stay on unmerged PR #46/#48; `main == origin/main == 4d8d2a6`).
+- Plan: add `list_worlds(worlds_root) -> Result<WorldList, WorldDirectoryError>` + `WorldInfo`/`SkippedWorld`/`WorldList` in `storage.rs` (feature `leveldb-storage`): scan real directories (ignore files/symlinks), skip dirs without `level.dat` file + `db/` dir (`NotAWorld`), bounded decode + `validate_world_metadata` each world (`LevelDat`/`Metadata` errors skipped, not fatal), sort valid worlds by `LastPlayed` descending then `LevelName` then path, skipped paths deterministic; tests for sorted listing, skip reasons, ignored files/symlinks, missing/file root errors; docs `IMPL-030`/`EV-043`.
+
+## 2026-12-30 — IMPL-030 implementation complete (pre-commit)
+
+- `storage.rs`: added `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds`; scans only real directories (ignores files/symlinks), validates each layout + bounded `level.dat` + inline metadata, reports corrupt candidates in `skipped`, sorts worlds by `LastPlayed` desc then `LevelName` then root path; root read errors propagate `Io`.
+- `lib.rs`: re-exports `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds` under `leveldb-storage`.
+- Tests: feature `leveldb-storage` unit 16 -> 17 (`list_worlds_sorts_valid_worlds_and_reports_skipped_candidates` with time/name/path tie-breaks, missing-db/malformed/missing-NetworkVersion skip errors, ignored file/symlink, missing/file/empty roots).
+- Docs synced: task-registry `IMPL-030`, parity `SYS-05`, evidence `EV-043`, taxonomy `BOL.07.06`, `HANDOVER.md`.
+- PR #49 opened against `main` (unmerged); docs sync commit records PR number and triggers PR CI.
