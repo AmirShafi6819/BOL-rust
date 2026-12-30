@@ -193,7 +193,9 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
         placed_chunk(ORIGIN_RED, TILE_RED),
         placed_chunk(ORIGIN_GREEN, TILE_GREEN),
     ];
-    let uploaded = renderer.upload_subchunk_meshes_placed(&scene);
+    let uploaded = renderer
+        .upload_subchunk_meshes_placed(&scene)
+        .expect("opaque placed scene upload must succeed");
     assert_eq!(uploaded, 2, "two opaque meshes uploaded");
     assert_eq!(renderer.mesh_count(), 2);
 
@@ -307,7 +309,9 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
     //    streaming re-upload path (`upload_subchunk_meshes_placed` replaces,
     //    never appends) on the real GPU.
     let shifted_scene = [placed_chunk([8.0, 0.0, -8.0], TILE_RED)];
-    let uploaded = renderer.upload_subchunk_meshes_placed(&shifted_scene);
+    let uploaded = renderer
+        .upload_subchunk_meshes_placed(&shifted_scene)
+        .expect("streamed replacement upload must succeed");
     assert_eq!(
         uploaded, 1,
         "streamed replacement uploads only the new chunk"

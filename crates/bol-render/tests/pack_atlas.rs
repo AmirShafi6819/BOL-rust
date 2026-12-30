@@ -294,7 +294,9 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     assert_eq!(renderer.terrain_atlas_dimensions(), (64, 64));
 
     // Stone tile at world origin (0,0,0): pack PNG cyan must render.
-    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_STONE));
+    renderer
+        .upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_STONE))
+        .expect("stone chunk upload must succeed");
     let mut camera = *renderer.camera();
     camera.position = Vec3::new(8.0, 8.0, 24.0);
     camera.yaw = 0.0;
@@ -310,7 +312,9 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     );
 
     // Sand tile (no pack entry): clean-room fallback tile must render.
-    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_SAND));
+    renderer
+        .upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_SAND))
+        .expect("sand chunk upload must succeed");
     let frame = renderer
         .render_and_capture()
         .map_err(|e| format!("sand capture failed: {e}"))?;
@@ -349,7 +353,9 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     renderer
         .upload_terrain_atlas(layered.width, layered.height, &layered.rgba)
         .map_err(|e| format!("layered atlas upload failed: {e}"))?;
-    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_STONE));
+    renderer
+        .upload_subchunk_mesh_at([0.0, 0.0, 0.0], &solid_chunk(TILE_STONE))
+        .expect("layered stone chunk upload must succeed");
     let frame = renderer
         .render_and_capture()
         .map_err(|e| format!("layered stone capture failed: {e}"))?;
@@ -434,10 +440,12 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
     };
     // Side face uses slot 11; its PNG's top rows are green and bottom rows
     // brown, and the rendered quad must be upright (green above brown).
-    renderer.upload_subchunk_mesh_at(
-        [0.0, 0.0, 0.0],
-        &solid_chunk(grass.texture_layer_for_face(Face::South)),
-    );
+    renderer
+        .upload_subchunk_mesh_at(
+            [0.0, 0.0, 0.0],
+            &solid_chunk(grass.texture_layer_for_face(Face::South)),
+        )
+        .expect("grass side chunk upload must succeed");
     let side_frame = renderer
         .render_and_capture()
         .map_err(|e| format!("grass side face capture failed: {e}"))?;
@@ -458,10 +466,12 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
         (Face::Up, "top", is_grass_top_green as fn([u8; 4]) -> bool),
         (Face::Down, "bottom", is_dirt_brown),
     ] {
-        renderer.upload_subchunk_mesh_at(
-            [0.0, 0.0, 0.0],
-            &solid_chunk(grass.texture_layer_for_face(face)),
-        );
+        renderer
+            .upload_subchunk_mesh_at(
+                [0.0, 0.0, 0.0],
+                &solid_chunk(grass.texture_layer_for_face(face)),
+            )
+            .expect("grass face chunk upload must succeed");
         let frame = renderer
             .render_and_capture()
             .map_err(|e| format!("grass {label} face capture failed: {e}"))?;

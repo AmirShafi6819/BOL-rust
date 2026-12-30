@@ -427,8 +427,15 @@ impl ClientApp {
                 streamer.update(camera.position, |_| Some(demo_scene::build_demo_storage()))
         {
             let scene = streamer.scene();
-            let mesh_count = renderer.upload_subchunk_meshes_placed(scene);
             let subchunk_count = scene.len();
+            let mesh_count = match renderer.upload_subchunk_meshes_placed(scene) {
+                Ok(count) => count,
+                Err(error) => {
+                    self.fatal_error = Some(ClientError::Renderer(error));
+                    event_loop.exit();
+                    return;
+                }
+            };
             println!(
                 "bol-client: stream window -> chunk ({}, {}): {} subchunk(s), {} mesh bucket(s) \
                  (opaque={} cutout={} translucent={}; +{} loaded, -{} unloaded, generation {})",
@@ -621,7 +628,14 @@ impl ApplicationHandler for ClientApp {
         let scene = streamer.scene();
         let subchunk_count = scene.len();
         debug_assert_eq!(initial_stream.loaded, subchunk_count);
-        let mesh_count = renderer.upload_subchunk_meshes_placed(scene);
+        let mesh_count = match renderer.upload_subchunk_meshes_placed(scene) {
+            Ok(count) => count,
+            Err(error) => {
+                self.fail(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
+        };
         let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
         let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
         let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);
