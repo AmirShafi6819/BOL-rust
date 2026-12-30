@@ -38,7 +38,9 @@ use uuid::Uuid;
 /// Re-exports for consumers that must not depend on `bol-protocol` directly
 /// (client layer edges per ADR-0008): streamed chunk packets and their
 /// subchunk-count sentinels.
-pub use bol_protocol::{LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS};
+pub use bol_protocol::{
+    LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS,
+};
 
 /// Result alias for session driver operations.
 pub type Result<T> = std::result::Result<T, SessionError>;
