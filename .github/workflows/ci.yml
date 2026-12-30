@@ -43,9 +43,3 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: TEMP dump errors
-        if: failure()
-        run: |
-          cargo fmt --all -- --check 2>&1 | python3 -c 'import sys; s=sys.stdin.read()[:40000]; s=s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"); print("::error title=fmt-diff::"+s) if s else None'
-          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | sed -z 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g' | head -c 40000 | while IFS= read -r line; do echo "::error title=clippy::$line"; done
