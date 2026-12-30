@@ -251,7 +251,10 @@ impl AppConfig {
                         "--connect-seconds requires a second count\n{USAGE}".to_string()
                     })?;
                     config.connect_seconds = value.as_ref().parse().map_err(|_| {
-                        format!("invalid --connect-seconds value '{}'\n{USAGE}", value.as_ref())
+                        format!(
+                            "invalid --connect-seconds value '{}'\n{USAGE}",
+                            value.as_ref()
+                        )
                     })?;
                     if config.connect_seconds == 0 {
                         return Err(format!("--connect-seconds must be at least 1\n{USAGE}"));

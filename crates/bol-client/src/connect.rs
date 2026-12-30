@@ -67,7 +67,7 @@ fn client_guid() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64;
-    nanos ^ ((i64::from(process::id()) << 32))
+    nanos ^ (i64::from(process::id()) << 32)
 }
 
 /// Records one phase transition into the run transcript (shared by the
@@ -244,7 +244,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
         if reached == GameSessionPhase::Playing {
             reached_playing = true;
             if playing_since
-                .map_or(false, |t| t.elapsed() >= Duration::from_secs(config.connect_seconds))
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(config.connect_seconds))
             {
                 break;
             }
