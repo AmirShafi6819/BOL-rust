@@ -303,3 +303,90 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 29 [26 lib + 3 integration], bol-assets 34, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
 - Docs synced: task-registry IMPL-023 + IMPL-006 remaining + IMPL-022 merged PR #34; parity SYS-08/SYS-09; evidence EV-035; UNK-012 counts; HANDOVER next task IMPL-024 (cutout-aware tile mipmaps in bol-render::atlas).
 - Next: commit, push, PR, checks, merge; then IMPL-024 on fresh branch.
+## 2026-12-30 — Wave 25 (IMPL-028) level.dat codec + file I/O + WorldDirectory integration started
+
+- Branched `feat/wave25-world-leveldat` from `main@4d8d2a6` (PR #45 remains unmerged at `7d36fb8`, PR #37 unmerged at `234715f`; `main == origin/main` verified).
+- Verified upstream format: pinned `pmmp/PocketMine-MP@5.44.3` `src/world/format/io/data/BedrockWorldData.php` writes `i32 LE` storage version (`WorldDataVersions::STORAGE = 10`) + `i32 LE` NBT byte length + uncompressed Disk LE NBT root compound; `load()` rejects files `<= 8` bytes, reads NBT from offset 8, and validates NBT `StorageVersion`/`NetworkVersion` (header version ignored on load).
+- Plan: new `crates/bol-world/src/level_dat.rs` (ported/hardened from PR #37: bounded decode/encode, 8-byte header, exact length, 16 MiB cap, typed errors, metadata accessors, bounded file read + atomic temp+rename write), re-exports in `lib.rs`, `WorldDirectory` (`level.dat` + `db/`) + `is_valid_world_dir` + error type in `storage.rs` under `leveldb-storage`, integration tests with independent golden bytes/malformed/file-I/O + real on-disk world directory reopen; sync task registry/parity/evidence EV-041/open-unknowns/taxonomy/HANDOVER/PROGRESS.
+
+## 2026-12-30 — IMPL-028 implementation complete (pre-commit)
+
+- `crates/bol-world/src/level_dat.rs`: `LevelDat` (`format_version`, `data`), strict `decode`/`encode` (8-byte header, exact length, 16 MiB cap, compound root, trailing-byte check), typed `LevelDatError`/`LevelDatFileError`, 13 metadata accessors, bounded `read_from_file` (metadata size check + capped `take` read), atomic `write_to_file` (same-dir temp + sync + rename + cleanup).
+- `crates/bol-world/src/lib.rs`: module + re-exports of constants/types/errors, plus `WorldDirectory`/`WorldDirectoryError`/`WORLD_DB_DIR_NAME`/`is_valid_world_dir` under `leveldb-storage`.
+- `crates/bol-world/src/storage.rs`: `WorldDirectory` (`level.dat` + `db/`) wrapping `WorldStore<StdFiles>`, open/create, metadata read/write, store mut borrow, close; 2 feature-gated on-disk world-directory tests (create/close/reopen with chunk+actor records + metadata rewrite; missing-world rejection + `is_valid_world_dir` layout).
+- `crates/bol-world/tests/level_dat.rs`: 5 integration tests with independent 329-byte synthetic golden fixture, wrong-type accessors, malformed header/payload matrix, encode cap + atomic overwrite preserving existing file, bounded file I/O.
+- Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; `bol-world --features leveldb-storage` clippy; `DISPLAY=:0.0 cargo test --workspace` (bol-world 5 lib + 5 integration; bol-client 28; bol-render 50; bol-assets 29; bol-mesh 11); `bol-world --features leveldb-storage` (13 lib + 5 integration); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-028` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-041`; `UNK-006`; taxonomy `BOL.03.05`/`BOL.07.06`; `HANDOVER.md` updated.
+- Next: commit on `feat/wave25-world-leveldat`, push, open unmerged PR, watch CI checks, report.
+
+## 2026-12-30 — Wave 26 (IMPL-029) world lifecycle started
+
+- Branched `feat/wave26-world-lifecycle` from `feat/wave25-world-leveldat@40ae4a8` (IMPL-028 stays on unmerged PR #46; `main == origin/main == 4d8d2a6`).
+- Verified pinned PMMP `5.44.3`: `LevelDB::generate` creates `db/` then writes `level.dat`; `BedrockWorldData::generate` fields/defaults (Difficulty 2, GameType 0, Generator flat=2/infinite=1, NetworkVersion, RandomSeed Long, SpawnX/Y/Z, StorageVersion 10, Time 0, booleans, lastOpenedWithVersion list, generatorName `flat`/`normal`, generatorOptions); `WorldCreationOptions` defaults spawn `(256,70,256)` and difficulty `2`; `load` requires inline `StorageVersion` and `NetworkVersion` and rejects values greater than supported; `save` refreshes `NetworkVersion`, `StorageVersion`, `lastOpenedWithVersion`; `LevelDB::isValid` = `level.dat` file + `db/` dir.
+- Plan: add `WorldCreationOptions`/`WorldGenerator`/`LevelDat::new_world`/`validate_world_metadata`/`mark_saved` in `level_dat.rs` with typed validation errors; add `WorldDirectory::{create,open_existing,save,delete}` + errors and lifecycle-only safety checks (reject non-empty/non-world targets, symlink root, rollback partial creation); tests; docs `IMPL-029`/`EV-042`.
+
+## 2026-12-30 — IMPL-029 implementation complete (pre-commit)
+
+- `level_dat.rs`: `WorldGenerator`/`WorldCreationOptions` (PMMP `5.44.3` defaults + builders), `target_version_array`, `LevelDat::new_world` (30 tags incl. all PMMP `generate` fields), `validate_world_metadata` (required inline `StorageVersion`/`NetworkVersion`, future-version rejection, legacy acceptance), `mark_saved` version refresh; new typed errors `MissingRequiredTag`, `UnsupportedStorageVersion`, `UnsupportedNetworkVersion`.
+- `storage.rs`: `WorldDirectory::{create,open_existing,save,delete}` + `WorldDirectoryError::{Metadata,AlreadyExists,NotAWorld}`; non-empty/non-dir/existing-world rejection, absent/empty-dir create with rollback, validated open without creating, DB flush + atomic metadata rewrite on save, symlink-free layout-only delete with `false` for missing paths.
+- `lib.rs`: re-exports new constants/enums/options/helper.
+- Tests: `bol-world` default 5 lib + 7 `level_dat` integration (5 -> 7); feature `leveldb-storage` 16 unit (13 -> 16 lifecycle tests).
+- Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; feature `bol-world` clippy; `DISPLAY=:0.0 cargo test --workspace`; `cargo test -p bol-world --features leveldb-storage`; `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-029` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-042`; `UNK-006`; taxonomy `BOL.07.06`; `HANDOVER.md` updated.
+- PR #48 opened against `main` (unmerged); docs sync commit updates registry/handover PR number and triggers PR CI checks.
+
+## 2026-12-30 — Wave 27 (IMPL-030) world discovery/listing started
+
+- Branched `feat/wave27-world-listing` from `feat/wave26-world-lifecycle@aeb565e` (IMPL-028/029 stay on unmerged PR #46/#48; `main == origin/main == 4d8d2a6`).
+- Plan: add `list_worlds(worlds_root) -> Result<WorldList, WorldDirectoryError>` + `WorldInfo`/`SkippedWorld`/`WorldList` in `storage.rs` (feature `leveldb-storage`): scan real directories (ignore files/symlinks), skip dirs without `level.dat` file + `db/` dir (`NotAWorld`), bounded decode + `validate_world_metadata` each world (`LevelDat`/`Metadata` errors skipped, not fatal), sort valid worlds by `LastPlayed` descending then `LevelName` then path, skipped paths deterministic; tests for sorted listing, skip reasons, ignored files/symlinks, missing/file root errors; docs `IMPL-030`/`EV-043`.
+
+## 2026-12-30 — IMPL-030 implementation complete (pre-commit)
+
+- `storage.rs`: added `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds`; scans only real directories (ignores files/symlinks), validates each layout + bounded `level.dat` + inline metadata, reports corrupt candidates in `skipped`, sorts worlds by `LastPlayed` desc then `LevelName` then root path; root read errors propagate `Io`.
+- `lib.rs`: re-exports `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds` under `leveldb-storage`.
+- Tests: feature `leveldb-storage` unit 16 -> 17 (`list_worlds_sorts_valid_worlds_and_reports_skipped_candidates` with time/name/path tie-breaks, missing-db/malformed/missing-NetworkVersion skip errors, ignored file/symlink, missing/file/empty roots).
+- Docs synced: task-registry `IMPL-030`, parity `SYS-05`, evidence `EV-043`, taxonomy `BOL.07.06`, `HANDOVER.md`.
+- PR #49 opened against `main` (unmerged); docs sync commit records PR number and triggers PR CI.
+
+## 2026-12-30 — Wave 28 (IMPL-031) modern actor storage started
+
+- Reviewed all 17 open PRs and posted verdicts (stacked world PRs #46/#48/#49 approved merge order; #47 preferred IMPL-027; #38 canonical duplicate of #21; #40 supersedes #23; #39 preferred over #41 with CI workflow hunk removed; #45/#25/#37 superseded).
+- Branched `feat/wave28-actor-storage` from `feat/wave27-world-listing@51235c6` (stacked; `main == origin/main == 4d8d2a6`).
+- Verified format from Microsoft Learn "Actor Storage" (modern `digp<chunk key>` digest + global `actorprefix<8-byte storage key>` uncompressed LE NBT records) and `bedrock-crates/bedrock-rs` level actor module (digest = flat array of 8-byte keys, length multiple of 8; two corpus-proven storage-key derivation formulas keyed on `internalComponents`; embedded `EntityStorageKeyComponent.StorageKey` preference; `0x41` digest version = 1 byte).
+- Plan: add `bol-world::actors` codec (`ActorStorageKey`, `derive_actor_storage_key`, record-fallback derivation, `ActorDigest` unique ordered set, `ActorRecord` NBT LE unnamed compound with caps, digest-version byte), feature-gated `WorldStore` actor methods + `ChunkActors` resilient load, unit + integration + on-disk WorldDirectory lifecycle tests, docs `IMPL-031`/`EV-044`.
+
+## 2026-12-30 — IMPL-031 implementation complete (pre-commit)
+
+- `bol-nbt`: added `Tag::RawString(Vec<u8>)` so non-UTF-8 `TAG_String` payloads (actor embedded `StorageKey` bytes) round-trip losslessly in Disk LE and Network LE; valid UTF-8 still decodes to `Tag::String`; new raw string in existing roundtrip test.
+- `bol-world::actors`: added `ActorStorageKey`, derivation formulas A/B, `ActorRecord` (LE NBT cap/root/no-trailing), embedded key preference, `stamp_new_actor` with atomic validation, `ActorDigest` unique ordered keys (BTreeSet), flat 8-byte digest codec with 512 KiB cap, one-byte `0x41` version codec, `actorprefix` key codec, typed `ActorError`; exported in lib.
+- `bol-world::storage` (`leveldb-storage`): added `ActorStoreError`, `ChunkActors`, `WorldStore::{load_actor_digest,save_actor_digest,load_actor_record,save_actor_record,delete_actor_record,add_actor,remove_actor,load_chunk_actors,load_actor_digest_version,save_actor_digest_version}`; `add_actor` preflights full-digest capacity before record write; missing digest/record semantics typed; exported in lib.
+- Tests: new `crates/bol-world/tests/actor_storage.rs` (always-on codec + feature-gated WorldDirectory reopen/remove); `bol-world` feature unit 24 total (5 actors, 14 storage incl. full-digest capacity), `level_dat` 7 unchanged; `bol-nbt` 4.
+- Gates passed: fmt, workspace clippy, feature clippy, workspace tests, bol-world feature tests (24+2+7), check_layers 15 crates, check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-031`, evidence `EV-044`, parity `SYS-05`, taxonomy `BOL.07.02`, `UNK-006` note, `HANDOVER.md`.
+
+- PR #50 opened against `main` (unmerged, stacked on PR #49); docs synced and committed.
+
+## 2026-12-30 — Wave 29 (IMPL-032) legacy chunk actor records + unified actor load
+
+- Branch `feat/wave29-legacy-actor-list` from `feat/wave28-actor-storage@67c5478` (stacked on PR #50).
+- Scope: legacy inline chunk `0x32` entity list codec (concatenated uncompressed LE NBT compounds), `MAX_LEGACY_ENTITY_BYTES` cap, `WorldStore` load/save/delete legacy actors, extend `ChunkActors` with `legacy` and unified `load_chunk_actors` merging modern `digp` + legacy `0x32`, full tests and docs `IMPL-032`/`EV-045`.
+
+## 2026-12-30 — IMPL-032 implementation complete (pre-commit)
+
+- `actors.rs`: `MAX_LEGACY_ENTITY_BYTES`, `ActorError::LegacyEntitiesTooLarge`, `decode_legacy_actors`/`encode_legacy_actors` (concatenated uncompressed LE NBT compounds, 16 MiB cap, compound-root/truncation rejection); `stamp_new_actor` canonical String/RawString embedded key.
+- `storage.rs`: `ChunkActors.legacy`; `load_legacy_chunk_actors`/`save_legacy_chunk_actors`; unified `load_chunk_actors` includes modern digest entries + legacy records; exports in lib.
+- Tests: `bol-world` feature unit 26 (new legacy codec + storage merge tests), `actor_storage` integration 3, `level_dat` 7.
+- Gates passed: fmt, workspace clippy, feature clippy, workspace tests (42 ok results, 0 failures), bol-world feature tests (26+3+7), check_layers 15 crates, check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: `IMPL-032`, `EV-045`, parity `SYS-05`, taxonomy `BOL.07.02`, `HANDOVER.md`.
+
+- PR #51 opened against `main` (unmerged, stacked on PR #50); docs synced and committed.
+
+## 2026-12-30 — Wave 30 (IMPL-033) full Data3D + signed-Y chunk records
+
+- Branch `feat/wave30-chunk-records` from `feat/wave29-legacy-actor-list@8bdb373` (stacked on PR #51).
+- Implemented `crates/bol-world/src/data3d.rs` (`Data3D` 24-section biome codec, YZX words, `127` repeat sentinel, `bpb == 0` single biome, biome queries) and `crates/bol-world/src/chunk.rs` (`ChunkColumn` signed-Y `-4..=19` with `-4 -> 0xFC`, `0x2C` versions 40/41, `0x2B` Data3D, `0x2F` subchunks, one-byte `0x36` finalization, concatenated `0x31` block entities, `load_chunk`/`store_chunk`/`delete_chunk`, `ChunkRecordStore`); hardened `SubChunk` trailing/palette/v9-Y validation; `WorldStore` implements `ChunkRecordStore`; corrected `0x36` docs.
+- Tests: `bol-world --features leveldb-storage` 40 unit + 3 `actor_storage` + new `tests/chunk_records.rs` 2 + 7 `level_dat`; all pass.
+- Gates passed: fmt check, workspace clippy, feature clippy, workspace tests (`DISPLAY=:0.0`, 43 `test result: ok` entries, 0 failures), feature tests (40+3+2+7), check_layers (15), check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: `IMPL-033`, `EV-046`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006`, `HANDOVER.md`.
+
+- PR #52 opened against `main` (unmerged, stacked on PR #51); docs synced and committed.

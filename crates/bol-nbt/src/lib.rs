@@ -101,6 +101,13 @@ pub enum Tag {
     ByteArray(Vec<u8>),
     /// UTF-8 string (`TAG_String = 8`).
     String(String),
+    /// Raw non-UTF-8 bytes of a `TAG_String = 8` payload.
+    ///
+    /// Bedrock permits arbitrary bytes in string-tagged fields (for example
+    /// modern actor `EntityStorageKeyComponent.StorageKey` values). Decoding
+    /// yields [`Tag::String`] for valid UTF-8 and this variant otherwise so
+    /// non-UTF-8 records round-trip losslessly.
+    RawString(Vec<u8>),
     /// Homogeneous list (`TAG_List = 9`).
     List(Vec<Tag>),
     /// Key-sorted compound map (`TAG_Compound = 10`).
@@ -123,7 +130,7 @@ impl Tag {
             Self::Float(_) => 5,
             Self::Double(_) => 6,
             Self::ByteArray(_) => 7,
-            Self::String(_) => 8,
+            Self::String(_) | Self::RawString(_) => 8,
             Self::List(_) => 9,
             Self::Compound(_) => 10,
             Self::IntArray(_) => 11,
@@ -241,12 +248,52 @@ fn write_string(w: &mut ByteWriter, s: &str, enc: NbtEncoding) {
     }
 }
 
+fn write_raw_string(w: &mut ByteWriter, bytes: &[u8], enc: NbtEncoding) {
+    match enc {
+        NbtEncoding::LittleEndian => {
+            let len = u16::try_from(bytes.len())
+                .expect("raw NBT string exceeds u16::MAX bytes for Disk LE length prefix");
+            w.write_u16_le(len);
+        }
+        NbtEncoding::NetworkLittleEndian => {
+            let len = u32::try_from(bytes.len())
+                .expect("raw NBT string exceeds u32::MAX bytes for Network LE length prefix");
+            w.write_var_u32(len);
+        }
+    }
+    w.write_bytes(bytes);
+}
+
 fn read_string(r: &mut ByteReader<'_>, enc: NbtEncoding) -> Result<String> {
     let s = match enc {
         NbtEncoding::LittleEndian => r.read_string_u16_le()?,
         NbtEncoding::NetworkLittleEndian => r.read_string_var(DEFAULT_MAX_STRING_LEN)?,
     };
     Ok(s.to_owned())
+}
+
+fn read_string_tag(r: &mut ByteReader<'_>, enc: NbtEncoding) -> Result<Tag> {
+    let bytes = match enc {
+        NbtEncoding::LittleEndian => {
+            let len = usize::from(r.read_u16_le()?);
+            r.read_slice(len)?
+        }
+        NbtEncoding::NetworkLittleEndian => {
+            let len = r.read_var_u32()? as usize;
+            if len > DEFAULT_MAX_STRING_LEN {
+                return Err(CodecError::LengthLimitExceeded {
+                    actual: len,
+                    limit: DEFAULT_MAX_STRING_LEN,
+                }
+                .into());
+            }
+            r.read_slice(len)?
+        }
+    };
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(s) => Tag::String(s.to_owned()),
+        Err(_) => Tag::RawString(bytes.to_vec()),
+    })
 }
 
 fn read_len(r: &mut ByteReader<'_>, enc: NbtEncoding) -> Result<usize> {
@@ -295,6 +342,7 @@ fn write_tag_payload(w: &mut ByteWriter, tag: &Tag, enc: NbtEncoding) {
             w.write_bytes(bytes);
         }
         Tag::String(s) => write_string(w, s, enc),
+        Tag::RawString(bytes) => write_raw_string(w, bytes, enc),
         Tag::List(items) => {
             let elem_id = items.first().map_or(0, Tag::id);
             w.write_u8(elem_id);
@@ -355,7 +403,7 @@ fn read_tag_payload(
             let len = read_len(r, enc)?;
             Ok(Tag::ByteArray(r.read_slice(len)?.to_vec()))
         }
-        8 => Ok(Tag::String(read_string(r, enc)?)),
+        8 => read_string_tag(r, enc),
         9 => {
             if depth_left == 0 {
                 return Err(NbtError::MaxDepthExceeded(max_depth));
@@ -432,6 +480,10 @@ mod tests {
         m.insert("d".into(), Tag::Double(-2.25));
         m.insert("ba".into(), Tag::ByteArray(vec![1, 2, 3]));
         m.insert("str".into(), Tag::String("pale_garden".into()));
+        m.insert(
+            "raw_str".into(),
+            Tag::RawString(vec![0xFF, 0x00, 0x80, 0x41]),
+        );
         m.insert("list".into(), Tag::List(vec![Tag::Int(1), Tag::Int(2)]));
         m.insert("ia".into(), Tag::IntArray(vec![-5, 0, 5]));
         m.insert("la".into(), Tag::LongArray(vec![-9, 9]));
