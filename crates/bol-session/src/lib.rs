@@ -33,49 +33,6 @@ use bol_protocol::{
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
     SetLocalPlayerAsInitialized, StartGame,
 };
-
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use bol_auth::{
-    AuthError, OfflineLoginRequest, SessionKeyPair, build_offline_login, verify_es384_jwt,
-};
-use bol_codec::{ByteReader, PacketHeader};
-use bol_core::TargetVersion;
-use bol_protocol::{
-    BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated, ClientToServerHandshake,
-    DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login, MAX_RESOURCE_PACK_CHUNK_BYTES,
-    NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError,
-    RESOURCE_PACK_CHUNK_DATA_ID, RESOURCE_PACK_DATA_INFO_ID, RESOURCE_PACK_STACK_ID,
-    RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackChunkData,
-    ResourcePackChunkRequest, ResourcePackClientResponse, ResourcePackDataInfo,
-    ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo, SERVER_TO_CLIENT_HANDSHAKE_ID,
-    START_GAME_ID, ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame,
-};
-
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use bol_auth::{
-    AuthError, OfflineLoginRequest, SessionKeyPair, build_offline_login, verify_es384_jwt,
-};
-use bol_codec::{ByteReader, PacketHeader};
-use bol_core::TargetVersion;
-use bol_protocol::{
-    BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
-use bol_protocol::{
-    BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login,
-    MAX_RESOURCE_PACK_CHUNK_BYTES, NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID,
-    PlayStatus, ProtocolError, RESOURCE_PACK_CHUNK_DATA_ID, RESOURCE_PACK_DATA_INFO_ID,
-    RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
-    ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
-    ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized, StartGame,
-};
-    ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized, StartGame,
-};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::mem;
@@ -84,7 +41,6 @@ use uuid::Uuid;
 const MAX_RESOURCE_PACK_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RESOURCE_PACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RESOURCE_PACK_CHUNKS: u32 = 65_536;
-
 /// Re-exports for consumers that must not depend on `bol-protocol` directly
 /// (client layer edges per ADR-0008): streamed chunk packets and their
 /// subchunk-count sentinels.
