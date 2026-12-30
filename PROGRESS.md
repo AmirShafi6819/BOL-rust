@@ -280,6 +280,15 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
 
+## 2026-12-29 — PR integration delivery + Wave 21 start (IMPL-024 cutout-aware mipmaps)
+
+- PR safety audit + dedicated integration branches delivered (not merged; main untouched at `4d8d2a6`): PR #41 tint subset (`feat/pr35-biome-tint-palette`, `1a2b184`; closes gap from closed PR #35), PR #40 capture/fps/window flags port of #23 (`ad5b813`), PR #38 gameplay/world packet codecs port of #21 (`a481611`), PR #37 Data3D/`level.dat` codecs port of #25 (`01fee40`). Concurrent duplicate PR #39 fails CI (`check` fmt + `build` missing `face_tint_overrides` in `pack_atlas.rs:421`) and is not merged.
+- Branch `feat/wave21-cutout-mipmaps` from `main@4d8d2a6` for `IMPL-024`:
+  - `bol-render::atlas`: `generate_tile_mip_chain` API/5 levels/opaque-water mip bytes unchanged; binary alpha base tiles (`0`/`255`, both present) use cutout-aware mips (majority threshold -> 0/255 alpha, opaque-only RGB average) so cutout foliage keeps coverage without gray/transparent-RGB bleed.
+  - Tests: `bol-render` atlas unit 6 -> 8 (`tile_mip_chain_preserves_cutout_alpha_and_ignores_transparent_rgb`, `fallback_leaves_mips_keep_binary_alpha`); real-window `atlas_mipmaps.rs` adds cutout slot rendered via cutout pipeline (near white + dark holes, far bright white not gray alpha-128).
+  - Docs: `EV-036`, task registry `IMPL-024` + `IMPL-006`, parity SYS-08 counts, UNK-012 counts, HANDOVER mip limitation; focused code/docs only.
+  - Validation PASS: `cargo fmt --all -- --check`; `cargo check --workspace`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (`bol-render` 43 lib + 9 integration = 52; `bol-client` 25 lib + 3 integration = 28; `bol-mesh` 11; `bol-assets` 29; 0 failures); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+  - Branch pushed (`885599c`, docs PR-number update to follow); PR #42 opened targeting `main`, left unmerged.
 ## 2026-12-29 — Wave 20 start: IMPL-023 manifest-driven pack metadata (`feat/wave20-pack-manifest`)
 
 - Base: `main@4d8d2a6` (Wave 19 / PR #34 merged; `main == origin/main`).
