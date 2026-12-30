@@ -41,6 +41,9 @@ def main() -> int:
             dep_name = dep["name"]
             if dep_name not in workspace_names:
                 continue
+            if dep_name == name:
+                # Self dev-dependency only toggles a crate's own test-support feature.
+                continue
             if dep_name not in allowed:
                 errors.append(
                     f"Forbidden workspace dep: '{name}' (L{my_layer}) -> '{dep_name}' "
