@@ -42,12 +42,14 @@ pub use packets::{
 pub use post_login::{
     CHUNK_RADIUS_UPDATED_ID, CORRECT_PLAYER_MOVE_PREDICTION_ID, ChunkRadiusUpdated,
     CorrectPlayerMovePrediction, ExperimentData, LEVEL_CHUNK_ID, LevelChunk,
-    NETWORK_CHUNK_PUBLISHER_UPDATE_ID, NetworkChunkPublisherUpdate, REQUEST_CHUNK_RADIUS_ID,
-    RESOURCE_PACK_CLIENT_RESPONSE_ID, RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID,
-    RequestChunkRadius, ResourcePackClientResponse, ResourcePackResponseStatus, ResourcePackStack,
-    ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID, SUBCHUNK_REQUEST_MODE_LIMITED,
-    SUBCHUNK_REQUEST_MODE_LIMITLESS, SetLocalPlayerAsInitialized, StackResourcePack,
-    TexturePackInfo,
+    MAX_RESOURCE_PACK_CHUNK_BYTES, NETWORK_CHUNK_PUBLISHER_UPDATE_ID, NetworkChunkPublisherUpdate,
+    REQUEST_CHUNK_RADIUS_ID, RESOURCE_PACK_CHUNK_DATA_ID, RESOURCE_PACK_CHUNK_REQUEST_ID,
+    RESOURCE_PACK_CLIENT_RESPONSE_ID, RESOURCE_PACK_DATA_INFO_ID, RESOURCE_PACK_STACK_ID,
+    RESOURCE_PACKS_INFO_ID, RequestChunkRadius, ResourcePackChunkData, ResourcePackChunkRequest,
+    ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
+    ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
+    SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS, SetLocalPlayerAsInitialized,
+    StackResourcePack, TexturePackInfo, resource_pack_type,
 };
 pub use start_game::{
     BlockPaletteEntry, EducationUriResource, Experiment, Experiments, GameRule, GameRuleValue,
