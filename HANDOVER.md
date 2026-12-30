@@ -1,9 +1,9 @@
-# HANDOVER — Milestone 1 in progress (`M1-001`/`M1-002` merged, `M1-003` PR pending)
+# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-003` merged, `M1-004` next)
 
 **Date:** 2026-12-30
-**Main verified at:** `210c38a` (`Merge pull request #57`, M1-002 full `StartGame` codec)
+**Main verified at:** `cb8028f` (`Merge pull request #58`, M1-003 resource-pack negotiation/download)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `feat/m1-003-resource-packs` (off `210c38a`, protocol + session resource-pack negotiation/download implemented, local verification pending before PR).
+**Active branch:** `docs/m1-003-integrated` (status sync only; then fresh branch for `M1-004`).
 
 ## 1. What is done and verified
 
@@ -23,7 +23,7 @@
 - `GameSessionEvent::StartGame(Box<StartGame>)`; loopback + live UDP tests updated.
 - Verified on branch: fmt, workspace clippy `-D warnings`, `check_layers.py`, `check_public_tree.py`, full 11-stage `tools/verify.sh` passed on rerun (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-002b.log`). First full run failed stage 7 on two real-window `bol-client` smoke tests; both passed standalone and on rerun (suspected GPU/window timing flake, monitor if it recurs). CI green (`check`, `build`).
 
-### M1-003: Resource-pack negotiation + required-pack download (branch `feat/m1-003-resource-packs`, PR pending)
+### M1-003: Resource-pack negotiation + required-pack download (PR #58, merged `cb8028f`)
 - **Protocol** (`crates/bol-protocol/src/post_login.rs`, exports in `lib.rs`): `ResourcePackDataInfo` (`0x52` S->C), `ResourcePackChunkData` (`0x53` S->C with raw binary chunk payload), `ResourcePackChunkRequest` (`0x54` C->S), `resource_pack_type` constants `0..=8`, `MAX_RESOURCE_PACK_CHUNK_BYTES = 16 MiB`; exact-byte fixtures, roundtrip, every-prefix truncation, trailing, invalid pack type, SHA length != 32, oversize payload/string tests. `bol-protocol`: 16 unit + 5 integration.
 - **Session** (`crates/bol-session/src/lib.rs`, `connection.rs`, dep `sha2 = "0.11"`):
   - Non-empty `ResourcePacksInfo` -> `SendPacks` with `UUID_Version` ids; empty -> immediate `HaveAllPacks`.
@@ -32,13 +32,13 @@
   - Loopback unit tests: two-pack multi-chunk transfer (non-UTF-8 bytes, events, request ordering, HaveAllPacks, Stack/Completed/Spawning, take accessor) and rejection matrix (SHA mismatch, wrong index, wrong offset, short non-final chunk, inconsistent chunk count, unknown pack, duplicate DataInfo, over-limit advertised pack). Live UDP fake server serves a 317-byte synthetic pack in 3 chunks and asserts `SendPacks` id, chunk requests `[0,1,2]`, verified downloaded data and events. `bol-session`: 4 unit + 2 integration.
   - Evidence `EV-050` (pinned `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`: `ResourcePack{DataInfo,ChunkData,ChunkRequest}Packet.php`, `types/resourcepacks/ResourcePackType.php`; `pmmp/PocketMine-MP 5.24.0`: `ResourcePacksPacketHandler.php`, `ZippedResourcePack.php`, `ResourcePack.php`); schema re-expressed, no code copied verbatim, no pack assets committed.
   - **Limitations / deferred:** encrypted packs (`content_key` non-empty) are stored/verified as wire bytes but not decrypted. On-disk cache + client `PackStack`/atlas consumption deferred to new task `M1-007` (client has no server connection flow until `M1-004`).
-- Local checks so far: `bol-protocol` tests 16 unit + 5 integration pass; `bol-session` tests 4 unit + 2 integration pass; fmt + workspace clippy `-D warnings` pass. Full `tools/verify.sh` pending on this branch.
+- Local checks: `bol-protocol` 16 unit + 5 integration pass; `bol-session` 4 unit + 2 integration pass; fmt + workspace clippy `-D warnings` pass; full 11-stage `tools/verify.sh` passed in 188s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-003.log`); CI `check` x2 + `build` green; merged as PR #58 (`cb8028f`); branch deleted.
 
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
-| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` protocol + session implemented, PR pending; `M1-007` (client pack cache/consumption) discovered; `M1-004` next; `M1-005` not started; `M1-006` blocked on BDS |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-007` (client pack cache/consumption) discovered; `M1-004` next; `M1-005` not started; `M1-006` blocked on BDS |
 | M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
@@ -59,9 +59,9 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 
 ## 4. Exact next task
 
-1. On `feat/m1-003-resource-packs`: run full `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh` (log `/tmp/opencode/bol-verify-m1-003.log`); commit, push, open PR against `main`, merge only when CI green, update `main`, delete branch.
+1. Merge the `docs/m1-003-integrated` status sync PR, then fast-forward `main`.
 2. **`M1-004` — Desktop client server connection flow** on a fresh branch off updated `main`:
-   - Add `bol-client` CLI options `--server host:port`, offline username, connect/retry/status logging, keep `ClientConnection` polled on the winit event loop, stay connected, graceful disconnect on exit; async/non-blocking so rendering continues.
+   - Add `bol-client` CLI options `--server host:port`, offline username, connect/retry/status logging, keep `ClientConnection` polled on the winit event loop, stay connected, graceful disconnect on exit; non-blocking so rendering continues.
    - Consume `GameSessionEvent`: log lifecycle/pack events, hand downloaded packs to `PackStack`/atlas when `M1-007` lands; automated loopback fake-server smoke + real-window smoke tests; no Mojang assets.
    - Official BDS verification remains `M1-006` (blocked pending server endpoint).
 3. Then `M1-007` (pack on-disk cache + `PackStack`/atlas consumption), `M1-005` (legitimate Microsoft device-code OAuth/XBL/XSTS/JWT with injectable transport), `M1-006` (official BDS acceptance once supplied).
