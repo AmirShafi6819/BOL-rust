@@ -94,7 +94,8 @@
         "bol-mesh",
         "bol-world",
         "bol-assets",
-        "bol-core"
+        "bol-core",
+        "bol-session"
       ]
     }
   }

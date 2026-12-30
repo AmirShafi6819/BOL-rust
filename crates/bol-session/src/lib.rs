@@ -12,6 +12,9 @@
 //! [`connection`] provides the live UDP driver over `std::net::UdpSocket`.
 
 pub mod connection;
+/// Loopback fake Bedrock server for integration tests (`test-support` feature only).
+#[cfg(feature = "test-support")]
+pub mod testing;
 
 pub use connection::{ClientConnection, ConnectionConfig, ConnectionError, ConnectionEvent};
 

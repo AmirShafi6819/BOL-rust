@@ -27,16 +27,18 @@ use std::time::{Duration, Instant};
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
+use bol_session::ConnectionConfig;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
+use crate::server_connection::{ServerWorker, format_server_message};
 use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS};
 
 /// Default inner window width in logical pixels.
@@ -53,22 +55,30 @@ pub const INITIAL_CAMERA_PITCH: f32 = -0.38;
 pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
+/// Default offline-mode username used with `--server` when `--username` is absent.
+pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
 /// Command-line usage text (also printed by `--help`).
-pub const USAGE: &str = "usage: bol-client [--frames N] [--width W] [--height H] [--capture] \
-    [--pack-dir DIR]... [--pack-file FILE]...\n\n\
+pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--width W] [--height H] \
+    [--capture] [--server HOST:PORT] [--username NAME] [--pack-dir DIR]... [--pack-file FILE]...\n\n\
     Options:\n  \
       --frames N       render N frames, print a summary, and exit (smoke check)\n  \
+      --run-seconds S  stop after S seconds of rendering (smoke check)\n  \
       --width W        initial window width in physical pixels (default 960)\n  \
       --height H       initial window height in physical pixels (default 600)\n  \
       --capture        with --frames: read back the final frame and print a\n                       \
                        brightness diagnostic (visible-geometry verification)\n  \
+      --server ADDR    connect to an offline-mode Bedrock server (host:port);\n                       \
+                       requires online-mode=false on the server\n  \
+      --username NAME  offline username for --server (default BolPlayer)\n  \
       --pack-dir DIR   load terrain PNG tiles from a resource-pack directory;\n                       \
                        repeatable, earlier flags have higher priority\n  \
       --pack-file FILE load terrain PNG tiles from an in-memory .mcpack/.zip\n                       \
                        archive; repeatable, earlier flags have higher priority\n  \
       -h, --help       show this help\n\n\
     Pack layers are resolved in command-line order (first = highest priority);\n\
-    without pack flags the clean-room fallback atlas is used.\n\n\
+    without pack flags the clean-room fallback atlas is used.\n\
+    Offline mode is explicit: Microsoft authentication is not yet available\n\
+    (M1-005), so --server only works with servers configured for offline mode.\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// One user-supplied resource-pack layer source from the command line.
@@ -104,6 +114,12 @@ impl PackSource {
 pub struct AppConfig {
     /// When set, exit the event loop after rendering this many frames.
     pub max_frames: Option<u32>,
+    /// When set, exit the event loop after rendering for this many seconds.
+    pub run_seconds: Option<u32>,
+    /// Offline-mode Bedrock server (`host:port`) to connect to on startup.
+    pub server_address: Option<String>,
+    /// Offline-mode username used for `--server` logins.
+    pub username: String,
     /// Initial window width in physical pixels.
     pub width: u32,
     /// Initial window height in physical pixels.
@@ -122,6 +138,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             max_frames: None,
+            run_seconds: None,
+            server_address: None,
+            username: DEFAULT_OFFLINE_USERNAME.to_string(),
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             capture_last_frame: false,
@@ -134,23 +153,26 @@ impl AppConfig {
     /// Parses command-line arguments (excluding `argv[0]`).
     ///
     /// `--help` is handled by the binary before calling this; here
-    /// `--frames N` (with `N >= 1`), `--width W`/`--height H` (with
-    /// `W/H >= 1`), `--capture`, repeatable `--pack-dir DIR`, and repeatable
-    /// `--pack-file FILE` are accepted. Pack layers are stored in
-    /// command-line order (first flag = highest priority).
+    /// `--frames N` (with `N >= 1`), `--run-seconds S` (with `S >= 1`),
+    /// `--width W`/`--height H` (with `W/H >= 1`), `--capture`,
+    /// `--server HOST:PORT`, `--username NAME`, repeatable `--pack-dir DIR`,
+    /// and repeatable `--pack-file FILE` are accepted. Pack layers are stored
+    /// in command-line order (first flag = highest priority). `--username`
+    /// requires `--server`, and `--server` requires a `host:port` endpoint.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message for unknown arguments, a missing
-    /// `--frames`/`--width`/`--height`/`--pack-dir`/`--pack-file` value, an
-    /// empty pack path, a non-numeric/zero frame count, or a non-numeric/zero
-    /// window dimension.
+    /// value, an empty pack path, invalid server endpoint or username,
+    /// `--username` without `--server`, or a non-numeric/zero frame count,
+    /// duration, or window dimension.
     pub fn parse_args<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut config = Self::default();
+        let mut username_set = false;
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             match arg.as_ref() {
@@ -165,6 +187,37 @@ impl AppConfig {
                         return Err(format!("--frames must be at least 1\n{USAGE}"));
                     }
                     config.max_frames = Some(frames);
+                }
+                "--run-seconds" => {
+                    let value = iter.next().ok_or_else(|| {
+                        "--run-seconds requires a number of seconds\n{USAGE}".to_string()
+                    })?;
+                    let seconds: u32 = value.as_ref().parse().map_err(|_| {
+                        format!("invalid --run-seconds value '{}'\n{USAGE}", value.as_ref())
+                    })?;
+                    if seconds == 0 {
+                        return Err(format!("--run-seconds must be at least 1\n{USAGE}"));
+                    }
+                    config.run_seconds = Some(seconds);
+                }
+                "--server" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--server requires host:port\n{USAGE}".to_string())?;
+                    let server = value.as_ref().trim();
+                    validate_server_address(server)?;
+                    config.server_address = Some(server.to_string());
+                }
+                "--username" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--username requires a name\n{USAGE}".to_string())?;
+                    let username = value.as_ref().trim();
+                    if username.is_empty() {
+                        return Err(format!("--username requires a non-empty name\n{USAGE}"));
+                    }
+                    config.username = username.to_string();
+                    username_set = true;
                 }
                 "--width" => {
                     let value = iter
@@ -214,7 +267,37 @@ impl AppConfig {
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
         }
+        if username_set && config.server_address.is_none() {
+            return Err(format!("--username requires --server\n{USAGE}"));
+        }
         Ok(config)
+    }
+}
+
+fn validate_server_address(server: &str) -> Result<(), String> {
+    if server.is_empty() {
+        return Err(format!("--server requires a non-empty host:port\n{USAGE}"));
+    }
+    if server.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid --server value '{server}': expected host:port\n{USAGE}"
+        ));
+    }
+    let Some((host, port)) = server.rsplit_once(':') else {
+        return Err(format!(
+            "invalid --server value '{server}': expected host:port\n{USAGE}"
+        ));
+    };
+    if host.is_empty() || host == "[]" {
+        return Err(format!(
+            "invalid --server value '{server}': expected host:port\n{USAGE}"
+        ));
+    }
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => Err(format!(
+            "invalid --server port in '{server}': expected 1-65535\n{USAGE}"
+        )),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -231,6 +314,8 @@ pub enum ClientError {
     Assets(String),
     /// The event loop exited before the window/renderer was ever created.
     NeverResumed,
+    /// The background server-connection worker could not be spawned.
+    ConnectionWorker(std::io::Error),
 }
 
 impl std::fmt::Display for ClientError {
@@ -241,6 +326,9 @@ impl std::fmt::Display for ClientError {
             Self::Renderer(e) => write!(f, "renderer failed: {e}"),
             Self::Assets(msg) => write!(f, "asset pack error: {msg}"),
             Self::NeverResumed => f.write_str("event loop exited before the window was created"),
+            Self::ConnectionWorker(e) => {
+                write!(f, "server connection worker failed to start: {e}")
+            }
         }
     }
 }
@@ -282,11 +370,14 @@ pub struct RunSummary {
 /// initialize or if a frame render fails. Errors are never swallowed: the
 /// run stops and reports the first fatal error.
 pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
-    let event_loop = EventLoop::new().map_err(ClientError::EventLoop)?;
-    let mut app = ClientApp::new(config);
-    event_loop
-        .run_app(&mut app)
+    let event_loop = EventLoop::with_user_event()
+        .build()
         .map_err(ClientError::EventLoop)?;
+    let wake_proxy = event_loop.create_proxy();
+    let mut app = ClientApp::new(config, wake_proxy);
+    let loop_result = event_loop.run_app(&mut app).map_err(ClientError::EventLoop);
+    app.shutdown_server();
+    loop_result?;
     if let Some(error) = app.fatal_error.take() {
         return Err(error);
     }
@@ -308,6 +399,8 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
 
 struct ClientApp {
     config: AppConfig,
+    wake_proxy: EventLoopProxy<()>,
+    server_worker: Option<ServerWorker>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     streamer: Option<ChunkStreamer>,
@@ -328,9 +421,11 @@ struct ClientApp {
 }
 
 impl ClientApp {
-    fn new(config: AppConfig) -> Self {
+    fn new(config: AppConfig, wake_proxy: EventLoopProxy<()>) -> Self {
         Self {
             config,
+            wake_proxy,
+            server_worker: None,
             window: None,
             renderer: None,
             streamer: None,
@@ -357,8 +452,57 @@ impl ClientApp {
         }
     }
 
+    fn start_server(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(server_address) = self.config.server_address.clone() else {
+            return;
+        };
+        if self.server_worker.is_some() {
+            return;
+        }
+        let config = ConnectionConfig::offline(server_address, self.config.username.clone());
+        let proxy = self.wake_proxy.clone();
+        let wake = Box::new(move || {
+            let _ = proxy.send_event(());
+        });
+        match ServerWorker::spawn(config, wake) {
+            Ok(worker) => self.server_worker = Some(worker),
+            Err(error) => {
+                self.fail(ClientError::ConnectionWorker(error));
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn process_server_messages(&mut self) {
+        let mut messages = Vec::new();
+        if let Some(worker) = &self.server_worker {
+            while let Some(message) = worker.try_recv() {
+                messages.push(message);
+            }
+        }
+        for message in &messages {
+            println!("{}", format_server_message(message));
+        }
+    }
+
+    fn shutdown_server(&mut self) {
+        let Some(mut worker) = self.server_worker.take() else {
+            return;
+        };
+        worker.shutdown();
+        while let Some(message) = worker.try_recv() {
+            println!("{}", format_server_message(&message));
+        }
+    }
+
+    /// Bounded runs (`--frames`/`--run-seconds`) are smoke checks and keep a
+    /// deterministic camera; interactive runs grab the cursor for mouse look.
+    fn accepts_pointer_input(&self) -> bool {
+        self.config.max_frames.is_none() && self.config.run_seconds.is_none()
+    }
+
     fn grab_cursor(&mut self) {
-        if self.cursor_grabbed {
+        if self.cursor_grabbed || !self.accepts_pointer_input() {
             return;
         }
         let Some(window) = &self.window else {
@@ -490,16 +634,28 @@ impl ClientApp {
             // before the window is mapped; retry for the first few frames and
             // warn once if the desktop still refuses to confine the pointer.
             self.grab_cursor();
-            if !self.cursor_grabbed && self.frames_rendered >= 3 && !self.cursor_grab_warned {
+            if self.accepts_pointer_input()
+                && !self.cursor_grabbed
+                && self.frames_rendered >= 3
+                && !self.cursor_grab_warned
+            {
                 self.cursor_grab_warned = true;
                 let reason = self.cursor_grab_error.as_deref().unwrap_or("unknown error");
                 eprintln!("bol-client: cursor grab unavailable ({reason}); mouse look disabled");
             }
         }
+        let run_seconds_elapsed =
+            self.config
+                .run_seconds
+                .zip(self.started_at)
+                .is_some_and(|(seconds, started)| {
+                    started.elapsed() >= Duration::from_secs(u64::from(seconds))
+                });
         if self
             .config
             .max_frames
             .is_some_and(|max| self.frames_rendered >= max)
+            || run_seconds_elapsed
         {
             event_loop.exit();
             return;
@@ -657,7 +813,15 @@ impl ApplicationHandler for ClientApp {
         self.adapter_summary = Some(adapter_summary);
         self.started_at = Some(Instant::now());
         self.last_frame = Instant::now();
+        self.start_server(event_loop);
+        if self.fatal_error.is_some() {
+            return;
+        }
         window.request_redraw();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        self.process_server_messages();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -835,5 +999,54 @@ mod tests {
         assert!(AppConfig::parse_args(["--height"]).is_err());
         assert!(AppConfig::parse_args(["--height", "0"]).is_err());
         assert!(AppConfig::parse_args(["--height", "-4"]).is_err());
+    }
+
+    #[test]
+    fn parse_args_accepts_server_username_and_run_seconds() {
+        let config =
+            AppConfig::parse_args(["--server", "127.0.0.1:19132"]).expect("valid --server");
+        assert_eq!(config.server_address.as_deref(), Some("127.0.0.1:19132"));
+        assert_eq!(config.username, DEFAULT_OFFLINE_USERNAME);
+        assert_eq!(config.run_seconds, None);
+
+        let config = AppConfig::parse_args([
+            "--username",
+            "BolSmoke",
+            "--server",
+            "[::1]:19133",
+            "--run-seconds",
+            "2",
+        ])
+        .expect("valid server options in any order");
+        assert_eq!(config.server_address.as_deref(), Some("[::1]:19133"));
+        assert_eq!(config.username, "BolSmoke");
+        assert_eq!(config.run_seconds, Some(2));
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_server_username_and_run_seconds() {
+        for args in [
+            vec!["--server"],
+            vec!["--server", ""],
+            vec!["--server", "   "],
+            vec!["--server", "localhost"],
+            vec!["--server", "localhost:0"],
+            vec!["--server", "localhost:notaport"],
+            vec!["--server", "localhost:70000"],
+            vec!["--server", ":19132"],
+            vec!["--server", "bad host:19132"],
+            vec!["--username"],
+            vec!["--username", ""],
+            vec!["--username", "   "],
+            vec!["--username", "Alice"],
+            vec!["--run-seconds"],
+            vec!["--run-seconds", "0"],
+            vec!["--run-seconds", "abc"],
+        ] {
+            assert!(
+                AppConfig::parse_args(&args).is_err(),
+                "args {args:?} must be rejected"
+            );
+        }
     }
 }
