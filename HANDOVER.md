@@ -1,52 +1,68 @@
-# HANDOVER — Wave 30: Chunk Records (`IMPL-033`)
+# HANDOVER — Main reconciliation and Milestone 1 start (`M1-001` merged)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave30-chunk-records` (from `feat/wave29-legacy-actor-list@8bdb373`; PR #52, stacked on PR #51)
-**Scope:** Complete modern chunk-column storage end-to-end: full `Data3D` biome codec, signed-Y chunk column load/store/delete over a raw record-store trait implemented by `WorldStore`, strict SubChunk validation, finalization state, and block entities. Supersedes unmerged IMPL-027 PRs #45/#47 (signed-Y fix from #45 plus our stronger strictness/actor coexistence). No new dependencies, no `unsafe`.
+**Main verified at:** `726779c` (`Merge pull request #55`, after `de9821c` PR #54)
+**Working branch convention:** feature branch + PR only; never commit directly to `main`.
 
-## 1. What was implemented
+## 1. What is done and verified
 
-- **`crates/bol-world/src/data3d.rs` (new):**
-  - `Data3D` (`[i16; 256]` heightmap + 24 `BiomeSection`s), `BiomeSection::{uniform,get}`, `Data3D::biome(x, world_y, z)` over world Y `-64..=319`.
-  - Wire format: section header `bpb << 1`; `bpb` in `{0,1,2,3,4,5,6,8,16}`; `bpb == 127` repeat-previous sentinel (clones previous, rejected first); `bpb == 0` single `i32 LE` biome id with omitted palette length/words; `bpb > 0` packed YZX `u32 LE` words + bounded `i32 LE` palette length + `i32 LE` ids; exactly 24 sections and no trailing bytes; encode validates indices/palette/bpb.
-- **`crates/bol-world/src/subchunk.rs`:**
-  - `SubChunk::decode` rejects trailing bytes; `SubChunk::encode` requires embedded Y for v9 (`MissingSubchunkY`) and rejects embedded Y on v8 (`UnexpectedSubchunkY`); palette length bounded by `1 << bpb` and volume on decode/encode.
-- **`crates/bol-world/src/chunk.rs` (new):**
-  - Constants `CHUNK_VERSION_1_18_30=40`, `CHUNK_VERSION_1_21_40=41`, `MIN_SUBCHUNK_Y=-4`, `MAX_SUBCHUNK_Y=19`, `MAX_BLOCK_ENTITIES_BYTES=16 MiB`.
-  - `ChunkFinalization` one-byte `0x36` state (`0`/`1`/`2`, absent = `Done`).
-  - `ChunkColumn { version, pos, dimension, data3d, subchunks: BTreeMap<i8, SubChunk>, finalization, block_entities }`; `section_y_for_world_y`; `set_subchunk`/`subchunk`/`remove_subchunk`; `block`/`biome`/`heightmap`.
-  - `ChunkRecordStore::{get,put,delete}_record`, `ChunkRecordError`, typed `ChunkError`.
-  - `load_chunk`: exact one-byte `0x2C`; legacy `0x76` -> `LegacyVersionRecord`; `Data2D` (`0x2D`) without `Data3D` -> `LegacyData2D`; 24-section `Data3D`; signed-Y `0x2F` records `-4..=19` (`-4 -> 0xFC`) with v9 embedded-Y match; one-byte finalization; concatenated LE NBT block entities `0x31` (16 MiB cap); `Ok(None)` only when no chunk record exists.
-  - `store_chunk`: validates/encodes everything before first write; writes `Data3D`/subchunks/block entities/finalization; deletes absent records + legacy `0x76`/`0x2D`; writes `0x2C` last.
-  - `delete_chunk`: removes all chunk-scoped tags for the column; returns whether a version/`Data2D` existed; leaves global `actorprefix`/`digp` to actor API.
-- **`crates/bol-world/src/storage.rs`:** `impl<F: Files> ChunkRecordStore for WorldStore<F>`.
-- **`crates/bol-world/src/keys.rs`:** corrected `0x36` doc to one byte.
-- **`crates/bol-world/src/lib.rs`:** module/public exports for `chunk` and `data3d`.
+### PR backlog cleanup (completed)
+- Merged: PR #38 (`feat/pr21-gameplay-packets`), #40 (`feat/pr23-client-capture-flags`), #36 (`feat/wave20-pack-manifest`), #42 (`feat/wave21-cutout-mipmaps`), #43 (`feat/wave22-chunk-streaming`), #44 (`feat/wave23-translucent-triangle-sort`), #39 (`arena/ada16544-bol-rust` per-face biome tint), and the world stack #46 -> #48 -> #49 -> #50 -> #51 -> #52 (`IMPL-028`..`IMPL-033`).
+- Closed superseded: #21, #23, #25, #37, #45, #47, #41.
+- Docs were reconciled in this PR: `README.md` (public visibility + actual state), `HANDOVER.md`, `PROGRESS.md`, `docs/compatibility/parity-matrix.md`, `docs/project/roadmap.md`, `docs/project/task-registry.md` statuses, `docs/research/evidence-ledger.md` (`EV-048`), `docs/project/risk-register.md`, and `tools/verify.sh` added to the repository.
 
-## 2. Tests
+### Fix: per-face tint test overflow (PR #54, merged `de9821c`)
+- `crates/bol-render/tests/per_face_tint.rs`: widened channel comparisons in `is_tinted_grass_green` to `u16`, removing debug-build `u8` addition overflow. Real-window test passed; CI green.
 
-- `bol-world` feature unit tests: 40 total (7 `data3d`, 5 `chunk`, 1 new storage on-disk `full_chunk_column_roundtrips_and_deletes_on_disk`, plus existing actor/keys/subchunk/storage tests).
-- New `crates/bol-world/tests/chunk_records.rs`: 2 integration tests (always-on Data3D + signed-Y record-store roundtrip/bad-input/pre-write-validation; feature-gated `WorldDirectory` store/reopen/delete with modern actor coexistence).
-- Existing `tests/actor_storage.rs` 3 and `tests/level_dat.rs` 7 unchanged.
+### M1-001: Live UDP client connection driver (PR #55, merged `726779c`)
+- `crates/bol-session/src/connection.rs` (new): `ClientConnection` non-blocking UDP driver uniting `bol-raknet::ClientSession` with `GameClientSession`:
+  - `ConnectionConfig` (offline, version, desired chunk radius, device id), `ConnectionError`, `ConnectionEvent`, `GameSessionPhase` lifecycle events.
+  - `connect` / `connect_to` / `poll` / `send_packets` / `disconnect`, RakNet timeout ticking and ping/pong keepalive, automatic start on transport connect (`AwaitingNetworkSettings`), clean disconnect event ordering.
+- `crates/bol-session/src/lib.rs`: `GameSessionEvent`/`GameSessionOutcome`/`encode_packets`, ordered lifecycle phase emission, `RequestChunkRadius` sent after `StartGame` (not after `ResourcePackStack`), `ResourcePackStack` response fixed to `ResourcePackClientResponse(Completed)`, configured `device_id` wired into offline login `clientData`.
+- `crates/bol-session/tests/live_connection.rs` (new): real loopback UDP integration test with a minimal fake RakNet/protocol-766 server covering offline/connected handshake, ACK/split reassembly, `RequestNetworkSettings`/`NetworkSettings`, `Login` + ECDH `ServerToClientHandshake`/`ClientToServerHandshake`, `LoginSuccess`, `ResourcePacksInfo`/`HaveAllPacks`, `ResourcePackStack`/`Completed`, `StartGame` -> `RequestChunkRadius`, `ChunkRadiusUpdated` + `PlayerSpawn` -> `SetLocalPlayerAsInitialized`, stay-connected ping/pong over 750 ms, and `disconnect()` sending `DisconnectionNotification`.
+- Tests: `cargo test --locked -p bol-session` -> 4 pass (2 unit + 2 integration); clippy/fmt clean.
+- **Not yet verified against an official Bedrock Dedicated Server** (`M1-006` is `BLOCKED`: no legitimate BDS binary or endpoint supplied on host).
 
-## 3. Gates
+### Full verification on `origin/main@726779c`
+- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 CARGO_TARGET_DIR=<shared target> tools/verify.sh`: **all 11 stages PASS in 301s** (`VERIFY_EXIT=0`). Log: `/tmp/opencode/bol-verify-main2.log` (ephemeral).
+- Stages: diff check, public-tree guard, layer guard, fmt, workspace clippy `-D warnings`, `bol-world --features leveldb-storage` clippy, workspace tests (0 failures), feature tests (0 failures), workspace build, feature build, `bol-client --frames 5` real-window smoke (radeonsi GL, 27 buckets, 18 drawn, 9 culled).
+- Note: this verification was run before the docs-reconciliation PR's merge; after that PR merges, its CI must be green. Re-run `tools/verify.sh` when the next code PR lands on updated `main`.
 
-- `cargo fmt --all -- --check`
-- `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
-- `CARGO_BUILD_JOBS=2 cargo clippy -p bol-world --features leveldb-storage --all-targets -- -D warnings`
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (43 `test result: ok` entries, 0 failures)
-- `CARGO_BUILD_JOBS=2 cargo test -p bol-world --features leveldb-storage` (40 + 3 + 2 + 7 pass)
-- `python3 tools/check_layers.py` (15 crates OK)
-- `python3 tools/check_public_tree.py` (OK)
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo run -q -p bol-client -- --frames 5` (exit 0, hardware GL radeonsi, 27 buckets, 18 drawn, 9 culled)
+## 2. Milestone status
 
-## 4. Deferred / known limits
+| Milestone | Status |
+| :--- | :--- |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002`..`M1-005` not started; `M1-006` blocked on BDS |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
+| M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
+| M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
+| M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
+| M6 — Menus/server list/settings/input/all dimensions/death-respawn | Not started |
+| M7 — Singleplayer local server/world lifecycle/generation/redstone/mob AI | Not started (ADR comparing options required first) |
+| M8 — Performance/stability/packaging/parity sweep | Not started |
 
-- Raw `Data3D` heightmap index order is exposed uninterpreted until a live save fixture verifies it.
-- Multi-key chunk writes are validated up front but not transactional at LevelDB level (mid-apply I/O failure may leave a partial update).
-- Pre-1.18 legacy chunk (`0x76`/`Data2D`) upgrade/regeneration is rejected with typed errors, not migrated.
-- Global orphan `actorprefix` GC, collision-reserving actor ID allocator, and client runtime world loading remain deferred.
+Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-server/client verification has been possible yet. See `docs/compatibility/parity-matrix.md`.
 
-## 5. Evidence and docs
+## 3. Blocked / unverified items
 
-- `EV-046`, `IMPL-033`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006` resolution notes, `PROGRESS.md`.
+- **M1-006 official BDS live acceptance (`BLOCKED`)**: host has no legitimate `bedrock_server` (`1.21.51`/`1.21.50`) and no server endpoint was provided. Requires user-supplied BDS binary or address/port. Do not fabricate live-server verification.
+- **M1-005 Microsoft sign-in live verification**: requires user interaction with their legitimate Microsoft account. Unit/integration flow with injectable HTTP transport can be built first.
+- **Visual checks**: real-window rendering tests already run on the host's `radeonsi` GL; any check needing human visual judgment or a real Bedrock client remains the user's part.
+- **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (verify tooling, NBT validation, storage sync, atomic writes+GC, inventory, recipes/crafting/containers). It is not merged and has no open PR. Treat it as unreviewed; do not merge blindly. The useful `tools/verify.sh` portion is now added via the docs PR.
+
+## 4. Exact next task
+
+1. **`M1-002` — Complete `StartGame` (`0x0B`) protocol-766 decoder/encoder** on a fresh feature branch off updated `main`:
+   - Pin schema to `pmmp/BedrockProtocol` tag `35.0.3+bedrock-1.21.50` (protocol self-declared 766). Reference files already fetched under `/tmp/opencode/pmmp-766` (ephemeral): `StartGamePacket.php`, `types/LevelSettings.php`, `types/GameRules.php` (missing/empty download — re-fetch correct path `src/types/GameRules.php` or `types/game/...` as needed), `types/Experiments.php`, `ItemData.php`, `BlockPalette.php`, `types/PlayerMovementSettings.php`, `types/NetworkPermissions.php`, `types/ItemTypeEntry.php`, `types/BlockPaletteEntry.php`.
+   - Implement full packet decode/encode with bounds/trailing-byte checks, exact game-rule/experiment/block-palette/item-table/registry fields, and byte-level fixtures; wire into `GameSessionEvent::StartGame` (replacing `StartGamePrefix`-only event) without breaking M1-001 tests.
+   - Record the pinned source repo/commit/file and changes in `docs/research/evidence-ledger.md` before/with the PR (repo is public; no Mojang assets/data).
+2. Then `M1-003` (resource-pack negotiation + required-pack download flow), `M1-004` (`bol-client --server host:port` connection flow + smoke tests), `M1-005` (legitimate Microsoft device-code OAuth/XBL/XSTS/JWT flow with injectable transport), `M1-006` (official BDS acceptance once supplied).
+3. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated main after merge.
+
+## 5. Useful context
+
+- Repo: `https://github.com/AmirShafi6819/BOL-rust` (public). Repo visibility was confirmed and disclosed to the user before any external code adaptation; none copied so far.
+- Host: 4 cores, ~4.8 GiB RAM; serial builds with `CARGO_BUILD_JOBS=2`; hardware GL via `radeonsi`, Vulkan only `llvmpipe`; `DISPLAY=:0.0` available.
+- Shared target dir: `/home/amirhossein/Desktop/BOL-rust/target` via `CARGO_TARGET_DIR`.
+- `/tmp` is limited tmpfs; clean ephemeral files when full.
+- Running session log: `/tmp/opencode/session-progress.md`; durable log: repo `PROGRESS.md`.
