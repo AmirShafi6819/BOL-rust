@@ -20,6 +20,8 @@ bol-mesh = { path = "../bol-mesh" }
 bol-world = { path = "../bol-world" }
 # Optional user-supplied resource-pack terrain atlas (PNG decode + pack loader).
 bol-assets = { path = "../bol-assets" }
+# Target-version constants (primary/compat protocol versions) for the session.
+bol-core = { path = "../bol-core" }
 # Sans-I/O RakNet v11 transport driving the headless `--server` connect mode.
 bol-raknet = { path = "../bol-raknet" }
 # Protocol-766 login state machine driving the headless `--server` connect mode.
