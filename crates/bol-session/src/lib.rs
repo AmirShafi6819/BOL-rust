@@ -29,8 +29,7 @@ use bol_protocol::{
     RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
     ResourcePackClientResponse, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized, StartGamePrefix, SUBCHUNK_REQUEST_MODE_LIMITED,
-    SUBCHUNK_REQUEST_MODE_LIMITLESS,
+    SetLocalPlayerAsInitialized, StartGamePrefix,
 };
 use std::fmt;
 use std::mem;

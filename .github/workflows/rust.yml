@@ -25,6 +25,6 @@ jobs:
     - name: TEMP dump errors
       if: failure()
       run: |
-        cargo build --workspace 2>&1 | sed -u 's/%/%25/g; s/\r/%0D/g' | head -c 6000 | while IFS= read -r line; do echo "::error::$line"; done
-        cargo clippy --workspace --all-targets -- -D warnings 2>&1 | sed -u 's/%/%25/g; s/\r/%0D/g' | head -c 6000 | while IFS= read -r line; do echo "::error::$line"; done
+        cargo fmt --all -- --check 2>&1 | sed -u 's/%/%25/g; s/\r/%0D/g' | head -c 5500 | while IFS= read -r line; do echo "::error::$line"; done
+        cargo build --workspace 2>&1 | sed -u 's/%/%25/g; s/\r/%0D/g' | head -c 5500 | while IFS= read -r line; do echo "::error::$line"; done
 
