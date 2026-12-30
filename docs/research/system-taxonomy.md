@@ -44,7 +44,7 @@
   - `BOL.03.02` Disk Little-Endian codec (fixed `i32`/`i64`/`u16` lengths) — `[VERIFIED]`, `Specified`
   - `BOL.03.03` Network Little-Endian codec (ZigZag `i32`/`i64`/list/array lengths, VarUInt32 string lengths) — `[VERIFIED]`, `Specified`
   - `BOL.03.04` Canonical block-state NBT hasher (`{name, states}` sorted, no `version`, `"minecraft:unknown"` -> `-2`) — `[STRONG]`, `Specified`
-  - `BOL.03.05` `level.dat` header (`storage_version: i32 LE`, `nbt_len: i32 LE`) — `[VERIFIED]`, `Specified`
+  - `BOL.03.05` `level.dat` header (`storage_version: i32 LE` = `10`, `nbt_len: i32 LE`) + bounded Disk LE NBT root compound codec — `[VERIFIED]`, `Implemented` (`bol-world`, `IMPL-028`)
   - `BOL.03.06` Recursion-depth & total-allocation DoS guards — `[VERIFIED]`, `Specified`
 - **Dependencies:** `BOL.01`, `BOL.02` (Layer 1)
 - **Known Unknowns:** Exact `level.dat` header version byte (`10` vs `3`) on live BDS `1.21.51` save.
@@ -104,7 +104,7 @@
   - `BOL.07.03` SubChunk v8/v9 paletted storage (`bpb` `0/1/2/3/4/5/6/8/16`, `u32 LE` no-overflow packing, YZX `(x<<8)|(z<<4)|y`, multi-layer waterlogging, disk NBT vs network ZigZag palettes) — `[STRONG]`, `Specified`
   - `BOL.07.04` `Data3D` heightmap (256 × `i16 LE`) & 3D biome section reader — `[STRONG]` / `[HYPOTHESIS]`, `Specified`
   - `BOL.07.05` LevelDB storage engine adapter (`bedrock-crustaceans/leveldb` pure-Rust type `0/1/2/4` blocks) — `[VERIFIED]`, `Planned`
-  - `BOL.07.06` World lifecycle (create/load/save/delete/crash recovery/`level.dat_old`/`levelname.txt`) — `[STRONG]`, `Planned`
+  - `BOL.07.06` World lifecycle (`level.dat` + `db/` directory open/validate/read/write implemented via `WorldDirectory`, `IMPL-028`; delete/crash recovery/`level.dat_old`/`levelname.txt` planned) — `[STRONG]`, `Partially Implemented`
   - `BOL.07.07` Block, Item, Biome (`pale_garden = 193`), and Recipe registries — `[STRONG]`, `Planned`
 - **Dependencies:** `BOL.01`, `BOL.02`, `BOL.03` (Layer 2)
 - **Known Unknowns:** `Data3D` biome axis order (Y-fastest vs X-fastest), `0xFF` sentinel, `0x2C` version byte, `bpb == 0` palette length.
