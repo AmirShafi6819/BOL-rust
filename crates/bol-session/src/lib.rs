@@ -24,15 +24,22 @@ use bol_codec::{ByteReader, PacketHeader};
 use bol_core::TargetVersion;
 use bol_protocol::{
     BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, DISCONNECT_ID, Disconnect, Login, NETWORK_SETTINGS_ID,
-    NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError, RESOURCE_PACK_STACK_ID,
-    RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackClientResponse,
+    ClientToServerHandshake, DISCONNECT_ID, Disconnect, Login, MAX_RESOURCE_PACK_CHUNK_BYTES,
+    NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError,
+    RESOURCE_PACK_CHUNK_DATA_ID, RESOURCE_PACK_DATA_INFO_ID, RESOURCE_PACK_STACK_ID,
+    RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackChunkData,
+    ResourcePackChunkRequest, ResourcePackClientResponse, ResourcePackDataInfo,
     ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
     SetLocalPlayerAsInitialized, StartGame,
 };
+use sha2::{Digest, Sha256};
 use std::fmt;
 use uuid::Uuid;
+
+const MAX_RESOURCE_PACK_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RESOURCE_PACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RESOURCE_PACK_CHUNKS: u32 = 65_536;
 
 /// Result alias for session driver operations.
 pub type Result<T> = std::result::Result<T, SessionError>;
@@ -55,6 +62,8 @@ pub enum SessionError {
         /// Display message (empty if hidden).
         message: String,
     },
+    /// Resource-pack transfer metadata, chunk ordering, or integrity failed.
+    ResourcePack(String),
 }
 
 impl From<ProtocolError> for SessionError {
@@ -79,11 +88,50 @@ impl fmt::Display for SessionError {
             Self::ServerDisconnected { reason, message } => {
                 write!(f, "server disconnected (reason={reason}): {message}")
             }
+            Self::ResourcePack(message) => write!(f, "resource pack error: {message}"),
         }
     }
 }
 
 impl std::error::Error for SessionError {}
+
+/// A verified resource-pack archive downloaded from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedResourcePack {
+    /// Pack UUID string from `ResourcePacksInfo`.
+    pub pack_id: String,
+    /// Pack semantic version from `ResourcePacksInfo`.
+    pub version: String,
+    /// Optional pack content key from `ResourcePacksInfo` (empty if unencrypted).
+    pub content_key: String,
+    /// `ResourcePackType` byte from `ResourcePackDataInfo`.
+    pub pack_type: u8,
+    /// Complete compressed pack archive bytes whose SHA-256 matched `ResourcePackDataInfo`.
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct ResourcePackTransfer {
+    pack_id: String,
+    max_chunk_size: usize,
+    chunk_count: u32,
+    compressed_size: u64,
+    sha256: [u8; 32],
+    pack_type: u8,
+}
+
+#[derive(Debug)]
+struct PendingResourcePack {
+    pack_id: String,
+    download_id: String,
+    content_id: String,
+    version: String,
+    content_key: String,
+    data_info: Option<ResourcePackTransfer>,
+    received: Vec<u8>,
+    next_chunk: u32,
+    complete: bool,
+}
 
 /// High-level protocol events emitted while processing incoming batches.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +151,13 @@ pub enum GameSessionEvent {
         texture_pack_required: bool,
         /// Number of texture pack entries advertised.
         pack_count: usize,
+    },
+    /// A server resource pack finished downloading and passed size/SHA-256 verification.
+    ResourcePackDownloaded {
+        /// Pack UUID string.
+        pack_id: String,
+        /// Archive byte length.
+        size: usize,
     },
     /// Server sent the active resource/behavior pack stack (`0x07`).
     ResourcePackStack {
@@ -154,6 +209,10 @@ pub struct GameClientSession {
     phase: GameSessionPhase,
     encryption_enabled: bool,
     packs_info_seen: bool,
+    have_all_packs_sent: bool,
+    pending_packs: Vec<PendingResourcePack>,
+    active_pack: Option<usize>,
+    downloaded_packs: Vec<DownloadedResourcePack>,
     desired_chunk_radius: i32,
     max_chunk_radius: u8,
     local_runtime_id: u64,
@@ -187,6 +246,10 @@ impl GameClientSession {
             phase: GameSessionPhase::AwaitingStart,
             encryption_enabled: false,
             packs_info_seen: false,
+            have_all_packs_sent: false,
+            pending_packs: Vec::new(),
+            active_pack: None,
+            downloaded_packs: Vec::new(),
             desired_chunk_radius: desired_chunk_radius.clamp(0, 16),
             max_chunk_radius: 16,
             local_runtime_id: 1,
@@ -198,6 +261,17 @@ impl GameClientSession {
     pub const fn with_device_id(mut self, device_id: Uuid) -> Self {
         self.device_id = device_id;
         self
+    }
+
+    /// Returns verified resource packs downloaded during the current session.
+    #[must_use]
+    pub fn downloaded_resource_packs(&self) -> &[DownloadedResourcePack] {
+        &self.downloaded_packs
+    }
+
+    /// Removes and returns verified resource packs downloaded during the session.
+    pub fn take_downloaded_resource_packs(&mut self) -> Vec<DownloadedResourcePack> {
+        std::mem::take(&mut self.downloaded_packs)
     }
 
     /// Returns the current lifecycle phase.
@@ -363,21 +437,25 @@ impl GameClientSession {
                     if self.phase == GameSessionPhase::NegotiatingPacks
                         && !self.packs_info_seen =>
                 {
-                    let info = ResourcePacksInfo::decode(&pkt)?;
-                    events.push(GameSessionEvent::ResourcePacksInfo {
-                        texture_pack_required: info.texture_pack_required,
-                        pack_count: info.texture_packs.len(),
-                    });
-                    self.packs_info_seen = true;
-                    let resp = ResourcePackClientResponse {
-                        response: ResourcePackResponseStatus::HaveAllPacks,
-                        packs_to_download: vec![],
-                    }
-                    .encode()?;
-                    outgoing.push(self.batch.encode_batch(&[&resp])?);
+                    self.handle_resource_packs_info(&pkt, &mut events, &mut outgoing)?;
+                }
+                RESOURCE_PACK_DATA_INFO_ID
+                    if self.phase == GameSessionPhase::NegotiatingPacks
+                        && self.packs_info_seen
+                        && !self.have_all_packs_sent =>
+                {
+                    self.handle_resource_pack_data_info(&pkt, &mut outgoing)?;
+                }
+                RESOURCE_PACK_CHUNK_DATA_ID
+                    if self.phase == GameSessionPhase::NegotiatingPacks
+                        && self.packs_info_seen
+                        && !self.have_all_packs_sent =>
+                {
+                    self.handle_resource_pack_chunk_data(&pkt, &mut events, &mut outgoing)?;
                 }
                 RESOURCE_PACK_STACK_ID
-                    if self.phase == GameSessionPhase::NegotiatingPacks && self.packs_info_seen =>
+                    if self.phase == GameSessionPhase::NegotiatingPacks
+                        && self.have_all_packs_sent =>
                 {
                     let stack = ResourcePackStack::decode(&pkt)?;
                     events.push(GameSessionEvent::ResourcePackStack {
@@ -415,6 +493,336 @@ impl GameClientSession {
         }
         Ok(GameSessionOutcome { outgoing, events })
     }
+
+    fn push_batch(&mut self, outgoing: &mut Vec<Vec<u8>>, packets: &[&[u8]]) -> Result<()> {
+        outgoing.push(self.batch.encode_batch(packets)?);
+        Ok(())
+    }
+
+    fn handle_resource_packs_info(
+        &mut self,
+        bytes: &[u8],
+        events: &mut Vec<GameSessionEvent>,
+        outgoing: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let info = ResourcePacksInfo::decode(bytes)?;
+        events.push(GameSessionEvent::ResourcePacksInfo {
+            texture_pack_required: info.texture_pack_required,
+            pack_count: info.texture_packs.len(),
+        });
+        self.packs_info_seen = true;
+        if info.texture_packs.is_empty() {
+            let resp = ResourcePackClientResponse {
+                response: ResourcePackResponseStatus::HaveAllPacks,
+                packs_to_download: Vec::new(),
+            }
+            .encode()?;
+            self.push_batch(outgoing, &[&resp])?;
+            self.have_all_packs_sent = true;
+            return Ok(());
+        }
+        let mut pending = Vec::with_capacity(info.texture_packs.len());
+        let mut download_ids = Vec::with_capacity(info.texture_packs.len());
+        let mut advertised_total = 0u64;
+        for pack in info.texture_packs {
+            if pack.size > MAX_RESOURCE_PACK_DOWNLOAD_BYTES {
+                return Err(SessionError::ResourcePack(format!(
+                    "advertised pack {} exceeds download size limit",
+                    Uuid::from_bytes(pack.uuid)
+                )));
+            }
+            advertised_total = advertised_total
+                .checked_add(pack.size)
+                .ok_or_else(|| SessionError::ResourcePack("pack size total overflow".into()))?;
+            if advertised_total > MAX_RESOURCE_PACK_TOTAL_BYTES {
+                return Err(SessionError::ResourcePack(
+                    "advertised resource packs exceed total download size limit".into(),
+                ));
+            }
+            let pack_id = Uuid::from_bytes(pack.uuid).to_string();
+            let download_id = if pack.version.is_empty() {
+                pack_id.clone()
+            } else {
+                format!("{pack_id}_{}", pack.version)
+            };
+            download_ids.push(download_id.clone());
+            pending.push(PendingResourcePack {
+                pack_id,
+                download_id,
+                content_id: pack.content_identity,
+                version: pack.version,
+                content_key: pack.content_key,
+                data_info: None,
+                received: Vec::new(),
+                next_chunk: 0,
+                complete: false,
+            });
+        }
+        let resp = ResourcePackClientResponse {
+            response: ResourcePackResponseStatus::SendPacks,
+            packs_to_download: download_ids,
+        }
+        .encode()?;
+        self.pending_packs = pending;
+        self.active_pack = None;
+        self.push_batch(outgoing, &[&resp])?;
+        Ok(())
+    }
+
+    fn find_pending_pack(&self, id: &str) -> Option<usize> {
+        self.pending_packs.iter().position(|pack| {
+            pack.pack_id.eq_ignore_ascii_case(id)
+                || pack.download_id.eq_ignore_ascii_case(id)
+                || (!pack.content_id.is_empty() && pack.content_id.eq_ignore_ascii_case(id))
+        })
+    }
+
+    fn handle_resource_pack_data_info(
+        &mut self,
+        bytes: &[u8],
+        outgoing: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let info = ResourcePackDataInfo::decode(bytes)?;
+        let Some(index) = self.find_pending_pack(&info.pack_id) else {
+            return Err(SessionError::ResourcePack(format!(
+                "data info for unknown resource pack {}",
+                info.pack_id
+            )));
+        };
+        if self.pending_packs[index].data_info.is_some() || self.pending_packs[index].complete {
+            return Err(SessionError::ResourcePack(format!(
+                "duplicate data info for resource pack {}",
+                self.pending_packs[index].pack_id
+            )));
+        }
+        if info.max_chunk_size <= 0 || info.chunk_count <= 0 || info.compressed_pack_size <= 0 {
+            return Err(SessionError::ResourcePack(
+                "invalid resource pack transfer dimensions".into(),
+            ));
+        }
+        let max_chunk_size = u32::try_from(info.max_chunk_size)
+            .map_err(|_| SessionError::ResourcePack("invalid max chunk size".into()))?;
+        if max_chunk_size as usize > MAX_RESOURCE_PACK_CHUNK_BYTES {
+            return Err(SessionError::ResourcePack(
+                "resource pack max chunk size exceeds limit".into(),
+            ));
+        }
+        let chunk_count = u32::try_from(info.chunk_count)
+            .map_err(|_| SessionError::ResourcePack("invalid chunk count".into()))?;
+        if chunk_count > MAX_RESOURCE_PACK_CHUNKS {
+            return Err(SessionError::ResourcePack(
+                "resource pack chunk count exceeds limit".into(),
+            ));
+        }
+        let compressed_size = u64::try_from(info.compressed_pack_size)
+            .map_err(|_| SessionError::ResourcePack("invalid compressed pack size".into()))?;
+        if compressed_size > MAX_RESOURCE_PACK_DOWNLOAD_BYTES {
+            return Err(SessionError::ResourcePack(
+                "resource pack compressed size exceeds limit".into(),
+            ));
+        }
+        let expected_chunks = compressed_size.div_ceil(u64::from(max_chunk_size));
+        if u64::from(chunk_count) != expected_chunks {
+            return Err(SessionError::ResourcePack(
+                "resource pack chunk count inconsistent with size".into(),
+            ));
+        }
+        let total_with_new = self
+            .pending_packs
+            .iter()
+            .try_fold(compressed_size, |total, pack| {
+                if let Some(existing) = &pack.data_info {
+                    total.checked_add(existing.compressed_size)
+                } else {
+                    Some(total)
+                }
+            });
+        if !matches!(total_with_new, Some(total) if total <= MAX_RESOURCE_PACK_TOTAL_BYTES) {
+            return Err(SessionError::ResourcePack(
+                "resource pack downloads exceed total size limit".into(),
+            ));
+        }
+        let transfer = ResourcePackTransfer {
+            pack_id: info.pack_id,
+            max_chunk_size: max_chunk_size as usize,
+            chunk_count,
+            compressed_size,
+            sha256: info.sha256,
+            pack_type: info.pack_type,
+        };
+        self.pending_packs[index].data_info = Some(transfer);
+        self.pending_packs[index].received.clear();
+        self.pending_packs[index].next_chunk = 0;
+        if self.active_pack.is_none() {
+            self.start_pack_download(index, outgoing)?;
+        }
+        Ok(())
+    }
+
+    fn start_pack_download(&mut self, index: usize, outgoing: &mut Vec<Vec<u8>>) -> Result<()> {
+        let request = {
+            let Some(transfer) = self.pending_packs[index].data_info.as_ref() else {
+                return Err(SessionError::ResourcePack(
+                    "missing resource pack data info".into(),
+                ));
+            };
+            ResourcePackChunkRequest {
+                pack_id: transfer.pack_id.clone(),
+                chunk_index: 0,
+            }
+            .encode()?
+        };
+        self.push_batch(outgoing, &[&request])?;
+        self.active_pack = Some(index);
+        Ok(())
+    }
+
+    fn handle_resource_pack_chunk_data(
+        &mut self,
+        bytes: &[u8],
+        events: &mut Vec<GameSessionEvent>,
+        outgoing: &mut Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let chunk = ResourcePackChunkData::decode(bytes)?;
+        let index = self.active_pack.ok_or_else(|| {
+            SessionError::ResourcePack("chunk data received with no active pack download".into())
+        })?;
+        let (
+            transfer_pack_id,
+            pack_label,
+            max_chunk_size,
+            chunk_count,
+            compressed_size,
+            expected_chunk,
+            sha256,
+            pack_type,
+        ) = {
+            let pack = &self.pending_packs[index];
+            let Some(transfer) = pack.data_info.as_ref() else {
+                return Err(SessionError::ResourcePack(
+                    "missing resource pack data info".into(),
+                ));
+            };
+            (
+                transfer.pack_id.clone(),
+                pack.pack_id.clone(),
+                transfer.max_chunk_size,
+                transfer.chunk_count,
+                transfer.compressed_size,
+                pack.next_chunk,
+                transfer.sha256,
+                transfer.pack_type,
+            )
+        };
+        if chunk.pack_id != transfer_pack_id {
+            return Err(SessionError::ResourcePack(format!(
+                "chunk data for pack {} does not match active pack {transfer_pack_id}",
+                chunk.pack_id
+            )));
+        }
+        if chunk.chunk_index < 0 || chunk.chunk_index as u32 != expected_chunk {
+            return Err(SessionError::ResourcePack(format!(
+                "unexpected chunk index {} for pack {pack_label} (expected {expected_chunk})",
+                chunk.chunk_index
+            )));
+        }
+        let expected_offset = i64::from(expected_chunk)
+            .checked_mul(max_chunk_size as i64)
+            .ok_or_else(|| SessionError::ResourcePack("chunk offset overflow".into()))?;
+        if chunk.offset != expected_offset {
+            return Err(SessionError::ResourcePack(format!(
+                "unexpected chunk offset {} for pack {pack_label} chunk {expected_chunk} (expected {expected_offset})",
+                chunk.offset
+            )));
+        }
+        if chunk.data.is_empty() || chunk.data.len() > max_chunk_size {
+            return Err(SessionError::ResourcePack(format!(
+                "invalid chunk byte length {} for pack {pack_label}",
+                chunk.data.len()
+            )));
+        }
+        let is_last = expected_chunk + 1 == chunk_count;
+        if !is_last && chunk.data.len() != max_chunk_size {
+            return Err(SessionError::ResourcePack(format!(
+                "short non-final chunk for pack {pack_label} chunk {expected_chunk}"
+            )));
+        }
+        let new_total = (self.pending_packs[index].received.len() as u64)
+            .checked_add(chunk.data.len() as u64)
+            .ok_or_else(|| SessionError::ResourcePack("pack size overflow".into()))?;
+        if new_total > compressed_size {
+            return Err(SessionError::ResourcePack(format!(
+                "resource pack {pack_label} chunk data exceeds declared size"
+            )));
+        }
+        if is_last && new_total != compressed_size {
+            return Err(SessionError::ResourcePack(format!(
+                "resource pack {pack_label} final chunk is short of declared size"
+            )));
+        }
+        let pack = &mut self.pending_packs[index];
+        pack.received.extend_from_slice(&chunk.data);
+        pack.next_chunk += 1;
+        let next_chunk = pack.next_chunk;
+        if !is_last {
+            let request = ResourcePackChunkRequest {
+                pack_id: transfer_pack_id,
+                chunk_index: i32::try_from(next_chunk)
+                    .map_err(|_| SessionError::ResourcePack("chunk index overflow".into()))?,
+            }
+            .encode()?;
+            self.push_batch(outgoing, &[&request])?;
+            return Ok(());
+        }
+        let pack = &self.pending_packs[index];
+        if pack.received.len() as u64 != compressed_size {
+            return Err(SessionError::ResourcePack(format!(
+                "resource pack {pack_label} size mismatch"
+            )));
+        }
+        let digest = Sha256::digest(&pack.received);
+        if digest.as_slice() != sha256.as_slice() {
+            self.active_pack = None;
+            return Err(SessionError::ResourcePack(format!(
+                "resource pack {pack_label} SHA-256 mismatch"
+            )));
+        }
+        let pack = &mut self.pending_packs[index];
+        let data = std::mem::take(&mut pack.received);
+        pack.complete = true;
+        let downloaded = DownloadedResourcePack {
+            pack_id: pack.pack_id.clone(),
+            version: pack.version.clone(),
+            content_key: pack.content_key.clone(),
+            pack_type,
+            data,
+        };
+        let size = downloaded.data.len();
+        let event_pack_id = downloaded.pack_id.clone();
+        self.active_pack = None;
+        self.downloaded_packs.push(downloaded);
+        events.push(GameSessionEvent::ResourcePackDownloaded {
+            pack_id: event_pack_id,
+            size,
+        });
+        if let Some(next_index) = self
+            .pending_packs
+            .iter()
+            .position(|pack| !pack.complete && pack.data_info.is_some())
+        {
+            self.start_pack_download(next_index, outgoing)?;
+        } else if self.pending_packs.iter().all(|pack| pack.complete) {
+            self.pending_packs.clear();
+            let resp = ResourcePackClientResponse {
+                response: ResourcePackResponseStatus::HaveAllPacks,
+                packs_to_download: Vec::new(),
+            }
+            .encode()?;
+            self.push_batch(outgoing, &[&resp])?;
+            self.have_all_packs_sent = true;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -422,11 +830,10 @@ mod tests {
     use super::*;
     use bol_auth::sign_es384_jwt;
     use bol_codec::CompressionAlgorithm;
-    use bol_protocol::TexturePackInfo;
+    use bol_protocol::{TexturePackInfo, resource_pack_type};
     use serde::Serialize;
 
-    #[test]
-    fn full_loopback_handshake_to_playing_state() {
+    fn encrypted_session_before_packs() -> (GameClientSession, BatchCodec) {
         let client_kp = SessionKeyPair::generate().unwrap();
         let server_kp = SessionKeyPair::generate().unwrap();
         let mut client = GameClientSession::new(
@@ -496,40 +903,95 @@ mod tests {
             ClientToServerHandshake
         );
 
-        // 5. Encrypted PlayStatus(LoginSuccess) + ResourcePacksInfo
-        let s3 = server_batch
-            .encode_batch(&[
-                &PlayStatus::LoginSuccess.encode(),
-                &ResourcePacksInfo {
-                    texture_pack_required: false,
-                    has_addons: false,
-                    has_scripts: false,
-                    world_template_uuid: [0; 16],
-                    world_template_version: String::new(),
-                    texture_packs: vec![TexturePackInfo {
-                        uuid: [9; 16],
-                        version: "1.0.0".into(),
-                        size: 123,
-                        content_key: String::new(),
-                        sub_pack_name: String::new(),
-                        content_identity: String::new(),
-                        has_scripts: false,
-                        addon_pack: false,
-                        rtx_enabled: false,
-                        download_url: String::new(),
-                    }],
-                }
-                .encode()
-                .unwrap(),
-            ])
+        // 5. Encrypted PlayStatus(LoginSuccess) enters pack negotiation.
+        let login_success = server_batch
+            .encode_batch(&[&PlayStatus::LoginSuccess.encode()])
             .unwrap();
-        let c_out4 = client.handle_game_payload(&s3, 1_700_000_002).unwrap();
-        let s_rx4 = server_batch.decode_batch(&c_out4[0]).unwrap();
+        let c_out4 = client
+            .handle_game_payload_events(&login_success, 1_700_000_002)
+            .unwrap();
+        assert_eq!(c_out4.events, vec![GameSessionEvent::LoginSuccess]);
+        assert_eq!(client.phase(), GameSessionPhase::NegotiatingPacks);
+        (client, server_batch)
+    }
+
+    fn pack_info(uuid_byte: u8, version: &str, size: u64) -> TexturePackInfo {
+        TexturePackInfo {
+            uuid: [uuid_byte; 16],
+            version: version.into(),
+            size,
+            content_key: String::new(),
+            sub_pack_name: String::new(),
+            content_identity: String::new(),
+            has_scripts: false,
+            addon_pack: false,
+            rtx_enabled: false,
+            download_url: String::new(),
+        }
+    }
+
+    fn pack_sha256(bytes: &[u8]) -> [u8; 32] {
+        let digest = Sha256::digest(bytes);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&digest);
+        hash
+    }
+
+    fn resource_packs_info(packs: Vec<TexturePackInfo>, required: bool) -> ResourcePacksInfo {
+        ResourcePacksInfo {
+            texture_pack_required: required,
+            has_addons: false,
+            has_scripts: false,
+            world_template_uuid: [0; 16],
+            world_template_version: String::new(),
+            texture_packs: packs,
+        }
+    }
+
+    fn begin_single_pack_download(
+        client: &mut GameClientSession,
+        server_batch: &mut BatchCodec,
+        pack_id_byte: u8,
+        size: u64,
+    ) -> String {
+        let info = resource_packs_info(vec![pack_info(pack_id_byte, "1.0.0", size)], false);
+        let batch = server_batch
+            .encode_batch(&[&info.encode().unwrap()])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&batch, 1_700_000_010)
+            .unwrap();
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        let response = ResourcePackClientResponse::decode(&rx[0]).unwrap();
+        assert_eq!(response.response, ResourcePackResponseStatus::SendPacks);
+        Uuid::from_bytes([pack_id_byte; 16]).to_string()
+    }
+
+    #[test]
+    fn full_loopback_handshake_to_playing_state() {
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+
+        // 5. Encrypted ResourcePacksInfo with no packs -> HaveAllPacks
+        let s3 = server_batch
+            .encode_batch(&[&resource_packs_info(vec![], false).encode().unwrap()])
+            .unwrap();
+        let c_out4 = client
+            .handle_game_payload_events(&s3, 1_700_000_003)
+            .unwrap();
         assert_eq!(
-            ResourcePackClientResponse::decode(&s_rx4[0])
-                .unwrap()
-                .response,
-            ResourcePackResponseStatus::HaveAllPacks
+            c_out4.events,
+            vec![GameSessionEvent::ResourcePacksInfo {
+                texture_pack_required: false,
+                pack_count: 0
+            }]
+        );
+        let s_rx4 = server_batch.decode_batch(&c_out4.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackClientResponse::decode(&s_rx4[0]).unwrap(),
+            ResourcePackClientResponse {
+                response: ResourcePackResponseStatus::HaveAllPacks,
+                packs_to_download: vec![],
+            }
         );
 
         // 6. ResourcePackStack -> Completed
@@ -597,6 +1059,431 @@ mod tests {
                 .unwrap()
                 .entity_runtime_id,
             777
+        );
+    }
+
+    #[test]
+    fn resource_pack_download_transfers_chunks_verifies_sha256_and_emits_events() {
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let bytes_a: Vec<u8> = vec![0x50, 0x4B, 0x03, 0x04, 0x00, 0xFF, 0xAA, 0xBB, 0xCC, 0xDD];
+        let bytes_b: Vec<u8> = vec![0xDE, 0xAD, 0xBE];
+        let id_a = Uuid::from_bytes([1; 16]).to_string();
+        let id_b = Uuid::from_bytes([2; 16]).to_string();
+
+        // Advertise two packs -> SendPacks with UUID_Version identifiers.
+        let info = resource_packs_info(
+            vec![
+                pack_info(1, "1.2.3", bytes_a.len() as u64),
+                pack_info(2, "2.0.0", bytes_b.len() as u64),
+            ],
+            true,
+        );
+        let s = server_batch
+            .encode_batch(&[&info.encode().unwrap()])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_020)
+            .unwrap();
+        assert_eq!(
+            out.events,
+            vec![GameSessionEvent::ResourcePacksInfo {
+                texture_pack_required: true,
+                pack_count: 2
+            }]
+        );
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackClientResponse::decode(&rx[0]).unwrap(),
+            ResourcePackClientResponse {
+                response: ResourcePackResponseStatus::SendPacks,
+                packs_to_download: vec![format!("{id_a}_1.2.3"), format!("{id_b}_2.0.0")],
+            }
+        );
+
+        // Both DataInfos arrive in one batch; only pack A starts downloading.
+        let data_info_a = ResourcePackDataInfo {
+            pack_id: id_a.clone(),
+            max_chunk_size: 4,
+            chunk_count: 3,
+            compressed_pack_size: bytes_a.len() as i64,
+            sha256: pack_sha256(&bytes_a),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let data_info_b = ResourcePackDataInfo {
+            pack_id: id_b.clone(),
+            max_chunk_size: 1024,
+            chunk_count: 1,
+            compressed_pack_size: bytes_b.len() as i64,
+            sha256: pack_sha256(&bytes_b),
+            is_premium: false,
+            pack_type: resource_pack_type::ADDON,
+        };
+        let s = server_batch
+            .encode_batch(&[
+                &data_info_a.encode().unwrap(),
+                &data_info_b.encode().unwrap(),
+            ])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_021)
+            .unwrap();
+        assert!(out.events.is_empty());
+        assert_eq!(out.outgoing.len(), 1);
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackChunkRequest::decode(&rx[0]).unwrap(),
+            ResourcePackChunkRequest {
+                pack_id: id_a.clone(),
+                chunk_index: 0
+            }
+        );
+
+        // Chunk 0 of A -> requests chunk 1.
+        let chunk = ResourcePackChunkData {
+            pack_id: id_a.clone(),
+            chunk_index: 0,
+            offset: 0,
+            data: bytes_a[..4].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_022)
+            .unwrap();
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackChunkRequest::decode(&rx[0]).unwrap(),
+            ResourcePackChunkRequest {
+                pack_id: id_a.clone(),
+                chunk_index: 1
+            }
+        );
+
+        // Chunk 1 of A -> requests chunk 2.
+        let chunk = ResourcePackChunkData {
+            pack_id: id_a.clone(),
+            chunk_index: 1,
+            offset: 4,
+            data: bytes_a[4..8].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_023)
+            .unwrap();
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackChunkRequest::decode(&rx[0]).unwrap(),
+            ResourcePackChunkRequest {
+                pack_id: id_a.clone(),
+                chunk_index: 2
+            }
+        );
+
+        // Final chunk of A verifies SHA-256, stores the archive, and starts B.
+        let chunk = ResourcePackChunkData {
+            pack_id: id_a.clone(),
+            chunk_index: 2,
+            offset: 8,
+            data: bytes_a[8..].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_024)
+            .unwrap();
+        assert_eq!(
+            out.events,
+            vec![GameSessionEvent::ResourcePackDownloaded {
+                pack_id: id_a.clone(),
+                size: bytes_a.len()
+            }]
+        );
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackChunkRequest::decode(&rx[0]).unwrap(),
+            ResourcePackChunkRequest {
+                pack_id: id_b.clone(),
+                chunk_index: 0
+            }
+        );
+        assert_eq!(client.downloaded_resource_packs().len(), 1);
+        assert_eq!(client.downloaded_resource_packs()[0].data, bytes_a);
+        assert_eq!(client.downloaded_resource_packs()[0].pack_id, id_a);
+        assert_eq!(client.downloaded_resource_packs()[0].version, "1.2.3");
+        assert_eq!(
+            client.downloaded_resource_packs()[0].pack_type,
+            resource_pack_type::RESOURCES
+        );
+
+        // Final chunk of B -> ResourcePackDownloaded + HaveAllPacks.
+        let chunk = ResourcePackChunkData {
+            pack_id: id_b.clone(),
+            chunk_index: 0,
+            offset: 0,
+            data: bytes_b.clone(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_025)
+            .unwrap();
+        assert_eq!(
+            out.events,
+            vec![GameSessionEvent::ResourcePackDownloaded {
+                pack_id: id_b.clone(),
+                size: bytes_b.len()
+            }]
+        );
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackClientResponse::decode(&rx[0]).unwrap(),
+            ResourcePackClientResponse {
+                response: ResourcePackResponseStatus::HaveAllPacks,
+                packs_to_download: vec![],
+            }
+        );
+
+        // ResourcePackStack -> Completed and Spawning.
+        let stack = ResourcePackStack {
+            texture_pack_required: false,
+            behaviour_packs: vec![],
+            texture_packs: vec![],
+            base_game_version: "1.21.51".into(),
+            experiments: vec![],
+            experiments_previously_toggled: false,
+            include_editor_packs: false,
+        };
+        let s = server_batch.encode_batch(&[&stack.encode()]).unwrap();
+        let out = client
+            .handle_game_payload_events(&s, 1_700_000_026)
+            .unwrap();
+        assert_eq!(
+            out.events,
+            vec![GameSessionEvent::ResourcePackStack { pack_count: 0 }]
+        );
+        let rx = server_batch.decode_batch(&out.outgoing[0]).unwrap();
+        assert_eq!(
+            ResourcePackClientResponse::decode(&rx[0]).unwrap(),
+            ResourcePackClientResponse {
+                response: ResourcePackResponseStatus::Completed,
+                packs_to_download: vec![],
+            }
+        );
+        assert_eq!(client.phase(), GameSessionPhase::Spawning);
+
+        let packs = client.take_downloaded_resource_packs();
+        assert_eq!(packs.len(), 2);
+        assert_eq!(packs[0].data, bytes_a);
+        assert_eq!(packs[1].data, bytes_b);
+        assert_eq!(packs[1].pack_id, id_b);
+        assert_eq!(packs[1].version, "2.0.0");
+        assert_eq!(packs[1].pack_type, resource_pack_type::ADDON);
+        assert!(client.downloaded_resource_packs().is_empty());
+    }
+
+    #[test]
+    fn resource_pack_download_rejects_integrity_and_framing_violations() {
+        let bytes: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+
+        // SHA-256 mismatch after the final chunk.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let id = begin_single_pack_download(&mut client, &mut server_batch, 3, 4);
+        let di = ResourcePackDataInfo {
+            pack_id: id.clone(),
+            max_chunk_size: 4,
+            chunk_count: 1,
+            compressed_pack_size: 4,
+            sha256: [0xAA; 32],
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch.encode_batch(&[&di.encode().unwrap()]).unwrap();
+        client.handle_game_payload(&s, 1_700_000_030).unwrap();
+        let chunk = ResourcePackChunkData {
+            pack_id: id.clone(),
+            chunk_index: 0,
+            offset: 0,
+            data: bytes[..4].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_031).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("SHA-256 mismatch")),
+            "unexpected error: {err:?}"
+        );
+
+        // Wrong chunk index.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let id = begin_single_pack_download(&mut client, &mut server_batch, 3, 8);
+        let di = ResourcePackDataInfo {
+            pack_id: id.clone(),
+            max_chunk_size: 4,
+            chunk_count: 2,
+            compressed_pack_size: 8,
+            sha256: pack_sha256(&bytes),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch.encode_batch(&[&di.encode().unwrap()]).unwrap();
+        client.handle_game_payload(&s, 1_700_000_032).unwrap();
+        let chunk = ResourcePackChunkData {
+            pack_id: id.clone(),
+            chunk_index: 1,
+            offset: 0,
+            data: bytes[4..].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_033).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("unexpected chunk index")),
+            "unexpected error: {err:?}"
+        );
+
+        // Wrong chunk offset.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let id = begin_single_pack_download(&mut client, &mut server_batch, 3, 8);
+        let di = ResourcePackDataInfo {
+            pack_id: id.clone(),
+            max_chunk_size: 4,
+            chunk_count: 2,
+            compressed_pack_size: 8,
+            sha256: pack_sha256(&bytes),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch.encode_batch(&[&di.encode().unwrap()]).unwrap();
+        client.handle_game_payload(&s, 1_700_000_034).unwrap();
+        let chunk = ResourcePackChunkData {
+            pack_id: id.clone(),
+            chunk_index: 0,
+            offset: 4,
+            data: bytes[..4].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_035).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("unexpected chunk offset")),
+            "unexpected error: {err:?}"
+        );
+
+        // Short non-final chunk.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let id = begin_single_pack_download(&mut client, &mut server_batch, 3, 8);
+        let di = ResourcePackDataInfo {
+            pack_id: id.clone(),
+            max_chunk_size: 4,
+            chunk_count: 2,
+            compressed_pack_size: 8,
+            sha256: pack_sha256(&bytes),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch.encode_batch(&[&di.encode().unwrap()]).unwrap();
+        client.handle_game_payload(&s, 1_700_000_036).unwrap();
+        let chunk = ResourcePackChunkData {
+            pack_id: id.clone(),
+            chunk_index: 0,
+            offset: 0,
+            data: bytes[..3].to_vec(),
+        };
+        let s = server_batch
+            .encode_batch(&[&chunk.encode().unwrap()])
+            .unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_037).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("short non-final chunk")),
+            "unexpected error: {err:?}"
+        );
+
+        // Inconsistent chunk_count / max_chunk_size metadata.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let id = begin_single_pack_download(&mut client, &mut server_batch, 3, 8);
+        let di = ResourcePackDataInfo {
+            pack_id: id.clone(),
+            max_chunk_size: 4,
+            chunk_count: 1,
+            compressed_pack_size: 8,
+            sha256: pack_sha256(&bytes),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch.encode_batch(&[&di.encode().unwrap()]).unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_038).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("chunk count inconsistent")),
+            "unexpected error: {err:?}"
+        );
+
+        // Unknown pack and duplicate DataInfo.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let id = begin_single_pack_download(&mut client, &mut server_batch, 3, 4);
+        let unknown = ResourcePackDataInfo {
+            pack_id: Uuid::from_bytes([9; 16]).to_string(),
+            max_chunk_size: 4,
+            chunk_count: 1,
+            compressed_pack_size: 4,
+            sha256: pack_sha256(&bytes[..4]),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch
+            .encode_batch(&[&unknown.encode().unwrap()])
+            .unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_039).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("unknown resource pack")),
+            "unexpected error: {err:?}"
+        );
+
+        let valid = ResourcePackDataInfo {
+            pack_id: id.clone(),
+            max_chunk_size: 4,
+            chunk_count: 1,
+            compressed_pack_size: 4,
+            sha256: pack_sha256(&bytes[..4]),
+            is_premium: false,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        let s = server_batch
+            .encode_batch(&[&valid.encode().unwrap()])
+            .unwrap();
+        client.handle_game_payload(&s, 1_700_000_040).unwrap();
+        let duplicate = server_batch
+            .encode_batch(&[&valid.encode().unwrap()])
+            .unwrap();
+        let err = client
+            .handle_game_payload(&duplicate, 1_700_000_041)
+            .unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("duplicate data info")),
+            "unexpected error: {err:?}"
+        );
+
+        // Advertised pack size above session download limit.
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let huge = resource_packs_info(
+            vec![pack_info(4, "1.0.0", MAX_RESOURCE_PACK_DOWNLOAD_BYTES + 1)],
+            false,
+        );
+        let s = server_batch
+            .encode_batch(&[&huge.encode().unwrap()])
+            .unwrap();
+        let err = client.handle_game_payload(&s, 1_700_000_042).unwrap_err();
+        assert!(
+            matches!(err, SessionError::ResourcePack(ref msg) if msg.contains("download size limit")),
+            "unexpected error: {err:?}"
         );
     }
 

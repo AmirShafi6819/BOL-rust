@@ -330,6 +330,7 @@ dependencies = [
  "bol-raknet",
  "serde",
  "serde_json",
+ "sha2",
  "uuid",
 ]
 
