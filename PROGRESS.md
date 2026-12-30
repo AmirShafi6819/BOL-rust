@@ -279,3 +279,19 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: fmt --check; workspace clippy `-D warnings`; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 28, bol-assets 29, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
+
+## 2026-12-30 — Wave 25 (IMPL-028) level.dat codec + file I/O + WorldDirectory integration started
+
+- Branched `feat/wave25-world-leveldat` from `main@4d8d2a6` (PR #45 remains unmerged at `7d36fb8`, PR #37 unmerged at `234715f`; `main == origin/main` verified).
+- Verified upstream format: pinned `pmmp/PocketMine-MP@5.44.3` `src/world/format/io/data/BedrockWorldData.php` writes `i32 LE` storage version (`WorldDataVersions::STORAGE = 10`) + `i32 LE` NBT byte length + uncompressed Disk LE NBT root compound; `load()` rejects files `<= 8` bytes, reads NBT from offset 8, and validates NBT `StorageVersion`/`NetworkVersion` (header version ignored on load).
+- Plan: new `crates/bol-world/src/level_dat.rs` (ported/hardened from PR #37: bounded decode/encode, 8-byte header, exact length, 16 MiB cap, typed errors, metadata accessors, bounded file read + atomic temp+rename write), re-exports in `lib.rs`, `WorldDirectory` (`level.dat` + `db/`) + `is_valid_world_dir` + error type in `storage.rs` under `leveldb-storage`, integration tests with independent golden bytes/malformed/file-I/O + real on-disk world directory reopen; sync task registry/parity/evidence EV-041/open-unknowns/taxonomy/HANDOVER/PROGRESS.
+
+## 2026-12-30 — IMPL-028 implementation complete (pre-commit)
+
+- `crates/bol-world/src/level_dat.rs`: `LevelDat` (`format_version`, `data`), strict `decode`/`encode` (8-byte header, exact length, 16 MiB cap, compound root, trailing-byte check), typed `LevelDatError`/`LevelDatFileError`, 13 metadata accessors, bounded `read_from_file` (metadata size check + capped `take` read), atomic `write_to_file` (same-dir temp + sync + rename + cleanup).
+- `crates/bol-world/src/lib.rs`: module + re-exports of constants/types/errors, plus `WorldDirectory`/`WorldDirectoryError`/`WORLD_DB_DIR_NAME`/`is_valid_world_dir` under `leveldb-storage`.
+- `crates/bol-world/src/storage.rs`: `WorldDirectory` (`level.dat` + `db/`) wrapping `WorldStore<StdFiles>`, open/create, metadata read/write, store mut borrow, close; 2 feature-gated on-disk world-directory tests (create/close/reopen with chunk+actor records + metadata rewrite; missing-world rejection + `is_valid_world_dir` layout).
+- `crates/bol-world/tests/level_dat.rs`: 5 integration tests with independent 329-byte synthetic golden fixture, wrong-type accessors, malformed header/payload matrix, encode cap + atomic overwrite preserving existing file, bounded file I/O.
+- Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; `bol-world --features leveldb-storage` clippy; `DISPLAY=:0.0 cargo test --workspace` (bol-world 5 lib + 5 integration; bol-client 28; bol-render 50; bol-assets 29; bol-mesh 11); `bol-world --features leveldb-storage` (13 lib + 5 integration); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-028` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-041`; `UNK-006`; taxonomy `BOL.03.05`/`BOL.07.06`; `HANDOVER.md` updated.
+- Next: commit on `feat/wave25-world-leveldat`, push, open unmerged PR, watch CI checks, report.
