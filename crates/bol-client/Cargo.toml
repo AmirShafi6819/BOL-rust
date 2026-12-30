@@ -25,5 +25,9 @@ glam = "0.30"
 # ApplicationHandler event loop with raw mouse motion and keyboard events.
 winit = "0.30"
 
+[dev-dependencies]
+# Chunk coordinates/dimensions shared by world-format integration tests.
+bol-core = { path = "../bol-core" }
+
 [lints]
 workspace = true

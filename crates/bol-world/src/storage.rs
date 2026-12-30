@@ -182,6 +182,33 @@ impl WorldStore<StdFiles> {
     }
 }
 
+/// Bridges [`WorldStore`] into the raw record access chunk assembly needs
+/// (`IMPL-027`), so [`crate::chunk::load_chunk`]/[`crate::chunk::store_chunk`]/
+/// [`crate::chunk::delete_chunk`] work directly against a real LevelDB world.
+impl<F: Files> crate::chunk::ChunkRecordStore for WorldStore<F> {
+    fn get_record(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, crate::chunk::ChunkRecordError> {
+        self.get(key)
+            .map_err(|error| crate::chunk::ChunkRecordError::new(error.to_string()))
+    }
+
+    fn put_record(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), crate::chunk::ChunkRecordError> {
+        self.put(key, value)
+            .map_err(|error| crate::chunk::ChunkRecordError::new(error.to_string()))
+    }
+
+    fn delete_record(&mut self, key: &[u8]) -> Result<(), crate::chunk::ChunkRecordError> {
+        self.delete(key)
+            .map_err(|error| crate::chunk::ChunkRecordError::new(error.to_string()))
+    }
+}
+
 impl WorldStore<MemFiles> {
     /// Opens a fresh in-memory database (tests only).
     pub fn open_in_memory() -> Result<Self, StorageError> {
@@ -333,6 +360,154 @@ mod tests {
             Some(b"My BOL World".to_vec())
         );
         reopened.close(true).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end `IMPL-027` persistence: a full typed chunk column (version
+    /// `41`, `Data3D` with 24 biome sections, signed-Y subchunks at `-4` and
+    /// `19`) is stored, flushed, closed, reopened from disk, reloaded
+    /// byte-faithfully, then deleted and verified gone after another reopen.
+    #[test]
+    fn full_chunk_column_roundtrips_and_deletes_on_disk() {
+        use crate::chunk::{
+            self, CHUNK_VERSION_1_21_40, ChunkColumn, MAX_SUBCHUNK_Y, MIN_SUBCHUNK_Y,
+        };
+        use crate::data3d::{BIOME_SECTION_COUNT, BiomeSection, Data3D};
+        use crate::subchunk::{PaletteEntry, PalettedStorage, SubChunk};
+        use bol_core::{ChunkPos, DimensionId};
+        use bol_nbt::Tag;
+
+        fn persistent_subchunk(version: u8, section_y: i8, name: &str) -> SubChunk {
+            let mut entry = std::collections::BTreeMap::new();
+            entry.insert("name".into(), Tag::String(name.into()));
+            entry.insert("version".into(), Tag::Int(18_103_703));
+            SubChunk {
+                version,
+                subchunk_y: (version == 9).then_some(section_y),
+                layers: vec![PalettedStorage {
+                    is_runtime: false,
+                    bits_per_block: 0,
+                    palette: vec![PaletteEntry::Persistent(entry)],
+                    indices: vec![0; crate::subchunk::SUBCHUNK_VOLUME],
+                }],
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bol-world-chunk-column-disk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut column = ChunkColumn::new(
+            CHUNK_VERSION_1_21_40,
+            ChunkPos::new(12, -34),
+            DimensionId::Overworld,
+        )
+        .expect("version 41");
+        let mut data3d = Data3D {
+            heightmap: [0i16; 256],
+            biome_sections: vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+        };
+        data3d.heightmap[0] = -64;
+        data3d.biome_sections[23] = BiomeSection::uniform(193);
+        column.data3d = Some(data3d);
+        // Version 9 payload with explicit signed Y `-4` under key `-4`.
+        column
+            .set_subchunk(
+                MIN_SUBCHUNK_Y,
+                persistent_subchunk(9, MIN_SUBCHUNK_Y, "minecraft:stone"),
+            )
+            .expect("signed section -4");
+        // Version 8 payload has no embedded Y; key is signed `19`.
+        column
+            .set_subchunk(
+                MAX_SUBCHUNK_Y,
+                persistent_subchunk(8, MAX_SUBCHUNK_Y, "minecraft:air"),
+            )
+            .expect("signed section 19");
+
+        let negative_key = encode_chunk_key(LevelDbKey {
+            chunk: column.pos,
+            dimension: column.dimension,
+            tag: ChunkKeyTag::SubChunkPrefix as u8,
+            subchunk_y: Some(MIN_SUBCHUNK_Y),
+        });
+        let bogus_slot_key = encode_chunk_key(LevelDbKey {
+            chunk: column.pos,
+            dimension: column.dimension,
+            tag: ChunkKeyTag::SubChunkPrefix as u8,
+            subchunk_y: Some(0),
+        });
+        assert_eq!(negative_key[9], 0xFC, "-4 must encode as signed 0xFC");
+
+        {
+            let mut store = WorldStore::open_on_disk(&dir, true).expect("create on-disk store");
+            chunk::store_chunk(&mut store, &column).expect("store column");
+            assert!(
+                store.get(&negative_key).unwrap().is_some(),
+                "negative signed-Y key must be present on disk"
+            );
+            assert!(
+                store.get(&bogus_slot_key).unwrap().is_none(),
+                "slot-indexed key 0 must not be written for section -4"
+            );
+            store.flush().unwrap();
+            store.close(true).unwrap();
+        }
+
+        {
+            let mut reopened = WorldStore::open_on_disk(&dir, false).expect("reopen on-disk store");
+            let loaded = chunk::load_chunk(&mut reopened, column.pos, column.dimension)
+                .expect("load column")
+                .expect("column must exist after store");
+            assert_eq!(loaded, column);
+            let crate::subchunk::PaletteEntry::Persistent(map) =
+                loaded.block(0, -64, 0).expect("stone at bottom section")
+            else {
+                panic!("expected persistent stone palette entry");
+            };
+            assert_eq!(
+                map.get("name"),
+                Some(&Tag::String("minecraft:stone".into()))
+            );
+            assert!(loaded.block(0, 304, 0).is_some(), "section 19 present");
+            assert_eq!(loaded.biome(0, 319, 0), Some(193));
+
+            assert!(
+                chunk::delete_chunk(&mut reopened, column.pos, column.dimension).expect("delete")
+            );
+            assert!(
+                chunk::load_chunk(&mut reopened, column.pos, column.dimension)
+                    .expect("load deleted")
+                    .is_none()
+            );
+            reopened.flush().unwrap();
+            reopened.close(true).unwrap();
+        }
+
+        {
+            let mut reopened = WorldStore::open_on_disk(&dir, false).expect("reopen after delete");
+            assert!(
+                chunk::load_chunk(&mut reopened, column.pos, column.dimension)
+                    .expect("load after delete")
+                    .is_none()
+            );
+            assert_eq!(
+                reopened.get(&negative_key).unwrap(),
+                None,
+                "delete_chunk must delete signed-Y subchunk records"
+            );
+            assert!(
+                !chunk::delete_chunk(&mut reopened, column.pos, column.dimension)
+                    .expect("second delete")
+            );
+            reopened.close(true).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
