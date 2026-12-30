@@ -1,5 +1,10 @@
 # BOL-rust Progress Log
 
+## Chunk write rollback — partial-update hardening
+
+- [VERIFIED] CI passed for `8bead8d` (`check` job). `store_chunk` now snapshots pre-existing values for changed keys before writing, applies only changes, and restores them in reverse on failure; restoration failure returns `ChunkError::Rollback` and is documented as partial-state risk. Not an atomic batch and unsupported for concurrent writers.
+- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 121s (`/tmp/opencode/bol-verify-chunk-rollback.log`): 212 workspace tests, 57 storage-feature tests, zero failed or ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. New fault-injection test removes the single-writer mid-apply partial-update risk covered by compensation and verifies failed-rollback reporting. No current local blocker. Next: direct commit/push and CI verification.
+
 ## Metadata write durability — follow-up to 664ae43
 
 - [VERIFIED] `crates/bol-world/src/level_dat.rs::write_file_atomic` now syncs the parent after rename, requests mode 0600, rejects non-regular destinations and reports cleanup failures. `storage.rs::WorldDirectory` encodes before flushing or creating directories and preserves the published database after a directory-sync error.

@@ -151,6 +151,14 @@ pub enum ChunkError {
     BlockEntityNotCompound(u8),
     /// NBT decode failure.
     Nbt(NbtError),
+    /// A write failed and restoring one or more earlier records also failed.
+    /// The chunk may be partially updated; inspect all records before retrying.
+    Rollback {
+        /// Original write failure.
+        original: Box<ChunkError>,
+        /// First failure while restoring the pre-write records.
+        rollback: ChunkRecordError,
+    },
 }
 
 impl fmt::Display for ChunkError {
@@ -199,6 +207,9 @@ impl fmt::Display for ChunkError {
                 write!(f, "block entity root tag id {tag} is not a compound")
             }
             Self::Nbt(e) => write!(f, "NBT error: {e}"),
+            Self::Rollback { original, rollback } => {
+                write!(f, "{original}; rollback failed: {rollback}")
+            }
         }
     }
 }
@@ -381,18 +392,6 @@ fn get_record(
     store.get_record(&key).map_err(ChunkError::Record)
 }
 
-fn put_record(
-    store: &mut impl ChunkRecordStore,
-    pos: ChunkPos,
-    dimension: DimensionId,
-    tag: ChunkKeyTag,
-    subchunk_y: Option<i8>,
-    value: &[u8],
-) -> Result<(), ChunkError> {
-    let key = column_key(pos, dimension, tag, subchunk_y);
-    store.put_record(&key, value).map_err(ChunkError::Record)
-}
-
 fn delete_record(
     store: &mut impl ChunkRecordStore,
     pos: ChunkPos,
@@ -515,10 +514,12 @@ pub fn load_chunk(
 ///
 /// Every record is encoded and validated before the first write; absent
 /// subchunks/Data3D/block entities delete any stale records, and legacy
-/// `0x76`/`0x2D` keys are removed. The `0x2C` version record is written last
-/// so a mid-apply failure cannot expose a versionless/partial column as fully
-/// present on a fresh chunk. Composite updates are non-transactional at the
-/// LevelDB level (no multi-key atomic batch here).
+/// `0x76`/`0x2D` keys are removed. The `0x2C` version record is still applied
+/// last. Previously stored values for every changed key are read before the
+/// first write so a write failure can restore them in reverse order. This is
+/// compensation, not a LevelDB atomic batch: concurrent writers are not
+/// supported, and a failed restore returns [`ChunkError::Rollback`] because
+/// the store may remain partially updated.
 pub fn store_chunk(
     store: &mut impl ChunkRecordStore,
     column: &ChunkColumn,
@@ -538,93 +539,96 @@ pub fn store_chunk(
     }
     let block_entity_bytes = encode_block_entities(&column.block_entities)?;
 
-    match &data3d_bytes {
-        Some(bytes) => put_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::Data3D,
-            None,
-            bytes,
-        )?,
-        None => delete_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::Data3D,
-            None,
-        )?,
-    }
-
+    let mut planned: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(30);
+    planned.push((
+        column_key(column.pos, column.dimension, ChunkKeyTag::Data3D, None),
+        data3d_bytes,
+    ));
     for section_y in MIN_SUBCHUNK_Y..=MAX_SUBCHUNK_Y {
-        match subchunk_bytes.get(&section_y) {
-            Some(bytes) => put_record(
-                store,
+        planned.push((
+            column_key(
                 column.pos,
                 column.dimension,
                 ChunkKeyTag::SubChunkPrefix,
                 Some(section_y),
-                bytes,
-            )?,
-            None => delete_record(
-                store,
-                column.pos,
-                column.dimension,
-                ChunkKeyTag::SubChunkPrefix,
-                Some(section_y),
-            )?,
+            ),
+            subchunk_bytes.remove(&section_y),
+        ));
+    }
+    planned.push((
+        column_key(column.pos, column.dimension, ChunkKeyTag::BlockEntity, None),
+        (!block_entity_bytes.is_empty()).then_some(block_entity_bytes),
+    ));
+    planned.push((
+        column_key(
+            column.pos,
+            column.dimension,
+            ChunkKeyTag::FinalizedState,
+            None,
+        ),
+        Some(vec![column.finalization.as_byte()]),
+    ));
+    planned.push((
+        column_key(
+            column.pos,
+            column.dimension,
+            ChunkKeyTag::VersionLegacy,
+            None,
+        ),
+        None,
+    ));
+    planned.push((
+        column_key(column.pos, column.dimension, ChunkKeyTag::Data2D, None),
+        None,
+    ));
+    planned.push((
+        column_key(column.pos, column.dimension, ChunkKeyTag::Version, None),
+        Some(vec![column.version]),
+    ));
+
+    struct Change {
+        key: Vec<u8>,
+        original: Option<Vec<u8>>,
+        desired: Option<Vec<u8>>,
+    }
+    let mut changed: Vec<Change> = Vec::new();
+    for (key, desired) in planned {
+        let original = store.get_record(&key).map_err(ChunkError::Record)?;
+        if original != desired {
+            changed.push(Change {
+                key,
+                original,
+                desired,
+            });
         }
     }
 
-    if block_entity_bytes.is_empty() {
-        delete_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::BlockEntity,
-            None,
-        )?;
-    } else {
-        put_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::BlockEntity,
-            None,
-            &block_entity_bytes,
-        )?;
+    for (index, change) in changed.iter().enumerate() {
+        let result = match &change.desired {
+            Some(bytes) => store.put_record(&change.key, bytes),
+            None => store.delete_record(&change.key),
+        };
+        if let Err(error) = result {
+            let failure = ChunkError::Record(error);
+            let mut rollback = None;
+            for change in changed[..=index].iter().rev() {
+                let restore = match &change.original {
+                    Some(bytes) => store.put_record(&change.key, bytes),
+                    None => store.delete_record(&change.key),
+                };
+                if let Err(error) = restore {
+                    rollback.get_or_insert(error);
+                }
+            }
+            return Err(match rollback {
+                Some(rollback) => ChunkError::Rollback {
+                    original: Box::new(failure),
+                    rollback,
+                },
+                None => failure,
+            });
+        }
     }
-
-    put_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::FinalizedState,
-        None,
-        &[column.finalization.as_byte()],
-    )?;
-    delete_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::VersionLegacy,
-        None,
-    )?;
-    delete_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::Data2D,
-        None,
-    )?;
-    put_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::Version,
-        None,
-        &[column.version],
-    )?;
     Ok(())
 }
 
@@ -692,6 +696,43 @@ mod tests {
         fn delete_record(&mut self, key: &[u8]) -> Result<(), ChunkRecordError> {
             self.0.remove(key);
             Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FaultyRecords {
+        inner: MemRecords,
+        fail_at: Option<usize>,
+        fail_always: bool,
+    }
+
+    impl FaultyRecords {
+        fn maybe_fail(&mut self) -> Result<(), ChunkRecordError> {
+            if self.fail_always {
+                return Err(ChunkRecordError::new("injected persistent write failure"));
+            }
+            if let Some(remaining) = self.fail_at.as_mut() {
+                if *remaining == 0 {
+                    self.fail_at = None;
+                    return Err(ChunkRecordError::new("injected write failure"));
+                }
+                *remaining -= 1;
+            }
+            Ok(())
+        }
+    }
+
+    impl ChunkRecordStore for FaultyRecords {
+        fn get_record(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ChunkRecordError> {
+            self.inner.get_record(key)
+        }
+        fn put_record(&mut self, key: &[u8], value: &[u8]) -> Result<(), ChunkRecordError> {
+            self.maybe_fail()?;
+            self.inner.put_record(key, value)
+        }
+        fn delete_record(&mut self, key: &[u8]) -> Result<(), ChunkRecordError> {
+            self.maybe_fail()?;
+            self.inner.delete_record(key)
         }
     }
 
@@ -1152,6 +1193,60 @@ mod tests {
             .unwrap();
         store_chunk(&mut store, &column).unwrap();
         assert_eq!(load_chunk(&mut store, pos, dim).unwrap().unwrap(), column);
+    }
+
+    #[test]
+    fn store_chunk_rolls_back_partial_writes_and_reports_failed_rollback() {
+        let mut original = sample_column();
+        original.block_entities.clear();
+        let mut store = FaultyRecords::default();
+        store_chunk(&mut store, &original).unwrap();
+        let before = store.inner.0.clone();
+
+        let mut updated = original.clone();
+        updated.finalization = ChunkFinalization::NeedsInstaticking;
+        updated.data3d.as_mut().unwrap().heightmap[3] = 77;
+        updated
+            .set_subchunk(
+                3,
+                persistent_subchunk(9, 3, vec![persistent_block("minecraft:dirt")]),
+            )
+            .unwrap();
+        updated.block_entities.push(BTreeMap::from([(
+            "id".into(),
+            Tag::String("minecraft:furnace".into()),
+        )]));
+
+        // Let one changed record succeed, then fail the next. Both the
+        // successful write and the failed operation must be compensated.
+        store.fail_at = Some(1);
+        assert!(matches!(
+            store_chunk(&mut store, &updated),
+            Err(ChunkError::Record(_))
+        ));
+        assert_eq!(store.inner.0, before);
+        assert_eq!(
+            load_chunk(&mut store, original.pos, original.dimension).unwrap(),
+            Some(original.clone())
+        );
+
+        // If restore itself fails, keep the original and rollback errors.
+        store.fail_always = true;
+        assert!(matches!(
+            store_chunk(&mut store, &updated),
+            Err(ChunkError::Rollback {
+                original: _,
+                rollback: _
+            })
+        ));
+        store.fail_always = false;
+
+        // A clean retry still replaces the complete column.
+        store_chunk(&mut store, &updated).unwrap();
+        assert_eq!(
+            load_chunk(&mut store, updated.pos, updated.dimension).unwrap(),
+            Some(updated)
+        );
     }
 
     #[test]
