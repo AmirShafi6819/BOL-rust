@@ -44,6 +44,9 @@ pub const MAX_ACTOR_DIGEST_ENTRIES: usize = MAX_ACTOR_DIGEST_BYTES / ACTOR_STORA
 /// Maximum accepted uncompressed actor record NBT payload size (`16 MiB`).
 pub const MAX_ACTOR_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum accepted legacy inline chunk `0x32` entity payload size (`16 MiB`).
+pub const MAX_LEGACY_ENTITY_BYTES: usize = MAX_ACTOR_RECORD_BYTES;
+
 /// Eight-byte actor storage key: one entry of a `digp` digest and the suffix
 /// of the `actorprefix` record key it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -146,6 +149,13 @@ pub enum ActorError {
         /// Maximum accepted length ([`MAX_ACTOR_RECORD_BYTES`]).
         limit: usize,
     },
+    /// Encoded legacy inline actor list exceeds [`MAX_LEGACY_ENTITY_BYTES`].
+    LegacyEntitiesTooLarge {
+        /// Offending byte length.
+        len: usize,
+        /// Maximum accepted length ([`MAX_LEGACY_ENTITY_BYTES`]).
+        limit: usize,
+    },
     /// Unexpected bytes after the record's root compound.
     TrailingBytes(usize),
     /// Actor record root tag is not a `TAG_Compound`.
@@ -183,6 +193,12 @@ impl fmt::Display for ActorError {
             }
             Self::RecordTooLarge { len, limit } => {
                 write!(f, "actor record too large: {len} bytes (limit {limit})")
+            }
+            Self::LegacyEntitiesTooLarge { len, limit } => {
+                write!(
+                    f,
+                    "legacy actor list too large: {len} bytes (limit {limit})"
+                )
             }
             Self::TrailingBytes(n) => write!(f, "actor record has {n} trailing bytes"),
             Self::ExpectedCompoundRoot(id) => {
@@ -470,10 +486,12 @@ impl ActorRecord {
             .insert("UniqueID".to_owned(), Tag::Long(unique_id));
         let components = compound_field(&mut self.data, "internalComponents")?;
         let component = compound_field(components, "EntityStorageKeyComponent")?;
-        component.insert(
-            "StorageKey".to_owned(),
-            Tag::RawString(storage_key.to_bytes().to_vec()),
-        );
+        let key_bytes = storage_key.to_bytes();
+        let tag = match std::str::from_utf8(&key_bytes) {
+            Ok(text) => Tag::String(text.to_owned()),
+            Err(_) => Tag::RawString(key_bytes.to_vec()),
+        };
+        component.insert("StorageKey".to_owned(), tag);
         Ok(storage_key)
     }
 }
@@ -492,6 +510,51 @@ fn compound_field<'a>(
             found: other.id(),
         }),
     }
+}
+
+/// Decodes a legacy inline chunk `0x32` entity list: concatenated
+/// uncompressed Disk Little-Endian NBT compounds with no count or length
+/// prefix, read until the buffer is exhausted. Every root must be a compound.
+///
+/// Empty bytes decode to an empty list. Payloads above
+/// [`MAX_LEGACY_ENTITY_BYTES`], truncated trailing compounds, non-compound
+/// roots, and invalid NBT are typed errors.
+pub fn decode_legacy_actors(bytes: &[u8]) -> Result<Vec<ActorRecord>, ActorError> {
+    if bytes.len() > MAX_LEGACY_ENTITY_BYTES {
+        return Err(ActorError::LegacyEntitiesTooLarge {
+            len: bytes.len(),
+            limit: MAX_LEGACY_ENTITY_BYTES,
+        });
+    }
+    let mut reader = ByteReader::new(bytes);
+    let mut records = Vec::new();
+    while !reader.is_empty() {
+        let (_, tag) = read_named_root(&mut reader, NbtEncoding::LittleEndian, DEFAULT_MAX_DEPTH)?;
+        match tag {
+            Tag::Compound(data) => records.push(ActorRecord { data }),
+            other => return Err(ActorError::ExpectedCompoundRoot(other.id())),
+        }
+    }
+    Ok(records)
+}
+
+/// Encodes actor records as a legacy inline chunk `0x32` entity list:
+/// concatenated unnamed-root uncompressed Disk Little-Endian NBT compounds
+/// with no separator or count prefix, enforcing [`MAX_LEGACY_ENTITY_BYTES`].
+pub fn encode_legacy_actors(records: &[ActorRecord]) -> Result<Vec<u8>, ActorError> {
+    let mut out = Vec::new();
+    for record in records {
+        let encoded = record.encode()?;
+        let next_len = out.len().saturating_add(encoded.len());
+        if next_len > MAX_LEGACY_ENTITY_BYTES {
+            return Err(ActorError::LegacyEntitiesTooLarge {
+                len: next_len,
+                limit: MAX_LEGACY_ENTITY_BYTES,
+            });
+        }
+        out.extend_from_slice(&encoded);
+    }
+    Ok(out)
 }
 
 /// Returns the storage key a record asserts or implies:
@@ -860,6 +923,67 @@ mod tests {
         );
         assert_eq!(bad_nested, before);
         assert_eq!(bad_nested.unique_id(), None);
+    }
+
+    #[test]
+    fn legacy_entity_list_roundtrips_and_rejects_malformed_payloads() {
+        assert_eq!(decode_legacy_actors(&[]).unwrap(), Vec::new());
+        assert_eq!(encode_legacy_actors(&[]).unwrap(), Vec::new());
+
+        let mut first = ActorRecord::new();
+        first.insert("UniqueID", Tag::Long(11));
+        first.insert("Identifier", Tag::String("minecraft:cow".to_owned()));
+        let mut second = ActorRecord::new();
+        second.insert("UniqueID", Tag::Long(22));
+        second.insert("Identifier", Tag::String("minecraft:sheep".to_owned()));
+        let first_bytes = first.encode().unwrap();
+        let second_bytes = second.encode().unwrap();
+        let encoded = encode_legacy_actors(&[first.clone(), second.clone()]).unwrap();
+        assert_eq!(&encoded[..3], &[0x0A, 0x00, 0x00]);
+        assert_eq!(encoded.len(), first_bytes.len() + second_bytes.len());
+        assert_eq!(
+            decode_legacy_actors(&encoded).unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+
+        // Truncated trailing compound is an error.
+        let mut truncated = encoded.clone();
+        truncated.pop();
+        assert!(matches!(
+            decode_legacy_actors(&truncated),
+            Err(ActorError::Nbt(_))
+        ));
+
+        // Non-compound roots are rejected.
+        let mut non_compound = ByteWriter::new();
+        write_named_root(
+            &mut non_compound,
+            "",
+            &Tag::Int(9),
+            NbtEncoding::LittleEndian,
+        );
+        assert_eq!(
+            decode_legacy_actors(non_compound.as_bytes()),
+            Err(ActorError::ExpectedCompoundRoot(Tag::Int(9).id()))
+        );
+
+        // Size cap on both decode and encode.
+        assert_eq!(
+            decode_legacy_actors(&vec![0u8; MAX_LEGACY_ENTITY_BYTES + 1]),
+            Err(ActorError::LegacyEntitiesTooLarge {
+                len: MAX_LEGACY_ENTITY_BYTES + 1,
+                limit: MAX_LEGACY_ENTITY_BYTES,
+            })
+        );
+        let big = ActorRecord::from_data(BTreeMap::from([(
+            "Blob".to_owned(),
+            Tag::ByteArray(vec![0u8; 9 * 1024 * 1024]),
+        )]));
+        let err = encode_legacy_actors(&[big.clone(), big]).unwrap_err();
+        assert!(matches!(
+            err,
+            ActorError::LegacyEntitiesTooLarge { limit, .. } if limit == MAX_LEGACY_ENTITY_BYTES
+        ));
     }
 
     #[test]

@@ -11,7 +11,8 @@
 
 use crate::actors::{
     ActorDigest, ActorError, ActorRecord, ActorStorageKey, decode_actor_digest_version,
-    encode_actor_digest_version, encode_actor_storage_key,
+    decode_legacy_actors, encode_actor_digest_version, encode_actor_storage_key,
+    encode_legacy_actors,
 };
 use crate::keys::{ChunkKeyTag, LevelDbKey, encode_chunk_key, encode_digp_key};
 use crate::level_dat::{
@@ -324,6 +325,8 @@ pub struct ChunkActors {
     pub present: Vec<(ActorStorageKey, ActorRecord)>,
     /// Digest entries whose `actorprefix` record is absent (dangling digest).
     pub missing: Vec<ActorStorageKey>,
+    /// Legacy inline chunk `0x32` entity compounds, in on-disk order.
+    pub legacy: Vec<ActorRecord>,
 }
 
 fn actor_digest_version_key(chunk: ChunkPos, dimension: DimensionId) -> Vec<u8> {
@@ -331,6 +334,15 @@ fn actor_digest_version_key(chunk: ChunkPos, dimension: DimensionId) -> Vec<u8> 
         chunk,
         dimension,
         tag: ChunkKeyTag::ActorDigestVersion as u8,
+        subchunk_y: None,
+    })
+}
+
+fn chunk_entity_key(chunk: ChunkPos, dimension: DimensionId) -> Vec<u8> {
+    encode_chunk_key(LevelDbKey {
+        chunk,
+        dimension,
+        tag: ChunkKeyTag::Entity as u8,
         subchunk_y: None,
     })
 }
@@ -465,7 +477,41 @@ impl<F: Files> WorldStore<F> {
                 None => actors.missing.push(*key),
             }
         }
+        actors.legacy = self.load_legacy_chunk_actors(chunk, dimension)?;
         Ok(actors)
+    }
+
+    /// Loads a chunk's legacy inline `0x32` entity list; a missing record
+    /// yields an empty list, while malformed/oversized payloads are typed
+    /// codec errors.
+    pub fn load_legacy_chunk_actors(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+    ) -> Result<Vec<ActorRecord>, ActorStoreError> {
+        let key = chunk_entity_key(chunk, dimension);
+        match self.get(&key)? {
+            Some(bytes) => Ok(decode_legacy_actors(&bytes)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Encodes and writes a chunk's legacy inline `0x32` entity list.
+    /// An empty slice deletes the record so empty legacy lists leave no key.
+    pub fn save_legacy_chunk_actors(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+        records: &[ActorRecord],
+    ) -> Result<(), ActorStoreError> {
+        let key = chunk_entity_key(chunk, dimension);
+        if records.is_empty() {
+            self.delete(&key)?;
+            return Ok(());
+        }
+        let bytes = encode_legacy_actors(records)?;
+        self.put(&key, &bytes)?;
+        Ok(())
     }
 
     /// Loads the optional `0x41` digest-version byte for a chunk, or `None`
@@ -1648,6 +1694,83 @@ mod tests {
 
         reopened.close(true).expect("close reopened actor world");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_chunk_actors_persist_and_merge_with_modern_digest() {
+        use bol_nbt::Tag;
+
+        let mut store = WorldStore::open_in_memory().expect("open in-memory store");
+        let chunk = ChunkPos::new(-4, 7);
+        let dimension = DimensionId::End;
+
+        let mut cow = ActorRecord::new();
+        cow.insert("UniqueID", Tag::Long(11));
+        cow.insert("Identifier", Tag::String("minecraft:cow".to_owned()));
+        let mut sheep = ActorRecord::new();
+        sheep.insert("UniqueID", Tag::Long(22));
+        sheep.insert("Identifier", Tag::String("minecraft:sheep".to_owned()));
+
+        assert!(
+            store
+                .load_legacy_chunk_actors(chunk, dimension)
+                .expect("missing legacy")
+                .is_empty()
+        );
+        store
+            .save_legacy_chunk_actors(chunk, dimension, &[cow.clone(), sheep.clone()])
+            .expect("save legacy actors");
+        let legacy_key = crate::keys::encode_chunk_key(LevelDbKey {
+            chunk,
+            dimension,
+            tag: ChunkKeyTag::Entity as u8,
+            subchunk_y: None,
+        });
+        assert!(store.get(&legacy_key).unwrap().is_some());
+        assert_eq!(
+            store
+                .load_legacy_chunk_actors(chunk, dimension)
+                .expect("load legacy"),
+            vec![cow.clone(), sheep.clone()]
+        );
+
+        // Unified load reports legacy actors alongside modern digest actors.
+        let mut zombie = ActorRecord::new();
+        zombie.insert("Identifier", Tag::String("minecraft:zombie".to_owned()));
+        let zombie_key = zombie.stamp_new_actor(101).unwrap();
+        store
+            .add_actor(chunk, dimension, zombie_key, &zombie)
+            .expect("add modern actor");
+        let unified = store.load_chunk_actors(chunk, dimension).unwrap();
+        assert_eq!(unified.present, vec![(zombie_key, zombie)]);
+        assert!(unified.missing.is_empty());
+        assert_eq!(unified.legacy, vec![cow, sheep]);
+
+        // Empty save removes the legacy record.
+        store
+            .save_legacy_chunk_actors(chunk, dimension, &[])
+            .expect("delete legacy actors");
+        assert_eq!(store.get(&legacy_key).unwrap(), None);
+        assert!(
+            store
+                .load_chunk_actors(chunk, dimension)
+                .expect("load unified after delete")
+                .legacy
+                .is_empty()
+        );
+
+        // Malformed legacy payloads are typed codec errors.
+        store
+            .put(&legacy_key, &[0x0A, 0x00, 0x00])
+            .expect("put malformed legacy");
+        assert!(matches!(
+            store.load_legacy_chunk_actors(chunk, dimension),
+            Err(ActorStoreError::Codec(ActorError::Nbt(_)))
+        ));
+        assert!(matches!(
+            store.load_chunk_actors(chunk, dimension),
+            Err(ActorStoreError::Codec(ActorError::Nbt(_)))
+        ));
     }
 
     #[test]
