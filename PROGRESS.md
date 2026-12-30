@@ -295,3 +295,19 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; `bol-world --features leveldb-storage` clippy; `DISPLAY=:0.0 cargo test --workspace` (bol-world 5 lib + 5 integration; bol-client 28; bol-render 50; bol-assets 29; bol-mesh 11); `bol-world --features leveldb-storage` (13 lib + 5 integration); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
 - Docs synced: task-registry `IMPL-028` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-041`; `UNK-006`; taxonomy `BOL.03.05`/`BOL.07.06`; `HANDOVER.md` updated.
 - Next: commit on `feat/wave25-world-leveldat`, push, open unmerged PR, watch CI checks, report.
+
+## 2026-12-30 — Wave 26 (IMPL-029) world lifecycle started
+
+- Branched `feat/wave26-world-lifecycle` from `feat/wave25-world-leveldat@40ae4a8` (IMPL-028 stays on unmerged PR #46; `main == origin/main == 4d8d2a6`).
+- Verified pinned PMMP `5.44.3`: `LevelDB::generate` creates `db/` then writes `level.dat`; `BedrockWorldData::generate` fields/defaults (Difficulty 2, GameType 0, Generator flat=2/infinite=1, NetworkVersion, RandomSeed Long, SpawnX/Y/Z, StorageVersion 10, Time 0, booleans, lastOpenedWithVersion list, generatorName `flat`/`normal`, generatorOptions); `WorldCreationOptions` defaults spawn `(256,70,256)` and difficulty `2`; `load` requires inline `StorageVersion` and `NetworkVersion` and rejects values greater than supported; `save` refreshes `NetworkVersion`, `StorageVersion`, `lastOpenedWithVersion`; `LevelDB::isValid` = `level.dat` file + `db/` dir.
+- Plan: add `WorldCreationOptions`/`WorldGenerator`/`LevelDat::new_world`/`validate_world_metadata`/`mark_saved` in `level_dat.rs` with typed validation errors; add `WorldDirectory::{create,open_existing,save,delete}` + errors and lifecycle-only safety checks (reject non-empty/non-world targets, symlink root, rollback partial creation); tests; docs `IMPL-029`/`EV-042`.
+
+## 2026-12-30 — IMPL-029 implementation complete (pre-commit)
+
+- `level_dat.rs`: `WorldGenerator`/`WorldCreationOptions` (PMMP `5.44.3` defaults + builders), `target_version_array`, `LevelDat::new_world` (30 tags incl. all PMMP `generate` fields), `validate_world_metadata` (required inline `StorageVersion`/`NetworkVersion`, future-version rejection, legacy acceptance), `mark_saved` version refresh; new typed errors `MissingRequiredTag`, `UnsupportedStorageVersion`, `UnsupportedNetworkVersion`.
+- `storage.rs`: `WorldDirectory::{create,open_existing,save,delete}` + `WorldDirectoryError::{Metadata,AlreadyExists,NotAWorld}`; non-empty/non-dir/existing-world rejection, absent/empty-dir create with rollback, validated open without creating, DB flush + atomic metadata rewrite on save, symlink-free layout-only delete with `false` for missing paths.
+- `lib.rs`: re-exports new constants/enums/options/helper.
+- Tests: `bol-world` default 5 lib + 7 `level_dat` integration (5 -> 7); feature `leveldb-storage` 16 unit (13 -> 16 lifecycle tests).
+- Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; feature `bol-world` clippy; `DISPLAY=:0.0 cargo test --workspace`; `cargo test -p bol-world --features leveldb-storage`; `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-029` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-042`; `UNK-006`; taxonomy `BOL.07.06`; `HANDOVER.md` updated.
+- Next: commit on `feat/wave26-world-lifecycle`, push, open stacked unmerged PR, watch CI checks, report.
