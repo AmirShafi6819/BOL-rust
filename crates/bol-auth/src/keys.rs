@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 /// Ephemeral P-384 session identity keypair retained for both Login JWT signing
 /// and post-login ECDH transport key exchange (`ServerToClientHandshake`).
+#[derive(Clone)]
 pub struct SessionKeyPair {
     secret: SecretKey,
 }

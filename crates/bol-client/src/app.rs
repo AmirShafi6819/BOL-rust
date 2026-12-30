@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
-use bol_session::{ConnectionConfig, DownloadedResourcePack};
+use bol_session::{AuthTitle, ConnectionConfig, DownloadedResourcePack};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -61,8 +61,8 @@ pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
 const RESOURCE_PACK_TYPE_RESOURCES: u8 = 6;
 /// Command-line usage text (also printed by `--help`).
 pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--width W] [--height H] \
-    [--capture] [--server HOST:PORT] [--username NAME] [--pack-dir DIR]... [--pack-file FILE]... \
-    [--pack-cache-dir DIR]\n\n\
+    [--capture] [--server HOST:PORT] [--online] [--username NAME] [--pack-dir DIR]... \
+    [--pack-file FILE]... [--pack-cache-dir DIR]\n\n\
     Options:\n  \
       --frames N       render N frames, print a summary, and exit (smoke check)\n  \
       --run-seconds S  stop after S seconds of rendering (smoke check)\n  \
@@ -70,9 +70,13 @@ pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--wid
       --height H       initial window height in physical pixels (default 600)\n  \
       --capture        with --frames: read back the final frame and print a\n                       \
                        brightness diagnostic (visible-geometry verification)\n  \
-      --server ADDR    connect to an offline-mode Bedrock server (host:port);\n                       \
-                       requires online-mode=false on the server\n  \
-      --username NAME  offline username for --server (default BolPlayer)\n  \
+      --server ADDR    connect to a Bedrock server (host:port)\n  \
+      --online         authenticate with Microsoft/Xbox Live device-code sign-in\n                       \
+                       for --server (no silent offline fallback; refresh token\n                       \
+                       cached in Linux Secret Service)\n  \
+      --username NAME  offline username for --server (default BolPlayer);\n                       \
+                       requires online-mode=false on the server and cannot\n                       \
+                       be combined with --online\n  \
       --pack-dir DIR   load terrain PNG tiles from a resource-pack directory;\n                       \
                        repeatable, earlier flags have higher priority\n  \
       --pack-file FILE load terrain PNG tiles from an in-memory .mcpack/.zip\n                       \
@@ -83,8 +87,10 @@ pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--wid
     Pack layers are resolved in command-line order (first = highest priority);\n\
     user-supplied pack layers take priority over packs downloaded from a server.\n\
     Without pack flags and server packs the clean-room fallback atlas is used.\n\
-    Offline mode is explicit: Microsoft authentication is not yet available\n\
-    (M1-005), so --server only works with servers configured for offline mode.\n\n\
+    Authentication mode is explicit: without --online, --server uses offline\n\
+    username login (online-mode=false servers only); with --online, sign-in\n\
+    uses your legitimate Microsoft account and never silently falls back to\n\
+    offline mode.\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// One user-supplied resource-pack layer source from the command line.
@@ -122,9 +128,12 @@ pub struct AppConfig {
     pub max_frames: Option<u32>,
     /// When set, exit the event loop after rendering for this many seconds.
     pub run_seconds: Option<u32>,
-    /// Offline-mode Bedrock server (`host:port`) to connect to on startup.
+    /// Bedrock server (`host:port`) to connect to on startup.
     pub server_address: Option<String>,
-    /// Offline-mode username used for `--server` logins.
+    /// When `false` (default), `--server` uses explicit offline username login.
+    /// When `true`, `--online` enables Microsoft/Xbox Live device-code sign-in.
+    pub online: bool,
+    /// Offline-mode username used for `--server` logins when `online` is `false`.
     pub username: String,
     /// Initial window width in physical pixels.
     pub width: u32,
@@ -149,6 +158,7 @@ impl Default for AppConfig {
             max_frames: None,
             run_seconds: None,
             server_address: None,
+            online: false,
             username: DEFAULT_OFFLINE_USERNAME.to_string(),
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
@@ -165,11 +175,13 @@ impl AppConfig {
     /// `--help` is handled by the binary before calling this; here
     /// `--frames N` (with `N >= 1`), `--run-seconds S` (with `S >= 1`),
     /// `--width W`/`--height H` (with `W/H >= 1`), `--capture`,
-    /// `--server HOST:PORT`, `--username NAME`, repeatable `--pack-dir DIR`,
-    /// repeatable `--pack-file FILE`, and `--pack-cache-dir DIR` are accepted.
-    /// Pack layers are stored in command-line order (first flag = highest
-    /// priority). `--username` requires `--server`, and `--server` requires a
-    /// `host:port` endpoint.
+    /// `--server HOST:PORT`, `--online`, `--username NAME`, repeatable
+    /// `--pack-dir DIR`, repeatable `--pack-file FILE`, and
+    /// `--pack-cache-dir DIR` are accepted. Pack layers are stored in
+    /// command-line order (first flag = highest priority). `--username`
+    /// requires `--server`, `--online` requires `--server` and cannot be
+    /// combined with `--username`, and `--server` requires a `host:port`
+    /// endpoint.
     ///
     /// # Errors
     ///
@@ -219,6 +231,7 @@ impl AppConfig {
                     validate_server_address(server)?;
                     config.server_address = Some(server.to_string());
                 }
+                "--online" => config.online = true,
                 "--username" => {
                     let value = iter
                         .next()
@@ -291,6 +304,12 @@ impl AppConfig {
         }
         if username_set && config.server_address.is_none() {
             return Err(format!("--username requires --server\n{USAGE}"));
+        }
+        if config.online && config.server_address.is_none() {
+            return Err(format!("--online requires --server\n{USAGE}"));
+        }
+        if config.online && username_set {
+            return Err(format!("--username cannot be used with --online\n{USAGE}"));
         }
         Ok(config)
     }
@@ -485,12 +504,17 @@ impl ClientApp {
         if self.server_worker.is_some() {
             return;
         }
-        let config = ConnectionConfig::offline(server_address, self.config.username.clone());
         let proxy = self.wake_proxy.clone();
         let wake = Box::new(move || {
             let _ = proxy.send_event(());
         });
-        match ServerWorker::spawn(config, wake) {
+        let spawned = if self.config.online {
+            ServerWorker::spawn_online(server_address, AuthTitle::default(), wake)
+        } else {
+            let config = ConnectionConfig::offline(server_address, self.config.username.clone());
+            ServerWorker::spawn(config, wake)
+        };
+        match spawned {
             Ok(worker) => self.server_worker = Some(worker),
             Err(error) => {
                 self.fail(ClientError::ConnectionWorker(error));
@@ -1205,6 +1229,46 @@ mod tests {
         assert_eq!(config.server_address.as_deref(), Some("[::1]:19133"));
         assert_eq!(config.username, "BolSmoke");
         assert_eq!(config.run_seconds, Some(2));
+    }
+
+    #[test]
+    fn parse_args_online_requires_server_and_forbids_username() {
+        let config = AppConfig::parse_args(["--online", "--server", "127.0.0.1:19132"])
+            .expect("--online with --server is valid");
+        assert!(config.online);
+        assert_eq!(config.server_address.as_deref(), Some("127.0.0.1:19132"));
+        assert_eq!(config.username, DEFAULT_OFFLINE_USERNAME);
+
+        let offline = AppConfig::parse_args(["--server", "127.0.0.1:19132"])
+            .expect("--server without --online remains explicit offline mode");
+        assert!(!offline.online);
+
+        let missing_server =
+            AppConfig::parse_args(["--online"]).expect_err("--online needs --server");
+        assert!(missing_server.contains("--online requires --server"));
+
+        for args in [
+            vec![
+                "--online",
+                "--username",
+                "Alice",
+                "--server",
+                "127.0.0.1:19132",
+            ],
+            vec![
+                "--username",
+                "Alice",
+                "--online",
+                "--server",
+                "127.0.0.1:19132",
+            ],
+        ] {
+            let conflict = AppConfig::parse_args(&args).expect_err("username + online must fail");
+            assert!(
+                conflict.contains("--username cannot be used with --online"),
+                "unexpected error: {conflict}"
+            );
+        }
     }
 
     #[test]

@@ -203,3 +203,264 @@ fn connect_to_rejects_empty_offline_username() {
         bol_session::ConnectionError::InvalidState(_)
     ));
 }
+
+fn synthetic_online_credentials(
+    keypair: &bol_auth::SessionKeyPair,
+    device_id: Uuid,
+    server_address: &str,
+) -> bol_auth::MicrosoftAuthCredentials {
+    use bol_auth::{AuthMode, MicrosoftAuthCredentials, SessionKeyPair, sign_es384_jwt};
+
+    #[derive(serde::Serialize)]
+    struct ChainLink<'a> {
+        #[serde(rename = "identityPublicKey")]
+        identity_public_key: &'a str,
+        #[serde(rename = "certificateAuthority")]
+        certificate_authority: bool,
+        nbf: i64,
+        exp: i64,
+    }
+    #[derive(serde::Serialize)]
+    struct ExtraData<'a> {
+        #[serde(rename = "displayName")]
+        display_name: &'a str,
+        identity: &'a str,
+        #[serde(rename = "XUID")]
+        xuid: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct TerminalLink<'a> {
+        #[serde(rename = "identityPublicKey")]
+        identity_public_key: &'a str,
+        #[serde(rename = "certificateAuthority")]
+        certificate_authority: bool,
+        nbf: i64,
+        exp: i64,
+        #[serde(rename = "extraData")]
+        extra_data: ExtraData<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct ClientData<'a> {
+        #[serde(rename = "ClientRandomId")]
+        client_random_id: i64,
+        #[serde(rename = "CurrentInputMode")]
+        current_input_mode: i32,
+        #[serde(rename = "DefaultInputMode")]
+        default_input_mode: i32,
+        #[serde(rename = "DeviceId")]
+        device_id: String,
+        #[serde(rename = "DeviceModel")]
+        device_model: &'a str,
+        #[serde(rename = "DeviceOS")]
+        device_os: i32,
+        #[serde(rename = "GameVersion")]
+        game_version: &'a str,
+        #[serde(rename = "GuiScale")]
+        gui_scale: i32,
+        #[serde(rename = "LanguageCode")]
+        language_code: &'a str,
+        #[serde(rename = "SelfSignedId")]
+        self_signed_id: &'a str,
+        #[serde(rename = "ServerAddress")]
+        server_address: &'a str,
+        #[serde(rename = "ThirdPartyName")]
+        third_party_name: &'a str,
+        #[serde(rename = "UIProfile")]
+        ui_profile: i32,
+    }
+
+    let now = 1_700_000_000_i64;
+    let root = SessionKeyPair::generate().expect("root key");
+    let intermediate = SessionKeyPair::generate().expect("intermediate key");
+    let root_spki = root.public_key_spki_b64().expect("root spki");
+    let intermediate_spki = intermediate
+        .public_key_spki_b64()
+        .expect("intermediate spki");
+    let client_spki = keypair.public_key_spki_b64().expect("client spki");
+
+    let client_link = sign_es384_jwt(
+        keypair,
+        &ChainLink {
+            identity_public_key: &root_spki,
+            certificate_authority: true,
+            nbf: now - 6 * 3600,
+            exp: now + 6 * 3600,
+        },
+    )
+    .expect("client link");
+    let mojang_link = sign_es384_jwt(
+        &root,
+        &ChainLink {
+            identity_public_key: &intermediate_spki,
+            certificate_authority: true,
+            nbf: now - 3600,
+            exp: now + 3600,
+        },
+    )
+    .expect("mojang link");
+    let terminal_link = sign_es384_jwt(
+        &intermediate,
+        &TerminalLink {
+            identity_public_key: &client_spki,
+            certificate_authority: false,
+            nbf: now - 3600,
+            exp: now + 3600,
+            extra_data: ExtraData {
+                display_name: "OnlineTester",
+                identity: "11111111-2222-4333-8444-555555555555",
+                xuid: "1234567890",
+            },
+        },
+    )
+    .expect("terminal link");
+    let chain_json = serde_json::json!({
+        "chain": [client_link, mojang_link, terminal_link]
+    })
+    .to_string();
+    let client_data_jwt = sign_es384_jwt(
+        keypair,
+        &ClientData {
+            client_random_id: 42,
+            current_input_mode: 1,
+            default_input_mode: 1,
+            device_id: device_id.simple().to_string(),
+            device_model: "BOL-rust Linux",
+            device_os: 12,
+            game_version: "1.21.51",
+            gui_scale: 0,
+            language_code: "en_US",
+            self_signed_id: "66666666-7777-4888-8999-aaaaaaaaaaaa",
+            server_address,
+            third_party_name: "OnlineTester",
+            ui_profile: 0,
+        },
+    )
+    .expect("clientData");
+    MicrosoftAuthCredentials::new(AuthMode::MicrosoftOnline, chain_json, client_data_jwt)
+}
+
+#[test]
+fn online_connection_sends_three_link_chain_and_matching_client_data() {
+    use bol_auth::{SessionKeyPair, verify_es384_jwt};
+
+    let server = FakeBedrockServer::start().expect("start fake server");
+    let server_addr = server.address();
+    let server_string = server_addr.to_string();
+    let keypair = SessionKeyPair::generate().expect("client keypair");
+    let device_id = Uuid::new_v4();
+    let credentials = synthetic_online_credentials(&keypair, device_id, &server_string);
+    let expected_chain_json = credentials.chain_json.as_str().to_owned();
+    let expected_client_data = credentials.client_data_jwt.as_str().to_owned();
+    let config = ConnectionConfig::online(
+        server_string.clone(),
+        credentials,
+        keypair.clone(),
+        device_id,
+    )
+    .expect("online config")
+    .with_desired_chunk_radius(8);
+    assert!(config.is_online());
+    assert!(config.online_credentials().is_some());
+    assert!(config.session_keypair().is_some());
+
+    let mut connection = ClientConnection::connect_to(config, server_addr).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reached_playing = false;
+    while Instant::now() < deadline && !reached_playing {
+        let events = connection
+            .poll(Duration::from_millis(20))
+            .expect("poll during online handshake");
+        for event in events {
+            if matches!(event, ConnectionEvent::GamePhase(GameSessionPhase::Playing)) {
+                reached_playing = true;
+            }
+        }
+    }
+    assert!(reached_playing, "online connection did not reach Playing");
+    connection.disconnect();
+
+    let report = server.join().expect("fake server failed");
+    let sent_chain = report
+        .login_chain_json
+        .as_deref()
+        .expect("fake server recorded chain_json");
+    let sent_client_data = report
+        .login_client_data_jwt
+        .as_deref()
+        .expect("fake server recorded client_data_jwt");
+    assert_eq!(sent_chain, expected_chain_json);
+    assert_eq!(sent_client_data, expected_client_data);
+
+    let chain_json: serde_json::Value = serde_json::from_str(sent_chain).expect("chain JSON");
+    let chain = chain_json["chain"].as_array().expect("chain array");
+    assert_eq!(chain.len(), 3);
+
+    let root_spki = {
+        let (_, client_payload) = verify_es384_jwt(
+            chain[0].as_str().unwrap(),
+            Some(&keypair.public_key_spki_b64().unwrap()),
+        )
+        .expect("client link verifies with session keypair");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&client_payload).expect("client link claims");
+        assert_eq!(claims["certificateAuthority"], true);
+        claims["identityPublicKey"].as_str().unwrap().to_owned()
+    };
+    let intermediate_spki = {
+        let (_, root_payload) = verify_es384_jwt(chain[1].as_str().unwrap(), Some(&root_spki))
+            .expect("root link verifies with root key");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&root_payload).expect("root link claims");
+        assert_eq!(claims["certificateAuthority"], true);
+        claims["identityPublicKey"].as_str().unwrap().to_owned()
+    };
+    let client_spki = keypair.public_key_spki_b64().unwrap();
+    let (_, terminal_payload) =
+        verify_es384_jwt(chain[2].as_str().unwrap(), Some(&intermediate_spki))
+            .expect("terminal link verifies with intermediate key");
+    let terminal_claims: serde_json::Value =
+        serde_json::from_slice(&terminal_payload).expect("terminal claims");
+    assert_eq!(terminal_claims["identityPublicKey"], client_spki);
+    assert_eq!(terminal_claims["extraData"]["displayName"], "OnlineTester");
+    assert_eq!(terminal_claims["extraData"]["XUID"], "1234567890");
+
+    let (header, data_payload) = verify_es384_jwt(sent_client_data, Some(&client_spki))
+        .expect("clientData verifies with matching session keypair");
+    assert_eq!(header.x5u, client_spki);
+    let client_data: serde_json::Value =
+        serde_json::from_slice(&data_payload).expect("clientData claims");
+    assert_eq!(client_data["DeviceId"], device_id.simple().to_string());
+    assert_eq!(client_data["DeviceOS"], 12);
+    assert_eq!(client_data["GameVersion"], "1.21.51");
+    assert_eq!(client_data["ThirdPartyName"], "OnlineTester");
+    assert_eq!(client_data["ServerAddress"], server_string);
+    let _ = client_spki;
+}
+
+#[test]
+fn online_config_rejects_offline_mode_and_missing_material() {
+    use bol_auth::{AuthMode, MicrosoftAuthCredentials, SessionKeyPair};
+
+    let keypair = SessionKeyPair::generate().unwrap();
+    let device_id = Uuid::new_v4();
+    let offline = MicrosoftAuthCredentials::new(AuthMode::Offline, "{}", "jwt");
+    assert!(matches!(
+        ConnectionConfig::online("127.0.0.1:19132", offline, keypair.clone(), device_id),
+        Err(bol_session::ConnectionError::InvalidState(_))
+    ));
+    let empty = MicrosoftAuthCredentials::new(AuthMode::MicrosoftOnline, "  ", "jwt");
+    assert!(matches!(
+        ConnectionConfig::online("127.0.0.1:19132", empty, keypair.clone(), device_id),
+        Err(bol_session::ConnectionError::InvalidState(_))
+    ));
+    let credentials =
+        MicrosoftAuthCredentials::new(AuthMode::MicrosoftOnline, "{\"chain\":[]}", "jwt");
+    assert!(matches!(
+        ConnectionConfig::online("", credentials.clone(), keypair.clone(), device_id),
+        Err(bol_session::ConnectionError::InvalidState(_))
+    ));
+    assert!(matches!(
+        ConnectionConfig::online("127.0.0.1:19132", credentials.clone(), keypair, Uuid::nil()),
+        Err(bol_session::ConnectionError::InvalidState(_))
+    ));
+}
