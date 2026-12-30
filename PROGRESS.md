@@ -515,3 +515,9 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - **Docs synced:** task-registry `M1-007` `READY_FOR_INTEGRATION`, `EV-053`, workspace architecture (`sha2` dep note), parity SYS-08/09/17, roadmap, README, HANDOVER.
 - **Checks:** fmt clean; workspace clippy `-D warnings` clean; full `tools/verify.sh` all 11 stages passed in 43s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-007.log`).
 - **Next:** commit/push/PR for M1-007, merge when CI green, docs sync `INTEGRATED`, then M1-005 (Microsoft auth with injectable transport) and M1-006 (blocked on official BDS).
+
+## 2026-12-30 — M1-007 merged (PR #62)
+
+- `feat/m1-007-client-packs` pushed; PR #62 opened; CI checks (`check` x2, `build`) passed; merged as `3bd97d5`; remote/local branch deleted; `main` fast-forwarded.
+- Merged tree on `main@3bd97d5` re-verified with `tools/verify.sh` all 11 stages PASS in 144s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-007.log`).
+- Task-registry `M1-007` marked `INTEGRATED`; docs/status sync branch `docs/m1-007-integrated`; next task `M1-005` (legitimate Microsoft/Xbox Live device-code auth with injectable transport; live login needs user interaction), `M1-006` official BDS acceptance blocked on server.
