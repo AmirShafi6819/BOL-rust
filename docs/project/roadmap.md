@@ -2,23 +2,39 @@
 
 ## Phase 0 — Environment & Capability Assessment (`VERIFIED`)
 - Audited host OS, CPU, RAM, disk, GPU/Vulkan/OpenGL, Rust toolchain, `git`, `gh`, and dev headers.
-- Created private GitHub repository `AmirShafi6819/BOL-rust`.
+- Created GitHub repository `AmirShafi6819/BOL-rust` (public).
 
-## Phase 1 — Research & Recursive Discovery (`IN PROGRESS`)
-- Parallel Wave 1 research: Horizon methodology, Bedrock `1.21.51`/`1.21.50` protocol, RakNet transport, Auth flows, World/LevelDB/registries, Rendering/Assets/UI/Linux stack.
-- Produce living system taxonomy, evidence ledger, and version delta matrix.
+## Phase 1 — Research & Recursive Discovery (`COMPLETE FOUNDATION; LIVING`)
+- Wave 1 research on Bedrock `1.21.51`/`1.21.50` protocol `766`, RakNet v11, auth flows, world/LevelDB, rendering/assets/UI.
+- Living taxonomy, evidence ledger (`EV-001`..`EV-048`), open-unknowns backlog, version delta matrix maintained under `docs/research/` and `docs/compatibility/`.
+- Remaining unknowns stay explicitly flagged (e.g. `UNK-002` palette diff, `UNK-007`..`UNK-011`) and are resolved only with pinned references or live captures.
 
-## Phase 2 — Architecture & ADRs
-- Finalize Rust workspace layout, crate boundaries, async/threading model, rendering backend selection (hardware GL + Vulkan), and ADRs.
+## Phase 2 — Architecture & ADRs (`COMPLETE FOUNDATION`)
+- ADR-0001 Rust workspace/layering; ADR-0002 Sans-I/O RakNet; ADR-0003 protocol-766 version isolation; ADR-0004 `wgpu` GL-first/Vulkan; ADR-0005 legacy JWT + offline separation; ADR-0006 LevelDB raw-deflate + NBT; ADR-0007 clean-room assets/UI.
+- New architecture changes require a written ADR before rewriting core architecture.
 
-## Phase 3 — Engineering Foundation
-- Bootstrap Cargo workspace, CI verification, headless core crates (`bol-core`, `bol-nbt`, `bol-codec`), property/fuzz-ready test harnesses.
+## Phase 3 — Engineering Foundation (`COMPLETE FOUNDATION`)
+- 15-crate Cargo workspace, CI verification, headless `bol-core`/`bol-codec`/`bol-nbt`/`bol-raknet`/`bol-protocol`/`bol-auth`/`bol-session`/`bol-world`/`bol-physics`/`bol-assets`/`bol-mesh`/`bol-render`/`bol-text` crates, plus `bol-cli`/`bol-client`.
+- `tools/verify.sh` 11-stage local verification gate (guards, fmt, workspace+feature clippy/tests/builds, real-window client smoke); full run passed on `726779c`.
 
-## Phase 4 — Incremental Implementation (Dependency-Ordered)
-- Core protocol/transport: RakNet v11 client + LAN ping, Bedrock `1.21.51`/`1.21.50` framing/compression/encryption/codecs, Auth (offline + legitimate Microsoft/XBL).
-- World & storage: SubChunk v8/v9, `Data3D`, LevelDB persistence, block/item/biome registries.
-- Client simulation & rendering: Input, movement/physics/`PlayerAuthInput`, asset loader (user-supplied + fallback), chunk mesher, `wgpu` GL/Vulkan renderer, UI/HUD, audio.
-- Singleplayer local world lifecycle + external multiplayer server connectivity (IPv4/IPv6/domain).
+## Phase 4 — Incremental Milestones (Dependency-Ordered)
 
-## Phase 5–8 — Continuous Integration, Parity, Optimization & Release
-- Independent adversarial reviews, differential testing against reference environments, profiling on real hardware, reproducible Linux builds & packaging.
+Each milestone must be reachable in the real client, automated-tested, and verified against an official server/client before being declared done.
+
+| Milestone | Scope | Status |
+| :--- | :--- | :--- |
+| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec next; `M1-003` packs; `M1-004` client server flow; `M1-005` Microsoft auth; `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
+| **M2** | Stream/render real server chunks, all block states, models, biome colors, lighting, fluids, sky | NOT STARTED |
+| **M3** | Movement/collision/swimming/climbing/camera/server corrections | NOT STARTED |
+| **M4** | Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/server forms | NOT STARTED |
+| **M5** | Entities/models/animations/combat/effects/vehicles/particles/weather/audio | NOT STARTED |
+| **M6** | Menus/server list/settings/input/all dimensions/death-respawn | NOT STARTED |
+| **M7** | Singleplayer local server/world lifecycle/generation/redstone/mob AI (ADR comparing options first) | NOT STARTED |
+| **M8** | Performance/stability/packaging/parity sweep | NOT STARTED |
+
+- World & storage foundation already present for later milestones: SubChunk v8/v9, `Data3D`, `level.dat` lifecycle/discovery, modern + legacy actor storage, signed-Y chunk columns (`IMPL-005`, `IMPL-028`..`IMPL-033`).
+- Rendering foundation already present: `wgpu` GL/Vulkan renderer, layered resource-pack atlas/PNG/ZIP/manifest parsing, neighbor-aware meshing, chunk streaming, per-face tiles/tints, cutout mipmaps, translucent ordering (currently demo scene only; server chunks come in M2).
+
+## Phase 5–8 — Continuous Verification, Parity, Optimization & Release
+- Independent adversarial reviews, differential testing against official Bedrock server/client, profiling on real hardware, reproducible Linux builds & packaging.
+- Parity is reported honestly in `docs/compatibility/parity-matrix.md` (currently 0/17 rows `Verified`).

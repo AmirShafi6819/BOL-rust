@@ -1,5 +1,7 @@
 # BOL-rust Progress Log
 
+> **Latest state:** see "2026-12-30 — Main reconciliation, PR cleanup, M1-001" at the end of this file. Earlier "Current State"/"Next Task at takeover" sections below are historical.
+
 ## 2026-12-29 — Takeover Audit Complete
 
 - Read-only takeover audit completed and delivered to project owner (Git state, architecture, crate-by-crate status, CI/test results, open risks, doc/code discrepancies, recommended next task, migration plan).
@@ -7,13 +9,13 @@
 - Verified: local `main` was stale vs `origin/main`; fetched and reconciled. All 4 wave branches confirmed merged into `origin/main` (`fb95a5d`).
 - Owner approved continuing the project (re-affirmed full master directive: autonomous multi-agent engineering, recursive system discovery, evidence-driven research, anti-fake-implementation rules, Git discipline).
 
-## Current State
+## Current State at 2026-12-29 takeover (historical)
 
 - 12 workspace crates implemented and tested: bol-core, bol-codec, bol-nbt, bol-raknet, bol-protocol, bol-auth, bol-world, bol-physics, bol-assets, bol-mesh, bol-session, bol-text, bol-cli.
-- Not yet started: bol-game, bol-render, bol-audio, bol-ui, bol-client.
+- Not yet started at that time: bol-render, bol-client (renderer, demo streaming client, and world storage stack landed later; see entries below).
 - Biggest gap identified: protocol test suite validates internal roundtrips only, not external interoperability against a golden/reference source (gophertunnel / pmmp / official changelog).
 
-## Next Task (In Progress)
+## Next Task at 2026-12-29 takeover (historical)
 
 **Close UNK-004 remainder**: validate `StartGame` (0x0B), `PlayerAuthInput` (0x90), `CorrectPlayerMovePrediction` (0xA1) field layouts in `crates/bol-protocol/src/packets.rs` and `crates/bol-protocol/src/input.rs` against an external pinned reference (gophertunnel commit `e181313e71` / pmmp/BedrockProtocol v766 schema), not just internal roundtrip tests.
 
@@ -436,3 +438,20 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: `IMPL-033`, `EV-046`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006`, `HANDOVER.md`.
 
 - PR #52 opened against `main` (unmerged, stacked on PR #51); docs synced and committed.
+
+## 2026-12-30 — Main reconciliation, PR cleanup, M1-001 (live UDP driver)
+
+- **PR cleanup completed:**
+  - Merged world stack: PR #46 -> #48 -> #49 -> #50 -> #51 -> #52 (`IMPL-028`..`IMPL-033`).
+  - Merged: PR #38 (`feat/pr21-gameplay-packets`), #40 (`feat/pr23-client-capture-flags`), #36 (`feat/wave20-pack-manifest`), #42 (`feat/wave21-cutout-mipmaps`), #43 (`feat/wave22-chunk-streaming`), #44 (`feat/wave23-translucent-triangle-sort`), #39 (`arena/ada16544-bol-rust` per-face biome tint).
+  - Closed superseded: #21, #23, #25, #37, #45, #47, #41.
+- **PR #54 (`ec41a0e`, merged `de9821c`):** fixed debug-build `u8` addition overflow in `crates/bol-render/tests/per_face_tint.rs` (`is_tinted_grass_green` widened to `u16`); targeted real-window test + CI green.
+- **PR #55 (`39a371f`, merged `726779c`) — M1-001:**
+  - `crates/bol-session/src/connection.rs`: production non-blocking UDP `ClientConnection` over `std::net::UdpSocket` uniting `bol-raknet::ClientSession` + `GameClientSession`; config (offline/version/chunk radius/device id), lifecycle events, timeout ticking, ping/pong keepalive, clean disconnect.
+  - `bol-session` `GameSessionEvent`/`GameSessionOutcome`/`encode_packets`; `RequestChunkRadius` moved to after `StartGame`; `ResourcePackStack` response fixed to `ResourcePackClientResponse(Completed)`; offline login `device_id` wired.
+  - New `crates/bol-session/tests/live_connection.rs`: real loopback UDP fake server test covering handshake, ACK/split, settings/compression, login + ECDH encryption, pack info/stack negotiation, StartGame -> RequestChunkRadius, radius + spawn -> initialized, stay-connected >750 ms ping/pong, and disconnect notification.
+  - `cargo test --locked -p bol-session`: 4/4 pass; clippy + fmt clean; CI green.
+- **Full 11-stage verification on `origin/main@726779c`: PASS** (`tools/verify.sh`, 301s, `VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-main2.log`): diff/public-tree/layer guards, fmt, workspace + feature clippy `-D warnings`, workspace + feature tests (0 failures), workspace + feature builds, real-window `bol-client --frames 5` smoke on hardware GL `radeonsi` (27 buckets, 18 drawn, 9 culled).
+- **Docs reconciliation PR:** `README.md` (public visibility + actual state), `HANDOVER.md`, `PROGRESS.md`, `docs/compatibility/parity-matrix.md` (honest statuses + 0/17 verified report), `docs/project/roadmap.md`, `docs/project/task-registry.md` (merged tasks marked `INTEGRATED`, `M1-001` linked to PR #55), `docs/research/evidence-ledger.md` (`EV-048`), `docs/project/risk-register.md`, `tools/verify.sh` added to repo.
+- **Current state:** `M1-001` integrated; `M1-002` (full `StartGame` 0x0B codec) next. `M1-006` (official BDS live acceptance) blocked: no legitimate BDS binary/endpoint on host. `M1-005` live Microsoft sign-in requires user account interaction. `test/low-memory-verification` still has 8 unreviewed commits after `ff29dd0` (no open PR; do not merge blindly). Parity verified: 0/17 rows.
+- **Next task:** `M1-002` — complete `StartGame` (`0x0B`) protocol-766 decoder/encoder pinned to `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`, with bounds/trailing-byte checks, fixtures, evidence-ledger citation, and wire-up into `GameSessionEvent::StartGame`.
