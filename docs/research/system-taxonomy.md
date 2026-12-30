@@ -44,7 +44,7 @@
   - `BOL.03.02` Disk Little-Endian codec (fixed `i32`/`i64`/`u16` lengths) — `[VERIFIED]`, `Specified`
   - `BOL.03.03` Network Little-Endian codec (ZigZag `i32`/`i64`/list/array lengths, VarUInt32 string lengths) — `[VERIFIED]`, `Specified`
   - `BOL.03.04` Canonical block-state NBT hasher (`{name, states}` sorted, no `version`, `"minecraft:unknown"` -> `-2`) — `[STRONG]`, `Specified`
-  - `BOL.03.05` `level.dat` header (`storage_version: i32 LE`, `nbt_len: i32 LE`) — `[VERIFIED]`, `Specified`
+  - `BOL.03.05` `level.dat` header (`storage_version: i32 LE` = `10`, `nbt_len: i32 LE`) + bounded Disk LE NBT root compound codec — `[VERIFIED]`, `Implemented` (`bol-world`, `IMPL-028`)
   - `BOL.03.06` Recursion-depth & total-allocation DoS guards — `[VERIFIED]`, `Specified`
 - **Dependencies:** `BOL.01`, `BOL.02` (Layer 1)
 - **Known Unknowns:** Exact `level.dat` header version byte (`10` vs `3`) on live BDS `1.21.51` save.
@@ -99,15 +99,15 @@
 - **Parent:** `BOL`
 - **Responsibilities:** Chunk/SubChunk v8/v9 storage, `Data3D` biomes & heightmaps, LevelDB (`leveldb-mcpe` raw deflate type `4`) key layout & persistence, `digp`/`actorprefix`, block/item/biome registries.
 - **Children:**
-  - `BOL.07.01` LevelDB chunk key codec (Overworld 9/10B, Nether/End 13/14B, tags `0x2B`–`0x41`, `0x76`) — `[STRONG]`, `Specified`
-  - `BOL.07.02` `digp` & `actorprefix` key codecs — `[VERIFIED]`, `Specified`
-  - `BOL.07.03` SubChunk v8/v9 paletted storage (`bpb` `0/1/2/3/4/5/6/8/16`, `u32 LE` no-overflow packing, YZX `(x<<8)|(z<<4)|y`, multi-layer waterlogging, disk NBT vs network ZigZag palettes) — `[STRONG]`, `Specified`
-  - `BOL.07.04` `Data3D` heightmap (256 × `i16 LE`) & 3D biome section reader — `[STRONG]` / `[HYPOTHESIS]`, `Specified`
-  - `BOL.07.05` LevelDB storage engine adapter (`bedrock-crustaceans/leveldb` pure-Rust type `0/1/2/4` blocks) — `[VERIFIED]`, `Planned`
-  - `BOL.07.06` World lifecycle (create/load/save/delete/crash recovery/`level.dat_old`/`levelname.txt`) — `[STRONG]`, `Planned`
+  - `BOL.07.01` LevelDB chunk key codec (Overworld 9/10B, Nether/End 13/14B, signed-Y `0x2F`, tags `0x2B`–`0x41`, `0x76`, `digp`/`actorprefix`) — `[VERIFIED]`, `Implemented` (`IMPL-005`, `IMPL-033`)
+  - `BOL.07.02` `digp` & `actorprefix` key codecs + actor storage (modern `digp` 8-byte key digests, global `actorprefix` LE NBT records, corpus-pinned key derivation, `0x41` version byte, `WorldStore` add/remove/load, `IMPL-031`; legacy inline `0x32` concatenated NBT entity list, unified `ChunkActors.legacy` load/save, `IMPL-032`) — `[VERIFIED]`, `Implemented`
+  - `BOL.07.03` SubChunk v8/v9 paletted storage (`bpb` `0/1/2/3/4/5/6/8/16`, `u32 LE` no-overflow packing, YZX `(x<<8)|(z<<4)|y`, multi-layer waterlogging, disk NBT vs network ZigZag palettes, strict trailing-byte/palette/v9 embedded-Y validation, signed-Y chunk persistence, `IMPL-033`) — `[VERIFIED]`, `Implemented`
+  - `BOL.07.04` `Data3D` heightmap (256 × `i16 LE`) & 24-section 3D paletted biome codec (YZX words, `127` repeat sentinel, `bpb == 0` single biome, biome queries, `IMPL-033`; heightmap order raw/uninterpreted) — `[VERIFIED]` / `[HYPOTHESIS]` (heightmap order), `Implemented`
+  - `BOL.07.05` LevelDB storage engine adapter (`bedrock-crustaceans/leveldb` pure-Rust type `0/1/2/4` blocks, `WorldStore`, `ChunkRecordStore`, actor/chunk APIs) — `[VERIFIED]`, `Implemented`
+  - `BOL.07.06` World lifecycle (`level.dat` + `db/` creation defaults, `create`/`open_existing`/`save`/`delete`, metadata validation, symlink-safe delete, and resilient sorted world discovery via `list_worlds`, `IMPL-028`..`IMPL-030`; live BDS crash recovery/`level.dat_old`/`levelname.txt` planned) — `[VERIFIED]`, `Partially Implemented`
   - `BOL.07.07` Block, Item, Biome (`pale_garden = 193`), and Recipe registries — `[STRONG]`, `Planned`
 - **Dependencies:** `BOL.01`, `BOL.02`, `BOL.03` (Layer 2)
-- **Known Unknowns:** `Data3D` biome axis order (Y-fastest vs X-fastest), `0xFF` sentinel, `0x2C` version byte, `bpb == 0` palette length.
+- **Known Unknowns:** Live-save `Data3D` heightmap index order only (biome order/sentinel/24-section count, `0x2C` version byte, and `bpb == 0` palette length resolved in `EV-046`).
 
 ### `BOL.08` — Text, Localization & Formatting (`crates/bol-text`)
 - **Parent:** `BOL`

@@ -302,6 +302,42 @@ fn drive_scenarios(renderer: &mut Renderer) -> Result<(), String> {
         "expected clear black when all chunks are culled, got {px:?}"
     );
 
+    // 5. Simulated streamed-window shift: replacing the placed scene with a
+    //    shifted single chunk (red at origin x=+8) must drop the previous
+    //    green chunk completely (old origin x=-8) and center the new chunk
+    //    from the shifted camera x=+16. This proves the client's dynamic
+    //    streaming re-upload path (`upload_subchunk_meshes_placed` replaces,
+    //    never appends) on the real GPU.
+    let shifted_scene = [placed_chunk([8.0, 0.0, -8.0], TILE_RED)];
+    let uploaded = renderer
+        .upload_subchunk_meshes_placed(&shifted_scene)
+        .expect("streamed replacement upload must succeed");
+    assert_eq!(
+        uploaded, 1,
+        "streamed replacement uploads only the new chunk"
+    );
+    assert_eq!(renderer.mesh_count(), 1);
+    set_camera(renderer, Vec3::new(16.0, 8.0, 24.0), 0.0, 0.0);
+    let frame = renderer
+        .render_and_capture()
+        .map_err(|e| format!("streamed replacement capture failed: {e}"))?;
+    assert_eq!(renderer.drawn_mesh_count(), 1);
+    assert_eq!(renderer.culled_mesh_count(), 0);
+    assert_eq!(
+        count_pixels(&frame, 0, frame.width, is_green),
+        0,
+        "previous streamed window's green chunk must be unloaded, not retained"
+    );
+    assert!(
+        count_pixels(&frame, 0, frame.width, is_red) > 20,
+        "shifted red chunk must render after streamed replacement"
+    );
+    assert!(
+        is_red(center_pixel(&frame)),
+        "center ray must hit the shifted red chunk, got {:?}",
+        center_pixel(&frame)
+    );
+
     Ok(())
 }
 
