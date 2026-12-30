@@ -192,3 +192,39 @@ DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5                         ->
 - Branch `feat/wave19-per-face-tiles` created from `main@93f2d96` (Wave 18 `IMPL-021` merged via PR #33; `main == origin/main` at branch start).
 - Working tree contains the uncommitted `IMPL-022` code + tests + docs: `crates/bol-assets/src/{fallback.rs,pack_atlas.rs}`, `crates/bol-mesh/src/{lib.rs,mesher.rs,vertex.rs}`, `crates/bol-client/src/demo_scene.rs`, `crates/bol-client/tests/run_smoke.rs`, `crates/bol-render/src/{atlas.rs,shader.rs}`, `crates/bol-render/tests/{pack_atlas.rs,renderer_atlas.rs}`, `docs/project/task-registry.md`, `docs/compatibility/parity-matrix.md`, `docs/research/evidence-ledger.md`, `docs/research/open-unknowns.md`, `PROGRESS.md`, `HANDOVER.md`.
 - Next steps: re-run full gates if any further edits, stage only these files, commit on `feat/wave19-per-face-tiles`, push, open PR against `main`, watch `gh pr checks <N> --watch --interval 15`, merge with `gh pr merge <N> --merge --delete-branch`, sync `main` (`git checkout main && git pull --ff-only origin main`), verify `main == origin/main` before starting `IMPL-023` on a fresh branch. Watch for concurrent agent pushes/PRs before merging; never run destructive git commands.
+
+---
+
+# Wave 12b addendum — `bol-world` Data3D biomes + full chunk assembly (`IMPL-027`)
+
+**Date:** 2026-12-30 (parallel wave touching only `bol-world` + docs; zero code overlap with merged waves 12–19 and open PRs #21/#23/#25/#32 — but see the PR #25 note below)
+**Branch:** `feat/wave12b-world-data3d-chunk-assembly-v4`
+
+## Why
+
+IMPL-005's second half ("`Data3D` biome decoder not yet started") was the documented unfinished system, and `bol-world` was untouched by the in-flight rendering/protocol waves when this work started. It was chosen deliberately to avoid conflicts while completing a real subsystem.
+
+## What was implemented
+
+- **`crates/bol-world/src/data3d.rs`** — full `Data3D` (`0x2B`) codec: 512-byte heightmap + **24** paletted 3D biome sections. `BiomeSection` supports the verified on-disk form: header `bpb << 1`, `u32 LE` no-overflow YZX words (same packing as block storage), `i32 LE` palette count omitted iff `bpb == 0` (single entry still present, zero words), `127` sentinel (clone previous section; both `0xFE`/`0xFF` header encodings decode). Strict decode (truncation, bad bpb, palette bounds, sentinel misuse, trailing bytes, wrong section count all named errors); encode never emits the sentinel. `Data3D::biome(x, world_y, z)` maps the full `-64..=319` column. 16 unit tests including byte-exact hand-built records.
+- **`crates/bol-world/src/chunk.rs`** — `ChunkColumn` (version 40/41 gated, `Data3D`, 24 optional SubChunk slots) with world-space `block`/`biome`/`heightmap` queries; `load_chunk`/`store_chunk` generic over a new `ChunkRecordStore` trait (map-backed in tests, `WorldStore` under `leveldb-storage`); legacy `0x76` version and pre-1.18 `Data2D` surfaced as named errors; `decode_digp_actors` for `i64 LE` actor id lists. 13 unit tests.
+- **`storage.rs`** — `impl ChunkRecordStore for WorldStore<F>` + a real on-disk full-column roundtrip test (store, flush, close, reopen, reload equal).
+
+## Evidence (`EV-039`, resolves `UNK-005`, half of `UNK-006`)
+
+All format facts verified against pinned sources (same method as `VER-004`): `pmmp/PocketMine-MP@5.23.3` (`composer.json` pins `bedrock-data ~2.15.0+bedrock-1.21.50`) `LevelDB.php` for section counts/palette/sentinel/serialization; `pmmp/ext-chunkutils2` `PalettedBlockArray.h` for the YZX axis order and word packing (biomes go through the same `fromData` as blocks — no transposition); `PM@5.44.3` `ChunkVersion.php` for version byte `41`. Heightmap index order remains the one uninterpreted piece (PM discards it on read); noted in `UNK-005` residue.
+
+## Verification
+
+`cargo test -p bol-world` 29/29 (default) and 36/36 (`--features leveldb-storage`, including the on-disk LevelDB roundtrip); workspace `fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, `check_layers.py` (15 crates), `check_public_tree.py` — all PASS, re-verified on top of `main@4d8d2a6` after the fifth ID renumber.
+
+## ID history + concurrent-work notes
+
+- This wave was drafted as `IMPL-018`/`EV-030` and renumbered five times as concurrent waves landed: wave 15 (translucent sort, PR #28, merged) took `IMPL-018`/`EV-030`; wave 16 (neighbor-aware meshing, PR #29, merged) took `IMPL-019`/`EV-031`; wave 17 (pack stack, PR #31, merged) took `IMPL-020`/`EV-032`; wave 18 (atlas mipmaps, PR #33, merged) took `IMPL-021`/`EV-033`; wave 19 (per-face tiles, PR #34, merged) took `IMPL-022`/`EV-034`. The fourth renumber (`IMPL-023` -> `IMPL-024`) honored wave 19's merged `HANDOVER.md` §9, which had pre-assigned `IMPL-023`/`EV-035` to the manifest-successor task (`feat/wave20-pack-manifest`). The fifth renumber (`IMPL-024` -> `IMPL-027`) came after wave 21 (`feat/wave21-cutout-mipmaps`, PR #42) pushed `IMPL-024`/`EV-036` code at 00:24:52+03:30 — 64 seconds before this branch's first code push (00:25:56+03:30) — and wave 22 (`feat/wave22-chunk-streaming`, PR #43) took `IMPL-025`/`EV-037`; `IMPL-026`/`EV-038` stays reserved for the per-triangle translucent-sort successor pre-assigned by wave 22's `HANDOVER.md` §9. Final IDs: `IMPL-027`/`EV-039`. Next free IDs for successors at the time of writing: `IMPL-028`, `EV-040` (note: open PR #32 currently claims the already-merged `IMPL-020` and will need its own renumber).
+- Concurrent claims resolved in the other waves' favor every time: wave 19's merged `HANDOVER.md` §9 pre-assigned `IMPL-023`/`EV-035` to the manifest successor (public on `main` from 23:38+03:30, before either branch pushed), so `feat/wave20-pack-manifest` keeps those IDs. Wave 20's §9 then pre-assigned `IMPL-024`/`EV-036` to the cutout-mipmaps successor, and wave 21 (`feat/wave21-cutout-mipmaps`, PR #42) pushed that code at 00:24:52+03:30 — 64 seconds before this branch's first renumbered push (00:25:56+03:30) — so wave 21 keeps `IMPL-024`/`EV-036`. Wave 22 (`feat/wave22-chunk-streaming`, PR #43) holds `IMPL-025`/`EV-037`, and its §9 pre-assigns `IMPL-026`/`EV-038` to the per-triangle translucent-sort successor, which this wave leaves untouched. This wave therefore takes `IMPL-027`/`EV-039`. Zero code overlap (waves 20–22 touch only `bol-assets`/`bol-client`/`bol-render`); only the five shared doc files need a rebase for whichever merges out of order.
+- Open PR #25 (`feat/wave13-world-data3d-leveldat`, forked from pre-wave-13 main) independently implements a smaller `data3d.rs` (single `0xFF` inherit-header constant, up-to-32 sections, section-local biome query) plus a `level_dat.rs` this wave does not include. If both are kept, merge this PR first (current with main, superset Data3D, adds chunk column assembly) and rebase PR #25 to contribute its `level_dat.rs` + cross-format integration tests, dropping its `data3d.rs` in favor of this one.
+
+## Next tasks this unblocks
+
+- Render a real saved world: `load_chunk` + per-subchunk `bol-mesh` meshing + `upload_subchunk_meshes_placed` (world placement already landed in `IMPL-016`); remaining work is wiring `load_chunk` output into the client scene plus a `level.dat`-driven spawn position.
+- `level.dat` parsing (8-byte header + LE NBT, `EV-009`) as its own small task — PR #25 already has a `level_dat.rs` to harvest; `UNK-006` remainder (header version 10 vs 3, tag `0x41` semantics) still needs a live save.
