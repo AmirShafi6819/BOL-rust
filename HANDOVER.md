@@ -15,6 +15,9 @@
 
 ## 2. Verification status
 
+- **PR #53 (arena/ada16544-bol-rust -> main) is fully green**: fmt, clippy `-D warnings`, `cargo build`, and the full `cargo test --workspace` suite all pass. Merge is the owner's call (no self-merge).
+- Debugging trail for the record: CI bring-up failures were (in order) rustfmt arg-split diffs, `ClientSession::start` returning unit (not `Result`), a missing `bol-core` dependency in `bol-client/Cargo.toml`, `clippy::drain_collect` (`mem::take` instead of `drain(..).collect()`), and E0283 on `parse_args([])` in the test (empty array cannot infer the item type — use `Vec::<&str>::new()`). CI log retrieval is egress-blocked; temporary annotation-dump steps were used and removed — re-add the same pattern to `.github/workflows/ci.yml` when a CI failure needs reading (see git history).
+
 - Local gates: `check_layers` (15 crates) + `check_public_tree` pass; column limit respected.
 - **Local cargo is impossible in this sandbox** (workspace-wide dependency resolution requires crates.io; egress deny = SSL EOF; `rustc-bin` pypi wheel provides rustc/cargo but no registry access). CI on GitHub is the gate authority: `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` must be green on this push.
 - **Live-BDS end-to-end: BLOCKED on a user-hosted server** (sandbox cannot download BDS). Exact command once available: `cargo run -q -p bol-client -- --server <host>:19132 --user <name>` expecting exit 0 and a transcript ending `phase -> Playing`.
