@@ -751,6 +751,8 @@ mod tests {
             "\"BOL Log Test\" version=1.2.3 (format_version=2, uuid=11111111-1111-1111-1111-111111111111, resources=true)"
         );
     }
+
+    #[test]
     fn parse_args_defaults_window_size_to_the_documented_constants() {
         let config = AppConfig::default();
         assert_eq!(config.width, DEFAULT_WINDOW_WIDTH);
