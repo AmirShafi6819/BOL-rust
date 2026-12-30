@@ -15,11 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bol_auth::SessionKeyPair;
 use bol_raknet::{ClientSession, SessionEvent, bind_for_target, ping_server, resolve_server};
+use bol_core::{ChunkPos, DimensionId, TargetVersion};
 use bol_session::{
     GameClientSession, GameSessionPhase, SUBCHUNK_REQUEST_MODE_LIMITED,
     SUBCHUNK_REQUEST_MODE_LIMITLESS,
 };
-use bol_core::{ChunkPos, DimensionId, TargetVersion};
 use bol_world::chunk::chunk_from_network_payload;
 
 /// How long the RakNet handshake may take before the run fails.
