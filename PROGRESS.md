@@ -323,3 +323,4 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - `lib.rs`: re-exports `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds` under `leveldb-storage`.
 - Tests: feature `leveldb-storage` unit 16 -> 17 (`list_worlds_sorts_valid_worlds_and_reports_skipped_candidates` with time/name/path tie-breaks, missing-db/malformed/missing-NetworkVersion skip errors, ignored file/symlink, missing/file/empty roots).
 - Docs synced: task-registry `IMPL-030`, parity `SYS-05`, evidence `EV-043`, taxonomy `BOL.07.06`, `HANDOVER.md`.
+- PR #49 opened against `main` (unmerged); docs sync commit records PR number and triggers PR CI.

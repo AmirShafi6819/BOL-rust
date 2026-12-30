@@ -1,7 +1,7 @@
 # HANDOVER — Wave 27: World Discovery & Listing (`IMPL-030`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave27-world-listing` (from `feat/wave26-world-lifecycle@aeb565e`; PR TBD)
+**Branch / PR:** `feat/wave27-world-listing` (from `feat/wave26-world-lifecycle@aeb565e`; PR #49)
 **Scope:** Extends `bol-world`'s feature-gated `WorldDirectory` work with resilient, deterministic world discovery: scan a worlds directory, validate each world directory/metadata, skip corrupt candidates with typed reasons, and return valid worlds sorted newest-first. No dependency changes, no `unsafe`.
 
 ## 1. What was implemented
