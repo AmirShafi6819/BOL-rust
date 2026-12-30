@@ -835,7 +835,10 @@ mod tests {
         let second = persistent_subchunk(
             if v9 { 9 } else { 8 },
             second_y,
-            vec![persistent_block("minecraft:dirt"), persistent_block("minecraft:sand")],
+            vec![
+                persistent_block("minecraft:dirt"),
+                persistent_block("minecraft:sand"),
+            ],
         );
         column.set_subchunk(if v9 { 0 } else { -4 }, sc.clone()).unwrap();
         column.set_subchunk(second_y, second.clone()).unwrap();
