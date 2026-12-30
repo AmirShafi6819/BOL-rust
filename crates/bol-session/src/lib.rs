@@ -41,6 +41,7 @@ use uuid::Uuid;
 const MAX_RESOURCE_PACK_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RESOURCE_PACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RESOURCE_PACK_CHUNKS: u32 = 65_536;
+
 /// Re-exports for consumers that must not depend on `bol-protocol` directly
 /// (client layer edges per ADR-0008): streamed chunk packets and their
 /// subchunk-count sentinels.
@@ -1120,7 +1121,9 @@ mod tests {
             raw_payload: vec![0xAB, 0xCD],
         };
         let s7 = server_batch.encode_batch(&[&chunk.encode()]).unwrap();
-        let outcome = client.handle_game_payload_events(&s7, 1_700_000_006).unwrap();
+        let outcome = client
+            .handle_game_payload_events(&s7, 1_700_000_006)
+            .unwrap();
         assert!(outcome.events.is_empty(), "chunks carry no session event");
         assert_eq!(client.pending_chunks(), 1);
         let drained = client.take_chunks();
