@@ -1,8 +1,8 @@
 //! Authoritative player inventory and transactional `ItemStackRequest` execution.
 //!
-//! Semantics follow pinned `pmmp/PocketMine-MP` `5.44.3`
-//! (`ItemStackRequestExecutor`, `ItemStackContainerIdTranslator`,
-//! `ItemStackResponseBuilder`, `InventoryManager`, and `PlayerInventory`) plus
+//! Semantics follow pinned `pmmp/PocketMine-MP` `5.24.0`
+//! (`ItemStackRequestExecutor`, `ItemStackResponseBuilder`,
+//! `CraftingTransaction`, `CreativeInventory`, and `PlayerInventory`) plus
 //! pinned `pmmp/BedrockProtocol` `35.0.3+bedrock-1.21.50` protocol-766 wire
 //! types. The fixed player containers are:
 //! - main inventory (`36` slots, hotbar `0..=8`; UI IDs `HOTBAR`, `INVENTORY`,
@@ -17,10 +17,14 @@
 //! references; within one request, a slot modified earlier may be referenced
 //! by the request ID (`ItemStackRequestId` is negative and odd). Each request
 //! returns response slot updates for every touched slot and explicit drop or
-//! destroy events. Recipe, creative, beacon, loom, grindstone, lab-table,
-//! deprecated crafting, and mining actions currently fail with
+//! destroy events. Grid crafting recipes, virtual `CREATED_OUTPUT` slot `50`,
+//! creative catalog creation, and creative-only destruction are supported.
+//! Beacon, loom, grindstone, lab-table, anvil/optional recipe, mining, and
+//! deprecated non-implemented actions fail with
 //! [`InventoryError::UnsupportedAction`] and roll back the whole request.
 
+use crate::crafting::{CraftingError, Ingredient, RecipeBook};
+use crate::creative::CreativeCatalog;
 use bol_protocol::{
     ContainerUiId, FullContainerName, ITEM_STACK_RESPONSE_ERROR, ITEM_STACK_RESPONSE_OK,
     ItemStackRequest, ItemStackRequestAction, ItemStackRequestPacket, ItemStackRequestSlotInfo,
@@ -48,6 +52,8 @@ pub const DEFAULT_MAX_STACK_SIZE: u8 = 64;
 pub const MAX_REQUEST_ACTIONS: usize = 60;
 /// Maximum `ItemStackRequest`s processed per packet (PMMP limit).
 pub const MAX_PACKET_REQUESTS: usize = 80;
+/// UI slot ID of the virtual `CREATED_OUTPUT` source (`PMMP` `CREATED_ITEM_OUTPUT`).
+pub const CREATED_OUTPUT_UI_SLOT: u8 = 50;
 
 const FIRST_CRAFTING_UI_SLOT: u8 = 28;
 const LAST_CRAFTING_UI_SLOT: u8 = 31;
@@ -129,6 +135,43 @@ pub enum InventoryError {
     },
     /// No positive server stack network IDs remain available.
     StackIdExhausted,
+    /// Action requires creative mode.
+    CreativeModeRequired,
+    /// Creative item network ID is not in the creative catalog.
+    UnknownCreativeItem(u32),
+    /// No created item is waiting in the virtual `CREATED_OUTPUT` slot.
+    NoCreatedItem,
+    /// Requested more items than remain in the pending created output.
+    CreatedItemCountExceeded {
+        /// Count still available in the pending created item.
+        available: u8,
+        /// Requested count.
+        requested: u8,
+    },
+    /// A pending created item was not fully taken when replaced or at end of request.
+    CreatedItemRemaining {
+        /// Count still required to be taken.
+        remaining: u8,
+    },
+    /// Recipe network ID is not registered in this inventory's recipe book.
+    UnknownRecipe(u32),
+    /// Crafting repetition count must be at least `1`.
+    InvalidCraftingRepetitions(u8),
+    /// Crafting consume/result action requires an active `CraftRecipe` action.
+    NoActiveCrafting,
+    /// A crafting recipe has already been started in this request.
+    CraftingAlreadyActive,
+    /// Crafting specific-result index is outside the recipe outputs.
+    InvalidCraftingResultIndex(u8),
+    /// Scaling recipe output counts exceeded the protocol `u8` range.
+    CraftingOutputOverflow {
+        /// Base output count before scaling.
+        base_count: u8,
+        /// Requested repetition count.
+        repetitions: u16,
+    },
+    /// Consumed inputs or created outputs do not balance against the recipe.
+    CraftingTransactionMismatch(&'static str),
     /// Action is recognized by protocol 766 but not implemented by this executor.
     UnsupportedAction {
         /// Wire action type ID (`0..=19`).
@@ -191,6 +234,45 @@ impl fmt::Display for InventoryError {
                 write!(f, "stack count {requested} exceeds maximum {max}")
             }
             Self::StackIdExhausted => f.write_str("server item stack ID space exhausted"),
+            Self::CreativeModeRequired => f.write_str("action requires creative mode"),
+            Self::UnknownCreativeItem(id) => write!(f, "unknown creative item ID {id}"),
+            Self::NoCreatedItem => f.write_str("no created item is waiting to be taken"),
+            Self::CreatedItemCountExceeded {
+                available,
+                requested,
+            } => write!(
+                f,
+                "created item count exceeded: available {available}, requested {requested}"
+            ),
+            Self::CreatedItemRemaining { remaining } => {
+                write!(f, "created item was not fully taken; {remaining} remaining")
+            }
+            Self::UnknownRecipe(id) => write!(f, "unknown crafting recipe ID {id}"),
+            Self::InvalidCraftingRepetitions(repetitions) => {
+                write!(
+                    f,
+                    "invalid crafting repetitions {repetitions} (must be at least 1)"
+                )
+            }
+            Self::NoActiveCrafting => {
+                f.write_str("crafting action requires a preceding CraftRecipe action")
+            }
+            Self::CraftingAlreadyActive => {
+                f.write_str("another crafting recipe is already active in this request")
+            }
+            Self::InvalidCraftingResultIndex(index) => {
+                write!(f, "invalid crafting result index {index}")
+            }
+            Self::CraftingOutputOverflow {
+                base_count,
+                repetitions,
+            } => write!(
+                f,
+                "crafting output count {base_count} x {repetitions} repetitions exceeds u8 range"
+            ),
+            Self::CraftingTransactionMismatch(msg) => {
+                write!(f, "crafting transaction mismatch: {msg}")
+            }
             Self::UnsupportedAction { action_type } => {
                 write!(f, "unsupported ItemStackRequest action type {action_type}")
             }
@@ -586,6 +668,9 @@ impl InventoryState {
 pub struct Inventory {
     limits: StackLimits,
     state: InventoryState,
+    recipes: RecipeBook,
+    creative_catalog: CreativeCatalog,
+    creative_mode: bool,
 }
 
 impl Default for Inventory {
@@ -601,6 +686,9 @@ impl Inventory {
         Self {
             limits,
             state: InventoryState::new(),
+            recipes: RecipeBook::new(),
+            creative_catalog: CreativeCatalog::new(),
+            creative_mode: false,
         }
     }
 
@@ -608,6 +696,49 @@ impl Inventory {
     #[must_use]
     pub const fn limits(&self) -> &StackLimits {
         &self.limits
+    }
+
+    /// Registered grid-crafting recipe book.
+    #[must_use]
+    pub const fn recipes(&self) -> &RecipeBook {
+        &self.recipes
+    }
+
+    /// Mutable access to the grid-crafting recipe book.
+    pub fn recipes_mut(&mut self) -> &mut RecipeBook {
+        &mut self.recipes
+    }
+
+    /// Replaces the grid-crafting recipe book.
+    pub fn set_recipes(&mut self, recipes: RecipeBook) {
+        self.recipes = recipes;
+    }
+
+    /// Registered creative content catalog.
+    #[must_use]
+    pub const fn creative_catalog(&self) -> &CreativeCatalog {
+        &self.creative_catalog
+    }
+
+    /// Mutable access to the creative content catalog.
+    pub fn creative_catalog_mut(&mut self) -> &mut CreativeCatalog {
+        &mut self.creative_catalog
+    }
+
+    /// Replaces the creative content catalog.
+    pub fn set_creative_catalog(&mut self, creative_catalog: CreativeCatalog) {
+        self.creative_catalog = creative_catalog;
+    }
+
+    /// Returns whether creative mode actions are enabled for this player.
+    #[must_use]
+    pub const fn creative_mode(&self) -> bool {
+        self.creative_mode
+    }
+
+    /// Enables or disables creative mode actions (`CreativeCreate`, `Destroy`).
+    pub fn set_creative_mode(&mut self, enabled: bool) {
+        self.creative_mode = enabled;
     }
 
     /// Returns all slots of a physical container.
@@ -671,24 +802,28 @@ impl Inventory {
             return Err(InventoryError::TooManyActions(request.actions.len()));
         }
 
-        let mut staged = self.state.clone();
-        let mut touches = TouchTracker::default();
-        let mut events = Vec::new();
-
-        for action in &request.actions {
-            process_action(
-                &mut staged,
-                &self.limits,
-                request.request_id,
-                action,
-                &mut touches,
-                &mut events,
-            )?;
-        }
-
-        let containers = touches.build(&staged);
-        staged.slots.clear_request_markers();
-        self.state = staged;
+        let (containers, events, state) = {
+            let mut context = RequestContext {
+                state: self.state.clone(),
+                limits: &self.limits,
+                recipes: &self.recipes,
+                creative_catalog: &self.creative_catalog,
+                creative_mode: self.creative_mode,
+                request_id: request.request_id,
+                touches: TouchTracker::default(),
+                events: Vec::new(),
+                session: RequestSession::default(),
+            };
+            for action in &request.actions {
+                context.process_action(action)?;
+            }
+            context.finish()?;
+            let containers = context.touches.build(&context.state);
+            let mut state = context.state;
+            state.slots.clear_request_markers();
+            (containers, context.events, state)
+        };
+        self.state = state;
         Ok(RequestOutcome {
             response: ItemStackResponse {
                 result: ITEM_STACK_RESPONSE_OK,
@@ -912,154 +1047,503 @@ impl TouchTracker {
     }
 }
 
-fn remove_from_slot(
-    state: &mut InventoryState,
-    request_id: i32,
-    info: &ItemStackRequestSlotInfo,
-    count: u8,
-    touches: &mut TouchTracker,
-) -> Result<ItemStack> {
-    if count == 0 {
-        return Err(InventoryError::ZeroCount);
+fn map_crafting_error(error: CraftingError) -> InventoryError {
+    match error {
+        CraftingError::OutputCountOverflow {
+            base_count,
+            repetitions,
+        } => InventoryError::CraftingOutputOverflow {
+            base_count,
+            repetitions,
+        },
+        CraftingError::UnknownRecipeId(id) => InventoryError::UnknownRecipe(id),
+        CraftingError::ZeroRepetitions => InventoryError::InvalidCraftingRepetitions(0),
+        _ => InventoryError::CraftingTransactionMismatch("recipe output scaling failed"),
     }
-    let address = Inventory::verify_slot(state, request_id, info)?;
-    let current =
-        state
-            .slots
-            .get(address)
-            .stack()
-            .cloned()
-            .ok_or(InventoryError::InsufficientItems {
-                available: 0,
-                requested: count,
-            })?;
-    if current.count() < count {
-        return Err(InventoryError::InsufficientItems {
-            available: current.count(),
-            requested: count,
-        });
-    }
-    let removed = current.with_count(count)?;
-    let remaining = if current.count() == count {
-        None
-    } else {
-        Some(current.with_count(current.count() - count)?)
-    };
-    state.set_slot(address, remaining, Some(request_id))?;
-    touches.touch(info.container.container_id, info.slot_id, address);
-    Ok(removed)
 }
 
-fn add_to_slot(
-    state: &mut InventoryState,
-    limits: &StackLimits,
-    request_id: i32,
-    info: &ItemStackRequestSlotInfo,
-    added: &ItemStack,
-    count: u8,
-    touches: &mut TouchTracker,
-) -> Result<()> {
-    if count == 0 {
-        return Err(InventoryError::ZeroCount);
+fn created_output_source(info: &ItemStackRequestSlotInfo) -> Result<bool> {
+    if info.container.container_id != ContainerUiId::CREATED_OUTPUT {
+        return Ok(false);
     }
-    let address = Inventory::verify_slot(state, request_id, info)?;
-    let existing = state.slots.get(address).stack();
-    let combined = match existing {
-        None => {
-            let max = limits.max_stack_size(added.item_id());
-            if count > max {
-                return Err(InventoryError::StackLimitExceeded {
-                    max,
-                    requested: u16::from(count),
+    if info.container.dynamic_id.is_some() {
+        return Err(InventoryError::UnsupportedContainer {
+            container_id: ContainerUiId::CREATED_OUTPUT,
+        });
+    }
+    if info.slot_id != CREATED_OUTPUT_UI_SLOT {
+        return Err(InventoryError::InvalidSlot {
+            container_id: ContainerUiId::CREATED_OUTPUT,
+            slot_id: info.slot_id,
+        });
+    }
+    Ok(true)
+}
+
+#[derive(Debug, Clone)]
+struct PendingCreatedItem {
+    stack: ItemStack,
+    taken: u16,
+    creative: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CraftingSession {
+    repetitions: u8,
+    ingredients: Vec<Ingredient>,
+    expected_outputs: Vec<ItemStack>,
+    consumed_inputs: Vec<ItemStack>,
+    taken_outputs: Vec<ItemStack>,
+}
+
+#[derive(Debug, Default)]
+struct RequestSession {
+    crafting: Option<CraftingSession>,
+    created_item: Option<PendingCreatedItem>,
+}
+
+struct RequestContext<'a> {
+    state: InventoryState,
+    limits: &'a StackLimits,
+    recipes: &'a RecipeBook,
+    creative_catalog: &'a CreativeCatalog,
+    creative_mode: bool,
+    request_id: i32,
+    touches: TouchTracker,
+    events: Vec<InventoryEvent>,
+    session: RequestSession,
+}
+
+impl RequestContext<'_> {
+    fn settle_created_item(&mut self) -> Result<()> {
+        let Some(pending) = self.session.created_item.take() else {
+            return Ok(());
+        };
+        if pending.creative {
+            if pending.taken == 0 {
+                return Err(InventoryError::CreatedItemRemaining {
+                    remaining: pending.stack.count(),
                 });
             }
-            added.with_count(count)?
+            return Ok(());
         }
-        Some(current) => {
-            if !current.same_item(added) {
-                return Err(InventoryError::CannotStack {
-                    destination_item_id: current.item_id(),
-                    incoming_item_id: added.item_id(),
-                });
-            }
-            let total = u16::from(current.count()) + u16::from(count);
-            let max = limits.max_stack_size(current.item_id());
-            if total > u16::from(max) {
-                return Err(InventoryError::StackLimitExceeded {
-                    max,
-                    requested: total,
-                });
-            }
-            current.with_count(total as u8)?
+        let expected = u16::from(pending.stack.count());
+        if pending.taken < expected {
+            return Err(InventoryError::CreatedItemRemaining {
+                remaining: (expected - pending.taken) as u8,
+            });
         }
-    };
-    state.set_slot(address, Some(combined), Some(request_id))?;
-    touches.touch(info.container.container_id, info.slot_id, address);
+        Ok(())
+    }
+
+    fn set_next_created_item(&mut self, item: Option<(ItemStack, bool)>) -> Result<()> {
+        self.settle_created_item()?;
+        self.session.created_item = item.map(|(stack, creative)| PendingCreatedItem {
+            stack,
+            taken: 0,
+            creative,
+        });
+        Ok(())
+    }
+
+    fn take_created_item(&mut self, count: u8, count_as_output: bool) -> Result<ItemStack> {
+        if count == 0 {
+            return Err(InventoryError::ZeroCount);
+        }
+        let (taken_stack, creative, complete) = {
+            let Some(pending) = self.session.created_item.as_mut() else {
+                return Err(InventoryError::NoCreatedItem);
+            };
+            let expected = u16::from(pending.stack.count());
+            if !pending.creative {
+                let available = expected.saturating_sub(pending.taken);
+                if u16::from(count) > available {
+                    return Err(InventoryError::CreatedItemCountExceeded {
+                        available: available as u8,
+                        requested: count,
+                    });
+                }
+            }
+            let taken_stack = pending.stack.with_count(count)?;
+            let creative = pending.creative;
+            pending.taken = pending.taken.saturating_add(u16::from(count));
+            let complete = !creative && pending.taken == expected;
+            (taken_stack, creative, complete)
+        };
+        if complete {
+            self.session.created_item = None;
+        }
+        if !creative && count_as_output {
+            let Some(crafting) = self.session.crafting.as_mut() else {
+                return Err(InventoryError::NoActiveCrafting);
+            };
+            crafting.taken_outputs.push(taken_stack.clone());
+        }
+        Ok(taken_stack)
+    }
+
+    fn begin_crafting(&mut self, recipe_id: u32, repetitions: u8) -> Result<()> {
+        if self.session.crafting.is_some() {
+            return Err(InventoryError::CraftingAlreadyActive);
+        }
+        if repetitions == 0 {
+            return Err(InventoryError::InvalidCraftingRepetitions(repetitions));
+        }
+        let recipe = self
+            .recipes
+            .recipe(recipe_id)
+            .ok_or(InventoryError::UnknownRecipe(recipe_id))?;
+        let expected_outputs = recipe
+            .outputs_for(u16::from(repetitions))
+            .map_err(map_crafting_error)?;
+        let ingredients = recipe.ingredient_list();
+        if ingredients.is_empty() {
+            return Err(InventoryError::CraftingTransactionMismatch(
+                "recipe has no ingredients",
+            ));
+        }
+        let single_output = if expected_outputs.len() == 1 {
+            Some(expected_outputs[0].clone())
+        } else {
+            None
+        };
+        self.session.crafting = Some(CraftingSession {
+            repetitions,
+            ingredients,
+            expected_outputs,
+            consumed_inputs: Vec::new(),
+            taken_outputs: Vec::new(),
+        });
+        if let Some(output) = single_output {
+            self.set_next_created_item(Some((output, false)))?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.settle_created_item()?;
+        let Some(crafting) = self.session.crafting.take() else {
+            return Ok(());
+        };
+        match_consumed_ingredients(
+            &crafting.consumed_inputs,
+            &crafting.ingredients,
+            crafting.repetitions,
+        )?;
+        if !stack_totals_match(&crafting.expected_outputs, &crafting.taken_outputs) {
+            return Err(InventoryError::CraftingTransactionMismatch(
+                "crafted outputs do not match recipe results",
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove_from_slot(
+        &mut self,
+        info: &ItemStackRequestSlotInfo,
+        count: u8,
+        count_as_output: bool,
+    ) -> Result<ItemStack> {
+        if count == 0 {
+            return Err(InventoryError::ZeroCount);
+        }
+        if created_output_source(info)? {
+            return self.take_created_item(count, count_as_output);
+        }
+        let address = Inventory::verify_slot(&self.state, self.request_id, info)?;
+        let current = self.state.slots.get(address).stack().cloned().ok_or(
+            InventoryError::InsufficientItems {
+                available: 0,
+                requested: count,
+            },
+        )?;
+        if current.count() < count {
+            return Err(InventoryError::InsufficientItems {
+                available: current.count(),
+                requested: count,
+            });
+        }
+        let removed = current.with_count(count)?;
+        let remaining = if current.count() == count {
+            None
+        } else {
+            Some(current.with_count(current.count() - count)?)
+        };
+        self.state
+            .set_slot(address, remaining, Some(self.request_id))?;
+        self.touches
+            .touch(info.container.container_id, info.slot_id, address);
+        Ok(removed)
+    }
+
+    fn add_to_slot(
+        &mut self,
+        info: &ItemStackRequestSlotInfo,
+        added: &ItemStack,
+        count: u8,
+    ) -> Result<()> {
+        if count == 0 {
+            return Err(InventoryError::ZeroCount);
+        }
+        let address = Inventory::verify_slot(&self.state, self.request_id, info)?;
+        let existing = self.state.slots.get(address).stack().cloned();
+        let combined = match existing.as_ref() {
+            None => {
+                let max = self.limits.max_stack_size(added.item_id());
+                if count > max {
+                    return Err(InventoryError::StackLimitExceeded {
+                        max,
+                        requested: u16::from(count),
+                    });
+                }
+                added.with_count(count)?
+            }
+            Some(current) => {
+                if !current.same_item(added) {
+                    return Err(InventoryError::CannotStack {
+                        destination_item_id: current.item_id(),
+                        incoming_item_id: added.item_id(),
+                    });
+                }
+                let total = u16::from(current.count()) + u16::from(count);
+                let max = self.limits.max_stack_size(current.item_id());
+                if total > u16::from(max) {
+                    return Err(InventoryError::StackLimitExceeded {
+                        max,
+                        requested: total,
+                    });
+                }
+                current.with_count(total as u8)?
+            }
+        };
+        self.state
+            .set_slot(address, Some(combined), Some(self.request_id))?;
+        self.touches
+            .touch(info.container.container_id, info.slot_id, address);
+        Ok(())
+    }
+
+    fn process_action(&mut self, action: &ItemStackRequestAction) -> Result<()> {
+        match action {
+            ItemStackRequestAction::Take {
+                count,
+                source,
+                destination,
+            }
+            | ItemStackRequestAction::Place {
+                count,
+                source,
+                destination,
+            } => {
+                let removed = self.remove_from_slot(source, *count, true)?;
+                self.add_to_slot(destination, &removed, *count)
+            }
+            ItemStackRequestAction::Swap { slot1, slot2 } => {
+                let addr1 = Inventory::verify_slot(&self.state, self.request_id, slot1)?;
+                let addr2 = Inventory::verify_slot(&self.state, self.request_id, slot2)?;
+                let stack1 = self.state.slots.get(addr1).stack().cloned();
+                let stack2 = self.state.slots.get(addr2).stack().cloned();
+                self.state.set_slot(addr1, stack2, Some(self.request_id))?;
+                self.state.set_slot(addr2, stack1, Some(self.request_id))?;
+                self.touches
+                    .touch(slot1.container.container_id, slot1.slot_id, addr1);
+                self.touches
+                    .touch(slot2.container.container_id, slot2.slot_id, addr2);
+                Ok(())
+            }
+            ItemStackRequestAction::Drop {
+                count,
+                source,
+                randomly,
+            } => {
+                let removed = self.remove_from_slot(source, *count, true)?;
+                let max = self.limits.max_stack_size(removed.item_id());
+                if removed.count() > max {
+                    return Err(InventoryError::StackLimitExceeded {
+                        max,
+                        requested: u16::from(removed.count()),
+                    });
+                }
+                self.events.push(InventoryEvent::Dropped {
+                    stack: removed,
+                    randomly: *randomly,
+                });
+                Ok(())
+            }
+            ItemStackRequestAction::Destroy { count, source } => {
+                let removed = self.remove_from_slot(source, *count, true)?;
+                if !self.creative_mode {
+                    return Err(InventoryError::CreativeModeRequired);
+                }
+                self.events
+                    .push(InventoryEvent::Destroyed { stack: removed });
+                Ok(())
+            }
+            ItemStackRequestAction::CraftingConsumeInput { count, source } => {
+                if self.session.crafting.is_none() {
+                    return Err(InventoryError::NoActiveCrafting);
+                }
+                let virtual_source = created_output_source(source)?;
+                let removed = self.remove_from_slot(source, *count, false)?;
+                if !virtual_source {
+                    let Some(crafting) = self.session.crafting.as_mut() else {
+                        return Err(InventoryError::NoActiveCrafting);
+                    };
+                    crafting.consumed_inputs.push(removed);
+                }
+                Ok(())
+            }
+            ItemStackRequestAction::CraftingCreateSpecificResult { result_index } => {
+                let output = {
+                    let Some(crafting) = self.session.crafting.as_ref() else {
+                        return Err(InventoryError::NoActiveCrafting);
+                    };
+                    crafting
+                        .expected_outputs
+                        .get(usize::from(*result_index))
+                        .cloned()
+                        .ok_or(InventoryError::InvalidCraftingResultIndex(*result_index))?
+                };
+                self.set_next_created_item(Some((output, false)))
+            }
+            ItemStackRequestAction::CraftRecipe {
+                recipe_id,
+                repetitions,
+            } => self.begin_crafting(*recipe_id, *repetitions),
+            ItemStackRequestAction::CraftRecipeAuto {
+                recipe_id,
+                repetitions,
+                ..
+            } => self.begin_crafting(*recipe_id, *repetitions),
+            ItemStackRequestAction::CreativeCreate {
+                creative_item_id, ..
+            } => {
+                let stack = self
+                    .creative_catalog
+                    .get(*creative_item_id)
+                    .cloned()
+                    .ok_or(InventoryError::UnknownCreativeItem(*creative_item_id))?;
+                if !self.creative_mode {
+                    return Err(InventoryError::CreativeModeRequired);
+                }
+                self.set_next_created_item(Some((stack, true)))
+            }
+            ItemStackRequestAction::DeprecatedCraftingResults { .. } => Ok(()),
+            other => Err(InventoryError::UnsupportedAction {
+                action_type: other.type_id(),
+            }),
+        }
+    }
+}
+
+struct PackedInput {
+    stack: ItemStack,
+    count: u32,
+}
+
+fn match_consumed_ingredients(
+    consumed: &[ItemStack],
+    ingredients: &[Ingredient],
+    repetitions: u8,
+) -> Result<()> {
+    if ingredients.is_empty() {
+        return Err(InventoryError::CraftingTransactionMismatch(
+            "recipe has no ingredients",
+        ));
+    }
+    if consumed.is_empty() {
+        return Err(InventoryError::CraftingTransactionMismatch(
+            "no crafting inputs consumed",
+        ));
+    }
+    let mut packed: Vec<PackedInput> = Vec::new();
+    for stack in consumed {
+        if let Some(existing) = packed
+            .iter_mut()
+            .find(|existing| existing.stack.same_item(stack))
+        {
+            existing.count += u32::from(stack.count());
+        } else {
+            packed.push(PackedInput {
+                stack: stack.clone(),
+                count: u32::from(stack.count()),
+            });
+        }
+    }
+    let mut accepted: Vec<Vec<usize>> = Vec::with_capacity(ingredients.len());
+    let mut matched = vec![false; packed.len()];
+    for ingredient in ingredients {
+        let mut indices = Vec::new();
+        for (index, item) in packed.iter().enumerate() {
+            if ingredient.accepts(&item.stack) {
+                matched[index] = true;
+                indices.push(index);
+            }
+        }
+        if indices.is_empty() {
+            return Err(InventoryError::CraftingTransactionMismatch(
+                "no consumed item satisfies recipe ingredient",
+            ));
+        }
+        accepted.push(indices);
+    }
+    if matched.iter().any(|used| !used) {
+        return Err(InventoryError::CraftingTransactionMismatch(
+            "consumed item is not accepted by any recipe ingredient",
+        ));
+    }
+    let mut order: Vec<usize> = (0..ingredients.len()).collect();
+    order.sort_by_key(|&index| accepted[index].len());
+    for index in order {
+        let mut needed = u32::from(repetitions);
+        for &item_index in &accepted[index] {
+            if needed == 0 {
+                break;
+            }
+            let taken = needed.min(packed[item_index].count);
+            packed[item_index].count -= taken;
+            needed -= taken;
+        }
+        if needed > 0 {
+            return Err(InventoryError::CraftingTransactionMismatch(
+                "not enough consumed items for recipe ingredient",
+            ));
+        }
+    }
+    if packed.iter().any(|item| item.count > 0) {
+        return Err(InventoryError::CraftingTransactionMismatch(
+            "not all consumed items were used by recipe",
+        ));
+    }
     Ok(())
 }
 
-fn process_action(
-    state: &mut InventoryState,
-    limits: &StackLimits,
-    request_id: i32,
-    action: &ItemStackRequestAction,
-    touches: &mut TouchTracker,
-    events: &mut Vec<InventoryEvent>,
-) -> Result<()> {
-    match action {
-        ItemStackRequestAction::Take {
-            count,
-            source,
-            destination,
+fn grouped_stack_totals(stacks: &[ItemStack]) -> Vec<(&ItemStack, u32)> {
+    let mut groups: Vec<(&ItemStack, u32)> = Vec::new();
+    for stack in stacks {
+        if let Some((_, total)) = groups
+            .iter_mut()
+            .find(|(sample, _)| sample.same_item(stack))
+        {
+            *total += u32::from(stack.count());
+        } else {
+            groups.push((stack, u32::from(stack.count())));
         }
-        | ItemStackRequestAction::Place {
-            count,
-            source,
-            destination,
-        } => {
-            let removed = remove_from_slot(state, request_id, source, *count, touches)?;
-            add_to_slot(
-                state,
-                limits,
-                request_id,
-                destination,
-                &removed,
-                *count,
-                touches,
-            )
-        }
-        ItemStackRequestAction::Swap { slot1, slot2 } => {
-            let addr1 = Inventory::verify_slot(state, request_id, slot1)?;
-            let addr2 = Inventory::verify_slot(state, request_id, slot2)?;
-            let stack1 = state.slots.get(addr1).stack().cloned();
-            let stack2 = state.slots.get(addr2).stack().cloned();
-            state.set_slot(addr1, stack2, Some(request_id))?;
-            state.set_slot(addr2, stack1, Some(request_id))?;
-            touches.touch(slot1.container.container_id, slot1.slot_id, addr1);
-            touches.touch(slot2.container.container_id, slot2.slot_id, addr2);
-            Ok(())
-        }
-        ItemStackRequestAction::Drop {
-            count,
-            source,
-            randomly,
-        } => {
-            let removed = remove_from_slot(state, request_id, source, *count, touches)?;
-            events.push(InventoryEvent::Dropped {
-                stack: removed,
-                randomly: *randomly,
-            });
-            Ok(())
-        }
-        ItemStackRequestAction::Destroy { count, source } => {
-            let removed = remove_from_slot(state, request_id, source, *count, touches)?;
-            events.push(InventoryEvent::Destroyed { stack: removed });
-            Ok(())
-        }
-        other => Err(InventoryError::UnsupportedAction {
-            action_type: other.type_id(),
-        }),
     }
+    groups
+}
+
+fn stack_totals_match(expected: &[ItemStack], actual: &[ItemStack]) -> bool {
+    let expected_groups = grouped_stack_totals(expected);
+    let actual_groups = grouped_stack_totals(actual);
+    expected_groups.len() == actual_groups.len()
+        && expected_groups
+            .iter()
+            .all(|(expected_stack, expected_total)| {
+                actual_groups.iter().any(|(actual_stack, actual_total)| {
+                    expected_stack.same_item(actual_stack) && expected_total == actual_total
+                })
+            })
 }
 
 #[cfg(test)]
@@ -1440,6 +1924,7 @@ mod tests {
     #[test]
     fn drop_destroy_events_commit_atomically() {
         let mut inventory = inventory_with_slot(ContainerKind::Inventory, 0, stack(5, 10));
+        inventory.set_creative_mode(true);
         let id = inventory
             .slot(ContainerKind::Inventory, 0)
             .unwrap()
@@ -1668,15 +2153,15 @@ mod tests {
                     source: info(ContainerUiId::INVENTORY, 0, id),
                     destination: info(ContainerUiId::INVENTORY, 1, 0),
                 },
-                ItemStackRequestAction::CraftRecipe {
-                    recipe_id: 1,
-                    repetitions: 1,
+                ItemStackRequestAction::BeaconPayment {
+                    primary_effect_id: 1,
+                    secondary_effect_id: 2,
                 },
             ],
         );
         assert_eq!(
             inventory.execute_request(&unsupported),
-            Err(InventoryError::UnsupportedAction { action_type: 12 })
+            Err(InventoryError::UnsupportedAction { action_type: 10 })
         );
         assert_eq!(
             inventory
@@ -1773,6 +2258,7 @@ mod tests {
     #[test]
     fn response_groups_dedup_slots_and_roundtrips_over_protocol() {
         let mut inventory = Inventory::default();
+        inventory.set_creative_mode(true);
         inventory
             .set_stack(ContainerKind::Inventory, 0, Some(stack(5, 10)))
             .unwrap();
@@ -1887,5 +2373,765 @@ mod tests {
             .unwrap()
             .stack_id();
         assert_ne!(first_id, second_id);
+    }
+    fn shaped_grid_recipe(
+        ingredient_id: u32,
+        output: ItemStack,
+    ) -> crate::crafting::CraftingRecipe {
+        crate::crafting::CraftingRecipe::Shaped {
+            width: 1,
+            height: 1,
+            pattern: vec![vec![Some(Ingredient::Exact {
+                item_id: ingredient_id,
+                meta: 0,
+            })]],
+            outputs: vec![output],
+            block: "crafting_table".to_owned(),
+            priority: 50,
+            symmetric: true,
+        }
+    }
+
+    fn created_output_info(stack_id: i32) -> ItemStackRequestSlotInfo {
+        info(
+            ContainerUiId::CREATED_OUTPUT,
+            CREATED_OUTPUT_UI_SLOT,
+            stack_id,
+        )
+    }
+
+    #[test]
+    fn noncreative_destroy_is_rejected_and_creative_destroy_emits_event() {
+        let mut inventory = inventory_with_slot(ContainerKind::Inventory, 0, stack(5, 5));
+        let id = inventory
+            .slot(ContainerKind::Inventory, 0)
+            .unwrap()
+            .stack_id();
+        let destroy = request(
+            -1,
+            vec![ItemStackRequestAction::Destroy {
+                count: 1,
+                source: info(ContainerUiId::INVENTORY, 0, id),
+            }],
+        );
+        assert_eq!(
+            inventory.execute_request(&destroy),
+            Err(InventoryError::CreativeModeRequired)
+        );
+        let slot = inventory.slot(ContainerKind::Inventory, 0).unwrap();
+        assert_eq!(slot.stack().unwrap().count(), 5);
+        assert_eq!(slot.stack_id(), id);
+
+        inventory.set_creative_mode(true);
+        assert!(inventory.creative_mode());
+        let outcome = inventory.execute_request(&destroy).unwrap();
+        assert_eq!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .count(),
+            4
+        );
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [InventoryEvent::Destroyed { stack }] if stack.item_id() == 5 && stack.count() == 1
+        ));
+    }
+
+    #[test]
+    fn creative_create_uses_virtual_output_and_respects_gating() {
+        let content = bol_protocol::CreativeContent {
+            entries: vec![
+                bol_protocol::CreativeContentEntry {
+                    entry_id: 7,
+                    item: bol_protocol::ItemStack {
+                        id: 5,
+                        count: 16,
+                        meta: 2,
+                        block_runtime_id: 0,
+                        raw_extra_data: vec![0xAA, 0xBB],
+                    },
+                },
+                bol_protocol::CreativeContentEntry {
+                    entry_id: 8,
+                    item: bol_protocol::ItemStack {
+                        id: 6,
+                        count: 1,
+                        meta: 0,
+                        block_runtime_id: 0,
+                        raw_extra_data: Vec::new(),
+                    },
+                },
+            ],
+        };
+        let catalog = CreativeCatalog::from_content(&content, &StackLimits::default()).unwrap();
+        let mut inventory = Inventory::default();
+        inventory.set_creative_catalog(catalog);
+        assert_eq!(inventory.creative_catalog().len(), 2);
+        assert_eq!(inventory.creative_catalog().get(7).unwrap().item_id(), 5);
+
+        let create = request(
+            -1,
+            vec![
+                ItemStackRequestAction::CreativeCreate {
+                    creative_item_id: 7,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::Take {
+                    count: 4,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&create),
+            Err(InventoryError::CreativeModeRequired)
+        );
+        assert!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        inventory.set_creative_mode(true);
+        let unknown = request(
+            -3,
+            vec![ItemStackRequestAction::CreativeCreate {
+                creative_item_id: 99,
+                repetitions: 1,
+            }],
+        );
+        assert_eq!(
+            inventory.execute_request(&unknown),
+            Err(InventoryError::UnknownCreativeItem(99))
+        );
+
+        let untaken = request(
+            -5,
+            vec![ItemStackRequestAction::CreativeCreate {
+                creative_item_id: 7,
+                repetitions: 1,
+            }],
+        );
+        assert_eq!(
+            inventory.execute_request(&untaken),
+            Err(InventoryError::CreatedItemRemaining { remaining: 16 })
+        );
+
+        let replaced = request(
+            -7,
+            vec![
+                ItemStackRequestAction::CreativeCreate {
+                    creative_item_id: 7,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::CreativeCreate {
+                    creative_item_id: 8,
+                    repetitions: 1,
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&replaced),
+            Err(InventoryError::CreatedItemRemaining { remaining: 16 })
+        );
+
+        let bad_slot = request(
+            -9,
+            vec![
+                ItemStackRequestAction::CreativeCreate {
+                    creative_item_id: 7,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::Take {
+                    count: 1,
+                    source: info(ContainerUiId::CREATED_OUTPUT, 49, 0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&bad_slot),
+            Err(InventoryError::InvalidSlot {
+                container_id: ContainerUiId::CREATED_OUTPUT,
+                slot_id: 49,
+            })
+        );
+
+        let dynamic = request(
+            -11,
+            vec![
+                ItemStackRequestAction::CreativeCreate {
+                    creative_item_id: 7,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::Take {
+                    count: 1,
+                    source: ItemStackRequestSlotInfo {
+                        container: FullContainerName::with_dynamic(
+                            ContainerUiId::CREATED_OUTPUT,
+                            Some(1),
+                        ),
+                        slot_id: CREATED_OUTPUT_UI_SLOT,
+                        stack_id: 0,
+                    },
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&dynamic),
+            Err(InventoryError::UnsupportedContainer {
+                container_id: ContainerUiId::CREATED_OUTPUT,
+            })
+        );
+
+        let happy = request(
+            -13,
+            vec![
+                ItemStackRequestAction::CreativeCreate {
+                    creative_item_id: 7,
+                    repetitions: 99,
+                },
+                ItemStackRequestAction::Take {
+                    count: 4,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+                ItemStackRequestAction::Take {
+                    count: 2,
+                    source: created_output_info(12345),
+                    destination: info(ContainerUiId::INVENTORY, 1, 0),
+                },
+            ],
+        );
+        let outcome = inventory.execute_request(&happy).unwrap();
+        assert_eq!(outcome.response.result, ITEM_STACK_RESPONSE_OK);
+        assert!(outcome.events.is_empty());
+        let slot0 = inventory.slot(ContainerKind::Inventory, 0).unwrap();
+        let slot1 = inventory.slot(ContainerKind::Inventory, 1).unwrap();
+        assert_eq!(slot0.stack().unwrap().count(), 4);
+        assert_eq!(slot0.stack().unwrap().meta(), 2);
+        assert_eq!(slot0.stack().unwrap().extra_data(), &[0xAA, 0xBB]);
+        assert_eq!(slot1.stack().unwrap().count(), 2);
+        assert_eq!(outcome.response.containers.len(), 1);
+        assert_eq!(
+            outcome.response.containers[0].container.container_id,
+            ContainerUiId::INVENTORY
+        );
+        assert_eq!(outcome.response.containers[0].slots.len(), 2);
+    }
+
+    #[test]
+    fn craft_recipe_request_consumes_inputs_and_takes_output() {
+        let mut book = RecipeBook::new();
+        book.register(0, shaped_grid_recipe(5, stack(9, 1)))
+            .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.set_recipes(book);
+        inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(5, 3)))
+            .unwrap();
+        assert_eq!(inventory.recipes().len(), 1);
+        let input_id = inventory
+            .slot(ContainerKind::CraftingInput, 0)
+            .unwrap()
+            .stack_id();
+        let req = request(
+            -1,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 2,
+                },
+                ItemStackRequestAction::CraftingConsumeInput {
+                    count: 2,
+                    source: info(ContainerUiId::CRAFTING_INPUT, 28, input_id),
+                },
+                ItemStackRequestAction::Take {
+                    count: 2,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        let outcome = inventory.execute_request(&req).unwrap();
+        assert_eq!(outcome.response.result, ITEM_STACK_RESPONSE_OK);
+        assert_eq!(
+            inventory
+                .slot(ContainerKind::CraftingInput, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .count(),
+            2
+        );
+        assert_eq!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .item_id(),
+            9
+        );
+        let container_ids: Vec<ContainerUiId> = outcome
+            .response
+            .containers
+            .iter()
+            .map(|container| container.container.container_id)
+            .collect();
+        assert_eq!(
+            container_ids,
+            vec![ContainerUiId::CRAFTING_INPUT, ContainerUiId::INVENTORY]
+        );
+        assert!(outcome.events.is_empty());
+
+        let mut auto_inventory = Inventory::default();
+        let mut auto_book = RecipeBook::new();
+        auto_book
+            .register(4, shaped_grid_recipe(5, stack(9, 1)))
+            .unwrap();
+        auto_inventory.set_recipes(auto_book);
+        auto_inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(5, 1)))
+            .unwrap();
+        let auto_input_id = auto_inventory
+            .slot(ContainerKind::CraftingInput, 0)
+            .unwrap()
+            .stack_id();
+        let auto_req = request(
+            -3,
+            vec![
+                ItemStackRequestAction::CraftRecipeAuto {
+                    recipe_id: 4,
+                    repetitions: 1,
+                    repetitions2: 99,
+                    ingredients: Vec::new(),
+                },
+                ItemStackRequestAction::CraftingConsumeInput {
+                    count: 1,
+                    source: info(ContainerUiId::CRAFTING_INPUT, 28, auto_input_id),
+                },
+                ItemStackRequestAction::Take {
+                    count: 1,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        auto_inventory.execute_request(&auto_req).unwrap();
+        assert!(
+            auto_inventory
+                .slot(ContainerKind::CraftingInput, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            auto_inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn crafting_multi_output_uses_specific_result_and_scales_repetitions() {
+        let mut book = RecipeBook::new();
+        book.register(
+            7,
+            crate::crafting::CraftingRecipe::Shaped {
+                width: 1,
+                height: 1,
+                pattern: vec![vec![Some(Ingredient::Exact {
+                    item_id: 5,
+                    meta: 0,
+                })]],
+                outputs: vec![stack(9, 1), stack(10, 1)],
+                block: "crafting_table".to_owned(),
+                priority: 50,
+                symmetric: true,
+            },
+        )
+        .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.set_recipes(book);
+        inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(5, 4)))
+            .unwrap();
+        let input_id = inventory
+            .slot(ContainerKind::CraftingInput, 0)
+            .unwrap()
+            .stack_id();
+        let req = request(
+            -1,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 7,
+                    repetitions: 2,
+                },
+                ItemStackRequestAction::CraftingConsumeInput {
+                    count: 2,
+                    source: info(ContainerUiId::CRAFTING_INPUT, 28, input_id),
+                },
+                ItemStackRequestAction::CraftingCreateSpecificResult { result_index: 0 },
+                ItemStackRequestAction::Take {
+                    count: 2,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+                ItemStackRequestAction::CraftingCreateSpecificResult { result_index: 1 },
+                ItemStackRequestAction::Take {
+                    count: 2,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 1, 0),
+                },
+            ],
+        );
+        let outcome = inventory.execute_request(&req).unwrap();
+        assert_eq!(
+            inventory
+                .slot(ContainerKind::CraftingInput, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .count(),
+            2
+        );
+        let out0 = inventory.slot(ContainerKind::Inventory, 0).unwrap();
+        let out1 = inventory.slot(ContainerKind::Inventory, 1).unwrap();
+        assert_eq!(out0.stack().unwrap().item_id(), 9);
+        assert_eq!(out0.stack().unwrap().count(), 2);
+        assert_eq!(out1.stack().unwrap().item_id(), 10);
+        assert_eq!(out1.stack().unwrap().count(), 2);
+        assert_eq!(outcome.response.containers.len(), 2);
+        assert_eq!(
+            outcome.response.containers[0].container.container_id,
+            ContainerUiId::CRAFTING_INPUT
+        );
+        assert_eq!(
+            outcome.response.containers[1].container.container_id,
+            ContainerUiId::INVENTORY
+        );
+        assert_eq!(outcome.response.containers[1].slots.len(), 2);
+    }
+
+    #[test]
+    fn crafting_action_precondition_errors_roll_back() {
+        let mut book = RecipeBook::new();
+        book.register(0, shaped_grid_recipe(5, stack(9, 1)))
+            .unwrap();
+        book.register(1, shaped_grid_recipe(5, stack(9, 64)))
+            .unwrap();
+        book.register(
+            2,
+            crate::crafting::CraftingRecipe::Shaped {
+                width: 1,
+                height: 1,
+                pattern: vec![vec![Some(Ingredient::Exact {
+                    item_id: 5,
+                    meta: 0,
+                })]],
+                outputs: vec![stack(9, 1), stack(10, 1)],
+                block: "crafting_table".to_owned(),
+                priority: 50,
+                symmetric: true,
+            },
+        )
+        .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.set_recipes(book);
+        inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(5, 3)))
+            .unwrap();
+        let input_id = inventory
+            .slot(ContainerKind::CraftingInput, 0)
+            .unwrap()
+            .stack_id();
+        let source = info(ContainerUiId::CRAFTING_INPUT, 28, input_id);
+
+        assert_eq!(
+            inventory.execute_request(&request(
+                -1,
+                vec![ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 0,
+                }],
+            )),
+            Err(InventoryError::InvalidCraftingRepetitions(0))
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -3,
+                vec![ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 99,
+                    repetitions: 1,
+                }],
+            )),
+            Err(InventoryError::UnknownRecipe(99))
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -5,
+                vec![ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 1,
+                    repetitions: 4,
+                }],
+            )),
+            Err(InventoryError::CraftingOutputOverflow {
+                base_count: 64,
+                repetitions: 4,
+            })
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -7,
+                vec![
+                    ItemStackRequestAction::CraftRecipe {
+                        recipe_id: 0,
+                        repetitions: 1,
+                    },
+                    ItemStackRequestAction::CraftRecipe {
+                        recipe_id: 2,
+                        repetitions: 1,
+                    },
+                ],
+            )),
+            Err(InventoryError::CraftingAlreadyActive)
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -9,
+                vec![ItemStackRequestAction::CraftingConsumeInput { count: 1, source }],
+            )),
+            Err(InventoryError::NoActiveCrafting)
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -11,
+                vec![ItemStackRequestAction::CraftingCreateSpecificResult { result_index: 0 }],
+            )),
+            Err(InventoryError::NoActiveCrafting)
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -13,
+                vec![
+                    ItemStackRequestAction::CraftRecipe {
+                        recipe_id: 2,
+                        repetitions: 1,
+                    },
+                    ItemStackRequestAction::CraftingCreateSpecificResult { result_index: 2 },
+                ],
+            )),
+            Err(InventoryError::InvalidCraftingResultIndex(2))
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -15,
+                vec![ItemStackRequestAction::Take {
+                    count: 1,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                }],
+            )),
+            Err(InventoryError::NoCreatedItem)
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -17,
+                vec![
+                    ItemStackRequestAction::CraftRecipe {
+                        recipe_id: 0,
+                        repetitions: 2,
+                    },
+                    ItemStackRequestAction::CraftingConsumeInput { count: 2, source },
+                    ItemStackRequestAction::Take {
+                        count: 3,
+                        source: created_output_info(0),
+                        destination: info(ContainerUiId::INVENTORY, 0, 0),
+                    },
+                ],
+            )),
+            Err(InventoryError::CreatedItemCountExceeded {
+                available: 2,
+                requested: 3,
+            })
+        );
+
+        let slot = inventory.slot(ContainerKind::CraftingInput, 0).unwrap();
+        assert_eq!(slot.stack().unwrap().count(), 3);
+        assert_eq!(slot.stack_id(), input_id);
+        assert!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn crafting_transaction_mismatches_are_atomic() {
+        let mut book = RecipeBook::new();
+        book.register(0, shaped_grid_recipe(5, stack(9, 1)))
+            .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.set_recipes(book);
+        inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(5, 3)))
+            .unwrap();
+        let input_id = inventory
+            .slot(ContainerKind::CraftingInput, 0)
+            .unwrap()
+            .stack_id();
+        let source = info(ContainerUiId::CRAFTING_INPUT, 28, input_id);
+
+        let missing_output = request(
+            -1,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::CraftingConsumeInput { count: 1, source },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&missing_output),
+            Err(InventoryError::CreatedItemRemaining { remaining: 1 })
+        );
+
+        let missing_inputs = request(
+            -3,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::Take {
+                    count: 1,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&missing_inputs),
+            Err(InventoryError::CraftingTransactionMismatch(
+                "no crafting inputs consumed"
+            ))
+        );
+
+        let excess_input = request(
+            -5,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::CraftingConsumeInput { count: 2, source },
+                ItemStackRequestAction::Take {
+                    count: 1,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&excess_input),
+            Err(InventoryError::CraftingTransactionMismatch(
+                "not all consumed items were used by recipe"
+            ))
+        );
+
+        let short_inputs = request(
+            -7,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 2,
+                },
+                ItemStackRequestAction::CraftingConsumeInput { count: 1, source },
+                ItemStackRequestAction::Take {
+                    count: 2,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&short_inputs),
+            Err(InventoryError::CraftingTransactionMismatch(
+                "not enough consumed items for recipe ingredient"
+            ))
+        );
+
+        let slot = inventory.slot(ContainerKind::CraftingInput, 0).unwrap();
+        assert_eq!(slot.stack().unwrap().count(), 3);
+        assert_eq!(slot.stack_id(), input_id);
+        assert!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Wrong item consumed for the recipe's ingredient.
+        inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(6, 1)))
+            .unwrap();
+        let wrong_id = inventory
+            .slot(ContainerKind::CraftingInput, 0)
+            .unwrap()
+            .stack_id();
+        let wrong_input = request(
+            -9,
+            vec![
+                ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 0,
+                    repetitions: 1,
+                },
+                ItemStackRequestAction::CraftingConsumeInput {
+                    count: 1,
+                    source: info(ContainerUiId::CRAFTING_INPUT, 28, wrong_id),
+                },
+                ItemStackRequestAction::Take {
+                    count: 1,
+                    source: created_output_info(0),
+                    destination: info(ContainerUiId::INVENTORY, 0, 0),
+                },
+            ],
+        );
+        assert_eq!(
+            inventory.execute_request(&wrong_input),
+            Err(InventoryError::CraftingTransactionMismatch(
+                "no consumed item satisfies recipe ingredient"
+            ))
+        );
+        let slot = inventory.slot(ContainerKind::CraftingInput, 0).unwrap();
+        assert_eq!(slot.stack().unwrap().item_id(), 6);
+        assert_eq!(slot.stack_id(), wrong_id);
+        assert!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

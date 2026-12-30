@@ -686,7 +686,7 @@ pub struct RecipeIngredient {
 }
 
 impl RecipeIngredient {
-    fn encode(&self, w: &mut ByteWriter) -> Result<()> {
+    pub(crate) fn encode(&self, w: &mut ByteWriter) -> Result<()> {
         if self.count < 0 {
             return Err(ProtocolError::InvalidInventoryPayload(
                 "negative recipe ingredient count",
@@ -700,7 +700,7 @@ impl RecipeIngredient {
         Ok(())
     }
 
-    fn decode(r: &mut ByteReader<'_>) -> Result<Self> {
+    pub(crate) fn decode(r: &mut ByteReader<'_>) -> Result<Self> {
         let type_id = r.read_u8()?;
         let descriptor = if type_id == 0 {
             None

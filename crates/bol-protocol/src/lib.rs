@@ -4,15 +4,25 @@
 
 pub mod batch;
 pub mod compression;
+pub mod containers;
 pub mod encryption;
 pub mod input;
 pub mod inventory;
 pub mod packets;
 pub mod post_login;
+pub mod recipes;
 
 pub use batch::BatchCodec;
 pub use compression::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, compress_raw_deflate, decompress_raw_deflate,
+};
+pub use containers::{
+    BlockPosition, CONTAINER_CLOSE_ID, CONTAINER_DATA_BREWING_BREW_TIME,
+    CONTAINER_DATA_BREWING_FUEL_AMOUNT, CONTAINER_DATA_BREWING_FUEL_TOTAL,
+    CONTAINER_DATA_FURNACE_FUEL_AUX, CONTAINER_DATA_FURNACE_MAX_FUEL_TIME,
+    CONTAINER_DATA_FURNACE_REMAINING_FUEL_TIME, CONTAINER_DATA_FURNACE_SMELT_PROGRESS,
+    CONTAINER_DATA_FURNACE_STORED_XP, CONTAINER_OPEN_ID, CONTAINER_SET_DATA_ID, ContainerClose,
+    ContainerOpen, ContainerSetData,
 };
 pub use encryption::{BedrockCipher, CHECKSUM_LEN, derive_session_key};
 pub use input::{
@@ -44,6 +54,17 @@ pub use post_login::{
     ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID, SUBCHUNK_REQUEST_MODE_LIMITED,
     SUBCHUNK_REQUEST_MODE_LIMITLESS, SetLocalPlayerAsInitialized, StackResourcePack,
     TexturePackInfo,
+};
+pub use recipes::{
+    CRAFTING_DATA_ID, CREATIVE_CONTENT_ID, CraftingData, CreativeContent, CreativeContentEntry,
+    FurnaceRecipe, MAX_CRAFTING_AUX_ENTRIES, MAX_CRAFTING_RECIPES, MAX_CREATIVE_ENTRIES,
+    MAX_MATERIAL_REDUCER_OUTPUTS, MAX_RECIPE_GRID_DIM, MAX_RECIPE_OUTPUTS,
+    MAX_UNLOCKING_INGREDIENTS, MaterialReducerRecipe, MaterialReducerRecipeOutput, MultiRecipe,
+    PotionContainerChangeRecipe, PotionTypeRecipe, RECIPE_ENTRY_FURNACE, RECIPE_ENTRY_FURNACE_DATA,
+    RECIPE_ENTRY_MULTI, RECIPE_ENTRY_SHAPED, RECIPE_ENTRY_SHAPED_CHEMISTRY, RECIPE_ENTRY_SHAPELESS,
+    RECIPE_ENTRY_SHAPELESS_CHEMISTRY, RECIPE_ENTRY_SMITHING_TRANSFORM, RECIPE_ENTRY_SMITHING_TRIM,
+    RECIPE_ENTRY_USER_DATA_SHAPELESS, RecipeUnlockingRequirement, RecipeWithTypeId, ShapedRecipe,
+    ShapelessRecipe, SmithingTransformRecipe, SmithingTrimRecipe, Uuid,
 };
 
 use bol_codec::CodecError;
@@ -82,6 +103,12 @@ pub enum ProtocolError {
     InvalidInventoryPayload(&'static str),
     /// Unknown `ItemStackRequestAction` type ID.
     UnknownItemStackRequestAction(u8),
+    /// Invalid crafting recipe payload.
+    InvalidRecipePayload(&'static str),
+    /// Unknown crafting recipe entry type ID.
+    UnknownRecipeType(i32),
+    /// Invalid container packet payload.
+    InvalidContainerPayload(&'static str),
 }
 
 impl From<CodecError> for ProtocolError {
@@ -110,6 +137,9 @@ impl fmt::Display for ProtocolError {
             Self::UnknownItemStackRequestAction(id) => {
                 write!(f, "unknown ItemStackRequest action type {id}")
             }
+            Self::InvalidRecipePayload(msg) => write!(f, "invalid recipe payload: {msg}"),
+            Self::UnknownRecipeType(id) => write!(f, "unknown recipe entry type {id}"),
+            Self::InvalidContainerPayload(msg) => write!(f, "invalid container payload: {msg}"),
         }
     }
 }

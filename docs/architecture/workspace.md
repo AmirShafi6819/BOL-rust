@@ -28,7 +28,8 @@ registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 
 Planned crates not yet in the registry: `bol-audio`, `bol-ui` (future platform
 layers). `bol-game` (layer 2) hosts server-authoritative gameplay state
-(inventory/item-stack execution so far, `IMPL-035`); `bol-client` is the
+(inventory/item-stack execution, grid crafting, creative catalog, and
+container/creative recipe codecs `IMPL-035`/`IMPL-036`); `bol-client` is the
 application layer above `bol-render` (persistent main-thread winit run loop +
 camera input, `IMPL-014`).
 
