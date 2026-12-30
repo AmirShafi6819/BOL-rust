@@ -25,6 +25,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Headless server-connection mode (mission M1): real UDP RakNet +
+    // protocol-766 login, no window. Prints its own transcript and exits.
+    if let Some(server) = config.server.clone() {
+        let connect_config = bol_client::connect::ConnectConfig {
+            server,
+            username: config.username.clone(),
+            connect_seconds: config.connect_seconds,
+            chunk_radius: 8,
+        };
+        return match bol_client::connect::run_connect(&connect_config) {
+            Ok(summary) if summary.reached_playing => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(message) => {
+                eprintln!("bol-client: connect failed: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(config) {
         Ok(summary) => {
             println!(

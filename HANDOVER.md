@@ -1,52 +1,27 @@
-# HANDOVER — Wave 30: Chunk Records (`IMPL-033`)
+# HANDOVER — Wave 31: Client Network Integration (`IMPL-034`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave30-chunk-records` (from `feat/wave29-legacy-actor-list@8bdb373`; PR #52, stacked on PR #51)
-**Scope:** Complete modern chunk-column storage end-to-end: full `Data3D` biome codec, signed-Y chunk column load/store/delete over a raw record-store trait implemented by `WorldStore`, strict SubChunk validation, finalization state, and block entities. Supersedes unmerged IMPL-027 PRs #45/#47 (signed-Y fix from #45 plus our stronger strictness/actor coexistence). No new dependencies, no `unsafe`.
+**Branch / PR:** `arena/ada16544-bol-rust` (this push opens the PR onto `main` = `79d0855`)
+**Scope:** Mission M1 step one: make the network stack **reachable in the client binary** — headless `--server` connect mode over real UDP (RakNet v11 handshake + protocol-`766` login, offline-first identity), per ADR-0008. No windowed-path changes; no new external dependencies.
 
 ## 1. What was implemented
 
-- **`crates/bol-world/src/data3d.rs` (new):**
-  - `Data3D` (`[i16; 256]` heightmap + 24 `BiomeSection`s), `BiomeSection::{uniform,get}`, `Data3D::biome(x, world_y, z)` over world Y `-64..=319`.
-  - Wire format: section header `bpb << 1`; `bpb` in `{0,1,2,3,4,5,6,8,16}`; `bpb == 127` repeat-previous sentinel (clones previous, rejected first); `bpb == 0` single `i32 LE` biome id with omitted palette length/words; `bpb > 0` packed YZX `u32 LE` words + bounded `i32 LE` palette length + `i32 LE` ids; exactly 24 sections and no trailing bytes; encode validates indices/palette/bpb.
-- **`crates/bol-world/src/subchunk.rs`:**
-  - `SubChunk::decode` rejects trailing bytes; `SubChunk::encode` requires embedded Y for v9 (`MissingSubchunkY`) and rejects embedded Y on v8 (`UnexpectedSubchunkY`); palette length bounded by `1 << bpb` and volume on decode/encode.
-- **`crates/bol-world/src/chunk.rs` (new):**
-  - Constants `CHUNK_VERSION_1_18_30=40`, `CHUNK_VERSION_1_21_40=41`, `MIN_SUBCHUNK_Y=-4`, `MAX_SUBCHUNK_Y=19`, `MAX_BLOCK_ENTITIES_BYTES=16 MiB`.
-  - `ChunkFinalization` one-byte `0x36` state (`0`/`1`/`2`, absent = `Done`).
-  - `ChunkColumn { version, pos, dimension, data3d, subchunks: BTreeMap<i8, SubChunk>, finalization, block_entities }`; `section_y_for_world_y`; `set_subchunk`/`subchunk`/`remove_subchunk`; `block`/`biome`/`heightmap`.
-  - `ChunkRecordStore::{get,put,delete}_record`, `ChunkRecordError`, typed `ChunkError`.
-  - `load_chunk`: exact one-byte `0x2C`; legacy `0x76` -> `LegacyVersionRecord`; `Data2D` (`0x2D`) without `Data3D` -> `LegacyData2D`; 24-section `Data3D`; signed-Y `0x2F` records `-4..=19` (`-4 -> 0xFC`) with v9 embedded-Y match; one-byte finalization; concatenated LE NBT block entities `0x31` (16 MiB cap); `Ok(None)` only when no chunk record exists.
-  - `store_chunk`: validates/encodes everything before first write; writes `Data3D`/subchunks/block entities/finalization; deletes absent records + legacy `0x76`/`0x2D`; writes `0x2C` last.
-  - `delete_chunk`: removes all chunk-scoped tags for the column; returns whether a version/`Data2D` existed; leaves global `actorprefix`/`digp` to actor API.
-- **`crates/bol-world/src/storage.rs`:** `impl<F: Files> ChunkRecordStore for WorldStore<F>`.
-- **`crates/bol-world/src/keys.rs`:** corrected `0x36` doc to one byte.
-- **`crates/bol-world/src/lib.rs`:** module/public exports for `chunk` and `data3d`.
+- **`crates/bol-client/src/connect.rs` (new):** `ConnectConfig`/`ConnectSummary`/`run_connect` — resolve + MOTD ping (fatal on silence), bind-for-target UDP, `ClientSession` handshake (MTU ladder), `GameClientSession` login (offline chain JWT), transcript of every phase transition, hold `Playing` for `--connect-seconds`, clean disconnect, typed failure strings. Unit tests: GUID derivation, ordered phase recording.
+- **`crates/bol-client/src/main.rs`:** `--server` routes to connect mode before any winit/wgpu setup; exit 0 only when `Playing` was reached.
+- **`crates/bol-client/src/app.rs`:** `AppConfig` gains `server`/`username` (`BOLPlayer` default)/`connect_seconds` (10 default, min 1); parse arms + parse test incl. missing/empty/non-numeric rejection; USAGE gains the server block.
+- **`crates/bol-client/Cargo.toml`:** path deps `bol-raknet`, `bol-session`, `bol-auth`.
+- **`tools/layers.json`:** `bol-client` allowed deps extended with the three network crates (downward-only edges) per **`docs/architecture/adr/0008-client-network-integration.md`** (new).
+- **Docs:** registry `IMPL-034`, evidence `EV-048` (incl. the repo-is-public finding and the live-BDS block), parity `SYS-01`/`SYS-02`/`SYS-03` -> Implemented (client-reachable), `PROGRESS.md` session section.
 
-## 2. Tests
+## 2. Verification status
 
-- `bol-world` feature unit tests: 40 total (7 `data3d`, 5 `chunk`, 1 new storage on-disk `full_chunk_column_roundtrips_and_deletes_on_disk`, plus existing actor/keys/subchunk/storage tests).
-- New `crates/bol-world/tests/chunk_records.rs`: 2 integration tests (always-on Data3D + signed-Y record-store roundtrip/bad-input/pre-write-validation; feature-gated `WorldDirectory` store/reopen/delete with modern actor coexistence).
-- Existing `tests/actor_storage.rs` 3 and `tests/level_dat.rs` 7 unchanged.
+- Local gates: `check_layers` (15 crates) + `check_public_tree` pass; column limit respected.
+- **Local cargo is impossible in this sandbox** (workspace-wide dependency resolution requires crates.io; egress deny = SSL EOF; `rustc-bin` pypi wheel provides rustc/cargo but no registry access). CI on GitHub is the gate authority: `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` must be green on this push.
+- **Live-BDS end-to-end: BLOCKED on a user-hosted server** (sandbox cannot download BDS). Exact command once available: `cargo run -q -p bol-client -- --server <host>:19132 --user <name>` expecting exit 0 and a transcript ending `phase -> Playing`.
 
-## 3. Gates
+## 3. Exact next tasks (in order)
 
-- `cargo fmt --all -- --check`
-- `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
-- `CARGO_BUILD_JOBS=2 cargo clippy -p bol-world --features leveldb-storage --all-targets -- -D warnings`
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (43 `test result: ok` entries, 0 failures)
-- `CARGO_BUILD_JOBS=2 cargo test -p bol-world --features leveldb-storage` (40 + 3 + 2 + 7 pass)
-- `python3 tools/check_layers.py` (15 crates OK)
-- `python3 tools/check_public_tree.py` (OK)
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo run -q -p bol-client -- --frames 5` (exit 0, hardware GL radeonsi, 27 buckets, 18 drawn, 9 culled)
-
-## 4. Deferred / known limits
-
-- Raw `Data3D` heightmap index order is exposed uninterpreted until a live save fixture verifies it.
-- Multi-key chunk writes are validated up front but not transactional at LevelDB level (mid-apply I/O failure may leave a partial update).
-- Pre-1.18 legacy chunk (`0x76`/`Data2D`) upgrade/regeneration is rejected with typed errors, not migrated.
-- Global orphan `actorprefix` GC, collision-reserving actor ID allocator, and client runtime world loading remain deferred.
-
-## 5. Evidence and docs
-
-- `EV-046`, `IMPL-033`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006` resolution notes, `PROGRESS.md`.
+1. Confirm the PR CI is green; fix forward if clippy/fmt/tests complain (likely suspects: clippy pedantics on `connect.rs`, wgpu-independent test compile).
+2. Ask the owner for (a) permission to copy from the reference repos (repo is public -> mission copy rule gate), (b) a BDS endpoint for the live M1 verification run.
+3. M2: stream real server chunks into the renderer — `StartGame` payload -> `ChunkStreamer`-style keyed into `bol-world` `ChunkColumn`/`SubChunk` decode -> render upload path; keep the windowed loop and the connect loop unifiable (one `ClientApp` that owns the session).
+4. Then M3 movement with `PlayerAuthInput` (protocol `input.rs` already byte-verified) + server corrections.

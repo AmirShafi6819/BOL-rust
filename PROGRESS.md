@@ -1,4 +1,11 @@
-# BOL-rust Progress Log
+# Progress Log
+
+## 2026-12-30 — Workspace recovery + M1 client network integration (`IMPL-034`, ADR-0008)
+
+- **Recovery:** new sandbox; the pre-mission, never-pushed simulation increments (old IMPL-025..037 demo-scene gameplay work) were recovered into a patch snapshot (`/tmp/arena-workspace/pre-mission-sim{,-full}.patch`, session-local) and superseded by the mission pivot; the pushed branch had already absorbed all merged waves (PRs #36-#52 merged into main at 10:15-10:16Z; PR queue empty; main = `79d0855`). Session memory numbering vs wave numbering differ; the wave sessions' docs are authoritative.
+- **Owner finding (mission pre-flight):** the repository is **public** (`isPrivate: false`) — per the mission copy rules, external-reference copying (VeloRS / limonite-client) is on hold pending the owner's go-ahead. All work remains clean-room.
+- **M1 integration:** `bol-client --server ADDR [--user NAME] [--connect-seconds N]` — headless connect mode driving real UDP through `bol-raknet::ClientSession` + `bol-session::GameClientSession` (offline-first identity), full transcript (`AwaitingNetworkSettings` -> `LoggingIn` -> `NegotiatingPacks` -> `Spawning` -> `Playing`), stay-connected window, clean disconnect. `main.rs` routes it before any wgpu/winit setup. ADR-0008 + `layers.json` extension (client -> raknet/session/auth, downward-only, check_layers-guarded). Parse tests + connect unit tests; CI gates verify the build on this push.
+- **Blocked:** live-BDS end-to-end verification (sandbox egress cannot download BDS) — needs a user-hosted server. Local cargo is fully blocked (workspace resolution needs crates.io; SSL EOF on egress) — CI is the gate authority.
 
 ## 2026-12-29 — Takeover Audit Complete
 

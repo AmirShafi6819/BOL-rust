@@ -93,7 +93,10 @@
         "bol-mesh",
         "bol-world",
         "bol-assets",
-        "bol-core"
+        "bol-core",
+        "bol-raknet",
+        "bol-session",
+        "bol-auth"
       ]
     }
   }

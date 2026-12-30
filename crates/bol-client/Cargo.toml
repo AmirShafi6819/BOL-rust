@@ -20,6 +20,12 @@ bol-mesh = { path = "../bol-mesh" }
 bol-world = { path = "../bol-world" }
 # Optional user-supplied resource-pack terrain atlas (PNG decode + pack loader).
 bol-assets = { path = "../bol-assets" }
+# Sans-I/O RakNet v11 transport driving the headless `--server` connect mode.
+bol-raknet = { path = "../bol-raknet" }
+# Protocol-766 login state machine driving the headless `--server` connect mode.
+bol-session = { path = "../bol-session" }
+# Offline login identity (P-384 session keys, chain JWT) for `--server`.
+bol-auth = { path = "../bol-auth" }
 # Vector math for camera-relative movement (same version as bol-render).
 glam = "0.30"
 # ApplicationHandler event loop with raw mouse motion and keyboard events.
