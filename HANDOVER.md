@@ -1,7 +1,7 @@
 # HANDOVER — Wave 26: World Metadata Defaults + World Directory Lifecycle (`IMPL-029`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave26-world-lifecycle` (stacked on `feat/wave25-world-leveldat@40ae4a8`; PR TBD)
+**Branch / PR:** `feat/wave26-world-lifecycle` (from `feat/wave25-world-leveldat@40ae4a8`; PR #48)
 **Scope:** Extends `bol-world` `level.dat`/`WorldDirectory` with PMMP-verified world creation defaults, required inline metadata validation, save-time version refresh, and safe on-disk world lifecycle (`create`, `open_existing`, `save`, `delete`). No dependency changes, no `unsafe`, synthetic clean-room fixtures only.
 
 ## 1. What was implemented

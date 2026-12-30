@@ -310,4 +310,4 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Tests: `bol-world` default 5 lib + 7 `level_dat` integration (5 -> 7); feature `leveldb-storage` 16 unit (13 -> 16 lifecycle tests).
 - Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; feature `bol-world` clippy; `DISPLAY=:0.0 cargo test --workspace`; `cargo test -p bol-world --features leveldb-storage`; `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
 - Docs synced: task-registry `IMPL-029` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-042`; `UNK-006`; taxonomy `BOL.07.06`; `HANDOVER.md` updated.
-- Next: commit on `feat/wave26-world-lifecycle`, push, open stacked unmerged PR, watch CI checks, report.
+- PR #48 opened against `main` (unmerged); docs sync commit updates registry/handover PR number and triggers PR CI checks.
