@@ -10,7 +10,9 @@
 //!
 //! [`poll`]: ClientConnection::poll
 
-use crate::{GameClientSession, GameSessionEvent, GameSessionPhase, SessionError};
+use crate::{
+    DownloadedResourcePack, GameClientSession, GameSessionEvent, GameSessionPhase, SessionError,
+};
 use bol_auth::SessionKeyPair;
 use bol_core::TargetVersion;
 use bol_raknet::{
@@ -247,6 +249,17 @@ impl ClientConnection {
     #[must_use]
     pub fn game_phase(&self) -> GameSessionPhase {
         self.game.phase()
+    }
+
+    /// Verified resource packs downloaded during the session.
+    #[must_use]
+    pub fn downloaded_resource_packs(&self) -> &[DownloadedResourcePack] {
+        self.game.downloaded_resource_packs()
+    }
+
+    /// Removes and returns verified downloaded resource packs.
+    pub fn take_downloaded_resource_packs(&mut self) -> Vec<DownloadedResourcePack> {
+        self.game.take_downloaded_resource_packs()
     }
 
     /// Negotiated RakNet MTU in bytes.

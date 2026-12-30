@@ -13,6 +13,14 @@ pub const RESOURCE_PACKS_INFO_ID: u16 = 0x06;
 pub const RESOURCE_PACK_STACK_ID: u16 = 0x07;
 /// `ResourcePackClientResponse` packet ID (`0x08` / `8`).
 pub const RESOURCE_PACK_CLIENT_RESPONSE_ID: u16 = 0x08;
+/// `ResourcePackDataInfo` packet ID (`0x52` / `82`).
+pub const RESOURCE_PACK_DATA_INFO_ID: u16 = 0x52;
+/// `ResourcePackChunkData` packet ID (`0x53` / `83`).
+pub const RESOURCE_PACK_CHUNK_DATA_ID: u16 = 0x53;
+/// `ResourcePackChunkRequest` packet ID (`0x54` / `84`).
+pub const RESOURCE_PACK_CHUNK_REQUEST_ID: u16 = 0x54;
+/// Upper bound accepted for a single resource-pack chunk payload (`16 MiB`).
+pub const MAX_RESOURCE_PACK_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// `LevelChunk` packet ID (`0x3A` / `58`).
 pub const LEVEL_CHUNK_ID: u16 = 0x3A;
 /// `RequestChunkRadius` packet ID (`0x45` / `69`).
@@ -315,6 +323,28 @@ impl ResourcePackStack {
     }
 }
 
+/// `ResourcePackType` byte constants (`src/types/resourcepacks/ResourcePackType.php`).
+pub mod resource_pack_type {
+    /// Invalid (`0`).
+    pub const INVALID: u8 = 0;
+    /// Add-on pack (`1`).
+    pub const ADDON: u8 = 1;
+    /// Cached pack (`2`).
+    pub const CACHED: u8 = 2;
+    /// Copy-protected pack (`3`).
+    pub const COPY_PROTECTED: u8 = 3;
+    /// Behavior pack (`4`).
+    pub const BEHAVIORS: u8 = 4;
+    /// Persona piece (`5`).
+    pub const PERSONA_PIECE: u8 = 5;
+    /// Resource pack (`6`).
+    pub const RESOURCES: u8 = 6;
+    /// Skins (`7`).
+    pub const SKINS: u8 = 7;
+    /// World template (`8`).
+    pub const WORLD_TEMPLATE: u8 = 8;
+}
+
 /// Response status byte for [`ResourcePackClientResponse`] (`0x08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -379,6 +409,190 @@ impl ResourcePackClientResponse {
         Ok(Self {
             response,
             packs_to_download,
+        })
+    }
+}
+
+/// `ResourcePackDataInfo` (`0x52`, S->C, protocol `766`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackDataInfo {
+    /// Pack identifier string (server echoes the pack UUID).
+    pub pack_id: String,
+    /// Maximum byte length of each chunk (`LInt`).
+    pub max_chunk_size: i32,
+    /// Total number of chunks (`LInt`).
+    pub chunk_count: i32,
+    /// Compressed pack byte length (`LLong`).
+    pub compressed_pack_size: i64,
+    /// Raw 32-byte SHA-256 digest of the compressed pack zip.
+    pub sha256: [u8; 32],
+    /// Whether the pack is marketplace-premium.
+    pub is_premium: bool,
+    /// [`resource_pack_type`] constant byte.
+    pub pack_type: u8,
+}
+
+impl ResourcePackDataInfo {
+    /// Encodes this packet.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.pack_id.len() > MAX_STRING_BYTES {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackDataInfo pack_id exceeds string limit",
+            ));
+        }
+        if self.pack_type > resource_pack_type::WORLD_TEMPLATE {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "invalid ResourcePackDataInfo pack_type",
+            ));
+        }
+        let mut w = write_header(RESOURCE_PACK_DATA_INFO_ID);
+        w.write_string_var(&self.pack_id);
+        w.write_i32_le(self.max_chunk_size);
+        w.write_i32_le(self.chunk_count);
+        w.write_i64_le(self.compressed_pack_size);
+        w.write_var_u32(self.sha256.len() as u32);
+        w.write_bytes(&self.sha256);
+        w.write_bool(self.is_premium);
+        w.write_u8(self.pack_type);
+        Ok(w.into_bytes())
+    }
+
+    /// Decodes this packet.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = read_expected_header(bytes, RESOURCE_PACK_DATA_INFO_ID)?;
+        let pack_id = r.read_string_var(MAX_STRING_BYTES)?.to_owned();
+        let max_chunk_size = r.read_i32_le()?;
+        let chunk_count = r.read_i32_le()?;
+        let compressed_pack_size = r.read_i64_le()?;
+        let sha_len = r.read_var_u32()? as usize;
+        if sha_len != 32 {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackDataInfo sha256 must be 32 bytes",
+            ));
+        }
+        let sha256 = r.read_array::<32>()?;
+        let is_premium = r.read_bool()?;
+        let pack_type = r.read_u8()?;
+        if pack_type > resource_pack_type::WORLD_TEMPLATE {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "invalid ResourcePackDataInfo pack_type",
+            ));
+        }
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ResourcePackDataInfo",
+            ));
+        }
+        Ok(Self {
+            pack_id,
+            max_chunk_size,
+            chunk_count,
+            compressed_pack_size,
+            sha256,
+            is_premium,
+            pack_type,
+        })
+    }
+}
+
+/// `ResourcePackChunkData` (`0x53`, S->C, protocol `766`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackChunkData {
+    /// Pack identifier string (same id advertised in [`ResourcePackDataInfo`]).
+    pub pack_id: String,
+    /// Zero-based chunk index (`LInt`).
+    pub chunk_index: i32,
+    /// Byte offset of this chunk in the pack archive (`LLong`).
+    pub offset: i64,
+    /// Raw chunk bytes (`string` length prefix + bytes; may be non-UTF-8).
+    pub data: Vec<u8>,
+}
+
+impl ResourcePackChunkData {
+    /// Encodes this packet.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.pack_id.len() > MAX_STRING_BYTES {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackChunkData pack_id exceeds string limit",
+            ));
+        }
+        if self.data.len() > MAX_RESOURCE_PACK_CHUNK_BYTES {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackChunkData payload exceeds chunk byte limit",
+            ));
+        }
+        let mut w = write_header(RESOURCE_PACK_CHUNK_DATA_ID);
+        w.write_string_var(&self.pack_id);
+        w.write_i32_le(self.chunk_index);
+        w.write_i64_le(self.offset);
+        w.write_var_u32(self.data.len() as u32);
+        w.write_bytes(&self.data);
+        Ok(w.into_bytes())
+    }
+
+    /// Decodes this packet.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = read_expected_header(bytes, RESOURCE_PACK_CHUNK_DATA_ID)?;
+        let pack_id = r.read_string_var(MAX_STRING_BYTES)?.to_owned();
+        let chunk_index = r.read_i32_le()?;
+        let offset = r.read_i64_le()?;
+        let data_len = r.read_var_u32()? as usize;
+        if data_len > MAX_RESOURCE_PACK_CHUNK_BYTES {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackChunkData payload exceeds chunk byte limit",
+            ));
+        }
+        let data = r.read_slice(data_len)?.to_vec();
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ResourcePackChunkData",
+            ));
+        }
+        Ok(Self {
+            pack_id,
+            chunk_index,
+            offset,
+            data,
+        })
+    }
+}
+
+/// `ResourcePackChunkRequest` (`0x54`, C->S, protocol `766`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackChunkRequest {
+    /// Pack identifier string from [`ResourcePackDataInfo::pack_id`].
+    pub pack_id: String,
+    /// Zero-based chunk index (`LInt`).
+    pub chunk_index: i32,
+}
+
+impl ResourcePackChunkRequest {
+    /// Encodes this packet.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.pack_id.len() > MAX_STRING_BYTES {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackChunkRequest pack_id exceeds string limit",
+            ));
+        }
+        let mut w = write_header(RESOURCE_PACK_CHUNK_REQUEST_ID);
+        w.write_string_var(&self.pack_id);
+        w.write_i32_le(self.chunk_index);
+        Ok(w.into_bytes())
+    }
+
+    /// Decodes this packet.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = read_expected_header(bytes, RESOURCE_PACK_CHUNK_REQUEST_ID)?;
+        let pack_id = r.read_string_var(MAX_STRING_BYTES)?.to_owned();
+        let chunk_index = r.read_i32_le()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ResourcePackChunkRequest",
+            ));
+        }
+        Ok(Self {
+            pack_id,
+            chunk_index,
         })
     }
 }
@@ -823,5 +1037,239 @@ mod tests {
             CorrectPlayerMovePrediction::decode(&corr_veh.encode()).unwrap(),
             corr_veh
         );
+    }
+
+    fn sample_sha256() -> [u8; 32] {
+        let mut hash = [0u8; 32];
+        for (i, byte) in hash.iter_mut().enumerate() {
+            *byte = 0x10 + i as u8;
+        }
+        hash
+    }
+
+    #[test]
+    fn resource_pack_transfer_packets_roundtrip_v766() {
+        let info = ResourcePackDataInfo {
+            pack_id: "b9f4dc49-1e2c-4a6e-9e0f-5f5f5f5f5f5f".into(),
+            max_chunk_size: 262_144,
+            chunk_count: 3,
+            compressed_pack_size: 786_433,
+            sha256: sample_sha256(),
+            is_premium: true,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        assert_eq!(
+            ResourcePackDataInfo::decode(&info.encode().unwrap()).unwrap(),
+            info
+        );
+
+        let chunk = ResourcePackChunkData {
+            pack_id: info.pack_id.clone(),
+            chunk_index: 2,
+            offset: 524_288,
+            data: vec![0x00, 0xFF, 0x50, 0x4B, 0x03, 0x04, 0x14],
+        };
+        assert_eq!(
+            ResourcePackChunkData::decode(&chunk.encode().unwrap()).unwrap(),
+            chunk
+        );
+
+        let request = ResourcePackChunkRequest {
+            pack_id: info.pack_id,
+            chunk_index: 2,
+        };
+        assert_eq!(
+            ResourcePackChunkRequest::decode(&request.encode().unwrap()).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    #[allow(clippy::vec_init_then_push)]
+    fn resource_pack_transfer_packets_match_hand_built_wire_fixture() {
+        // Hand-built from pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50:
+        // ResourcePackDataInfoPacket.php, ResourcePackChunkDataPacket.php,
+        // ResourcePackChunkRequestPacket.php.
+        let sha = sample_sha256();
+        let mut expected_info = Vec::new();
+        expected_info.push(0x52);
+        expected_info.extend_from_slice(&[0x03, b'a', b'b', b'c']);
+        expected_info.extend_from_slice(&262_144i32.to_le_bytes());
+        expected_info.extend_from_slice(&3i32.to_le_bytes());
+        expected_info.extend_from_slice(&786_433i64.to_le_bytes());
+        expected_info.push(0x20);
+        expected_info.extend_from_slice(&sha);
+        expected_info.push(0x01);
+        expected_info.push(0x06);
+        let info = ResourcePackDataInfo {
+            pack_id: "abc".into(),
+            max_chunk_size: 262_144,
+            chunk_count: 3,
+            compressed_pack_size: 786_433,
+            sha256: sha,
+            is_premium: true,
+            pack_type: resource_pack_type::RESOURCES,
+        };
+        assert_eq!(info.encode().unwrap(), expected_info);
+        assert_eq!(ResourcePackDataInfo::decode(&expected_info).unwrap(), info);
+
+        let mut expected_chunk = Vec::new();
+        expected_chunk.push(0x53);
+        expected_chunk.extend_from_slice(&[0x03, b'a', b'b', b'c']);
+        expected_chunk.extend_from_slice(&2i32.to_le_bytes());
+        expected_chunk.extend_from_slice(&524_288i64.to_le_bytes());
+        expected_chunk.extend_from_slice(&[0x06, 0x00, 0xFF, 0x50, 0x4B, 0x03, 0x04]);
+        let chunk = ResourcePackChunkData {
+            pack_id: "abc".into(),
+            chunk_index: 2,
+            offset: 524_288,
+            data: vec![0x00, 0xFF, 0x50, 0x4B, 0x03, 0x04],
+        };
+        assert_eq!(chunk.encode().unwrap(), expected_chunk);
+        assert_eq!(
+            ResourcePackChunkData::decode(&expected_chunk).unwrap(),
+            chunk
+        );
+
+        let expected_request = vec![0x54, 0x03, b'a', b'b', b'c', 0x02, 0x00, 0x00, 0x00];
+        let request = ResourcePackChunkRequest {
+            pack_id: "abc".into(),
+            chunk_index: 2,
+        };
+        assert_eq!(request.encode().unwrap(), expected_request);
+        assert_eq!(
+            ResourcePackChunkRequest::decode(&expected_request).unwrap(),
+            request
+        );
+
+        for fixture in [&expected_info, &expected_chunk, &expected_request] {
+            for cut in 1..fixture.len() {
+                assert!(
+                    ResourcePackDataInfo::decode(&fixture[..cut]).is_err()
+                        && ResourcePackChunkData::decode(&fixture[..cut]).is_err()
+                        && ResourcePackChunkRequest::decode(&fixture[..cut]).is_err(),
+                    "truncated length {cut} must fail"
+                );
+            }
+            let mut trailing = fixture.clone();
+            trailing.push(0x00);
+            assert!(ResourcePackDataInfo::decode(&trailing).is_err());
+            assert!(ResourcePackChunkData::decode(&trailing).is_err());
+            assert!(ResourcePackChunkRequest::decode(&trailing).is_err());
+        }
+    }
+
+    #[test]
+    fn resource_pack_transfer_packets_reject_malformed_payloads() {
+        let info = ResourcePackDataInfo {
+            pack_id: "abc".into(),
+            max_chunk_size: 16,
+            chunk_count: 2,
+            compressed_pack_size: 20,
+            sha256: sample_sha256(),
+            is_premium: false,
+            pack_type: resource_pack_type::ADDON,
+        };
+        // Wrong packet id.
+        let mut wrong_id = info.encode().unwrap();
+        wrong_id[0] = 0x53;
+        assert!(matches!(
+            ResourcePackDataInfo::decode(&wrong_id),
+            Err(ProtocolError::UnexpectedPacketId {
+                expected: RESOURCE_PACK_DATA_INFO_ID,
+                actual: 0x53
+            })
+        ));
+
+        // Invalid pack type in both encoder and decoder.
+        let invalid = ResourcePackDataInfo {
+            pack_type: 9,
+            ..info.clone()
+        };
+        assert!(matches!(
+            invalid.encode(),
+            Err(ProtocolError::InvalidLoginPayload(_))
+        ));
+        let mut bad_type = info.encode().unwrap();
+        *bad_type.last_mut().unwrap() = 9;
+        assert!(matches!(
+            ResourcePackDataInfo::decode(&bad_type),
+            Err(ProtocolError::InvalidLoginPayload(
+                "invalid ResourcePackDataInfo pack_type"
+            ))
+        ));
+
+        // SHA-256 must be exactly 32 bytes.
+        let mut w = ByteWriter::new();
+        w.write_u8(0x52);
+        w.write_string_var("abc");
+        w.write_i32_le(16);
+        w.write_i32_le(1);
+        w.write_i64_le(16);
+        w.write_var_u32(31);
+        w.write_bytes(&[0u8; 31]);
+        w.write_bool(false);
+        w.write_u8(resource_pack_type::RESOURCES);
+        assert!(matches!(
+            ResourcePackDataInfo::decode(w.as_bytes()),
+            Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackDataInfo sha256 must be 32 bytes"
+            ))
+        ));
+
+        // Oversized chunk payload length is rejected before allocation.
+        let mut w = ByteWriter::new();
+        w.write_u8(0x53);
+        w.write_string_var("abc");
+        w.write_i32_le(0);
+        w.write_i64_le(0);
+        w.write_var_u32(MAX_RESOURCE_PACK_CHUNK_BYTES as u32 + 1);
+        assert!(matches!(
+            ResourcePackChunkData::decode(w.as_bytes()),
+            Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackChunkData payload exceeds chunk byte limit"
+            ))
+        ));
+        let oversized_chunk = ResourcePackChunkData {
+            pack_id: "abc".into(),
+            chunk_index: 0,
+            offset: 0,
+            data: vec![0u8; MAX_RESOURCE_PACK_CHUNK_BYTES + 1],
+        };
+        assert!(matches!(
+            oversized_chunk.encode(),
+            Err(ProtocolError::InvalidLoginPayload(
+                "ResourcePackChunkData payload exceeds chunk byte limit"
+            ))
+        ));
+
+        // Oversized pack id strings are rejected by all three encoders.
+        let long_id = "x".repeat(MAX_STRING_BYTES + 1);
+        assert!(matches!(
+            ResourcePackDataInfo {
+                pack_id: long_id.clone(),
+                ..info
+            }
+            .encode(),
+            Err(ProtocolError::InvalidLoginPayload(_))
+        ));
+        assert!(matches!(
+            ResourcePackChunkData {
+                pack_id: long_id.clone(),
+                chunk_index: 0,
+                offset: 0,
+                data: vec![1],
+            }
+            .encode(),
+            Err(ProtocolError::InvalidLoginPayload(_))
+        ));
+        assert!(matches!(
+            ResourcePackChunkRequest {
+                pack_id: long_id,
+                chunk_index: 0,
+            }
+            .encode(),
+            Err(ProtocolError::InvalidLoginPayload(_))
+        ));
     }
 }

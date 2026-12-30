@@ -16,11 +16,12 @@ use bol_codec::{ByteReader, ByteWriter, CompressionAlgorithm, PacketHeader};
 use bol_protocol::{
     BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, ChunkRadiusUpdated,
     ClientToServerHandshake, LOGIN_ID, Login, NetworkSettings, PlayStatus, REQUEST_CHUNK_RADIUS_ID,
-    REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
-    RequestNetworkSettings, ResourcePackClientResponse, ResourcePackResponseStatus,
+    REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CHUNK_REQUEST_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID,
+    RequestChunkRadius, RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
+    ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
     ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
     ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TexturePackInfo,
-    generator_type,
+    generator_type, resource_pack_type,
 };
 use bol_raknet::connected::unspecified_v4;
 use bol_raknet::{
@@ -31,6 +32,8 @@ use bol_session::{
     ClientConnection, ConnectionConfig, ConnectionEvent, GameSessionEvent, GameSessionPhase,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 const SERVER_GUID: u64 = 0x1122_3344_5566_7788;
 
@@ -44,6 +47,8 @@ struct ServerReport {
     request_network_settings_protocol: Option<i32>,
     login_protocol: Option<i32>,
     client_handshake_seen: bool,
+    send_packs_ids: Option<Vec<String>>,
+    pack_chunk_requests: Vec<(String, i32)>,
     have_all_packs_seen: bool,
     completed_seen: bool,
     request_chunk_radius: Option<(i32, u8)>,
@@ -51,6 +56,10 @@ struct ServerReport {
     pings_handled: usize,
     disconnect_notification_seen: bool,
 }
+
+const PACK_CHUNK_SIZE: i32 = 128;
+const PACK_UUID: [u8; 16] = [9; 16];
+const PACK_VERSION: &str = "1.0.0";
 
 struct FakeServer {
     batch: BatchCodec,
@@ -60,11 +69,15 @@ struct FakeServer {
     reliable_idx: u32,
     order_idx: u32,
     reassembler: SplitReassembler,
+    pack_data: Vec<u8>,
     report: ServerReport,
 }
 
 impl FakeServer {
     fn new() -> Self {
+        let mut pack_data = Vec::with_capacity(317);
+        pack_data.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0x80]);
+        pack_data.extend((0..309).map(|i| (i * 37 % 251) as u8));
         Self {
             batch: BatchCodec::new(),
             keypair: SessionKeyPair::generate().expect("server P-384 key"),
@@ -73,8 +86,15 @@ impl FakeServer {
             reliable_idx: 0,
             order_idx: 0,
             reassembler: SplitReassembler::new(Default::default()),
+            pack_data,
             report: ServerReport::default(),
         }
+    }
+
+    fn pack_sha256(&self) -> [u8; 32] {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&Sha256::digest(&self.pack_data));
+        hash
     }
 
     fn handle_offline(
@@ -245,15 +265,15 @@ impl FakeServer {
                     self.report.client_handshake_seen = true;
                     let status = PlayStatus::LoginSuccess.encode();
                     let packs = ResourcePacksInfo {
-                        texture_pack_required: false,
+                        texture_pack_required: true,
                         has_addons: false,
                         has_scripts: false,
                         world_template_uuid: [0; 16],
                         world_template_version: String::new(),
                         texture_packs: vec![TexturePackInfo {
-                            uuid: [9; 16],
-                            version: "1.0.0".into(),
-                            size: 123,
+                            uuid: PACK_UUID,
+                            version: PACK_VERSION.into(),
+                            size: self.pack_data.len() as u64,
                             content_key: String::new(),
                             sub_pack_name: String::new(),
                             content_identity: String::new(),
@@ -275,6 +295,29 @@ impl FakeServer {
                     let response =
                         ResourcePackClientResponse::decode(&packet).map_err(|e| e.to_string())?;
                     match response.response {
+                        ResourcePackResponseStatus::SendPacks => {
+                            self.report.send_packs_ids = Some(response.packs_to_download);
+                            let chunk_count = i32::try_from(
+                                self.pack_data.len().div_ceil(PACK_CHUNK_SIZE as usize),
+                            )
+                            .map_err(|_| "pack too large".to_string())?;
+                            let data_info = ResourcePackDataInfo {
+                                pack_id: Uuid::from_bytes(PACK_UUID).to_string(),
+                                max_chunk_size: PACK_CHUNK_SIZE,
+                                chunk_count,
+                                compressed_pack_size: self.pack_data.len() as i64,
+                                sha256: self.pack_sha256(),
+                                is_premium: false,
+                                pack_type: resource_pack_type::RESOURCES,
+                            }
+                            .encode()
+                            .map_err(|e| e.to_string())?;
+                            let batch = self
+                                .batch
+                                .encode_batch(&[&data_info])
+                                .map_err(|e| e.to_string())?;
+                            self.send_reliable(socket, peer, batch)?;
+                        }
                         ResourcePackResponseStatus::HaveAllPacks => {
                             self.report.have_all_packs_seen = true;
                             let stack = ResourcePackStack {
@@ -322,6 +365,39 @@ impl FakeServer {
                             return Err(format!("unexpected resource-pack response {other:?}"));
                         }
                     }
+                }
+                RESOURCE_PACK_CHUNK_REQUEST_ID => {
+                    let req =
+                        ResourcePackChunkRequest::decode(&packet).map_err(|e| e.to_string())?;
+                    let expected_index = self.report.pack_chunk_requests.len() as i32;
+                    if req.pack_id != Uuid::from_bytes(PACK_UUID).to_string()
+                        || req.chunk_index != expected_index
+                    {
+                        return Err(format!(
+                            "unexpected pack chunk request {:?} (expected index {expected_index})",
+                            req
+                        ));
+                    }
+                    let start = usize::try_from(req.chunk_index)
+                        .map_err(|_| "negative chunk index".to_string())?
+                        * PACK_CHUNK_SIZE as usize;
+                    let end = (start + PACK_CHUNK_SIZE as usize).min(self.pack_data.len());
+                    let chunk = ResourcePackChunkData {
+                        pack_id: req.pack_id.clone(),
+                        chunk_index: req.chunk_index,
+                        offset: start as i64,
+                        data: self.pack_data[start..end].to_vec(),
+                    }
+                    .encode()
+                    .map_err(|e| e.to_string())?;
+                    self.report
+                        .pack_chunk_requests
+                        .push((req.pack_id, req.chunk_index));
+                    let batch = self
+                        .batch
+                        .encode_batch(&[&chunk])
+                        .map_err(|e| e.to_string())?;
+                    self.send_reliable(socket, peer, batch)?;
                 }
                 REQUEST_CHUNK_RADIUS_ID => {
                     let req = RequestChunkRadius::decode(&packet).map_err(|e| e.to_string())?;
@@ -516,14 +592,31 @@ fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
     assert!(events.iter().any(|event| matches!(
         event,
         ConnectionEvent::Game(GameSessionEvent::ResourcePacksInfo {
-            texture_pack_required: false,
+            texture_pack_required: true,
             pack_count: 1
         })
     )));
     assert!(events.iter().any(|event| matches!(
         event,
+        ConnectionEvent::Game(GameSessionEvent::ResourcePackDownloaded { pack_id, size: 317 })
+            if pack_id == &Uuid::from_bytes(PACK_UUID).to_string()
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
         ConnectionEvent::Game(GameSessionEvent::ResourcePackStack { pack_count: 0 })
     )));
+    let packs = connection.downloaded_resource_packs();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].pack_id, Uuid::from_bytes(PACK_UUID).to_string());
+    assert_eq!(packs[0].version, PACK_VERSION);
+    assert_eq!(packs[0].pack_type, resource_pack_type::RESOURCES);
+    assert_eq!(packs[0].data.len(), 317);
+    assert_eq!(
+        &packs[0].data[..8],
+        &[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0x80]
+    );
+    assert_eq!(packs[0].data[8], 0);
+    assert_eq!(packs[0].data[9], 37);
     let expected_start_game = StartGame {
         entity_unique_id: -77,
         entity_runtime_id: 777,
@@ -588,6 +681,21 @@ fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
     assert_eq!(report.request_network_settings_protocol, Some(766));
     assert_eq!(report.login_protocol, Some(766));
     assert!(report.client_handshake_seen);
+    assert_eq!(
+        report.send_packs_ids,
+        Some(vec![format!(
+            "{}_{PACK_VERSION}",
+            Uuid::from_bytes(PACK_UUID)
+        )])
+    );
+    assert_eq!(
+        report.pack_chunk_requests,
+        vec![
+            (Uuid::from_bytes(PACK_UUID).to_string(), 0),
+            (Uuid::from_bytes(PACK_UUID).to_string(), 1),
+            (Uuid::from_bytes(PACK_UUID).to_string(), 2),
+        ]
+    );
     assert!(report.have_all_packs_seen);
     assert!(report.completed_seen);
     assert_eq!(report.request_chunk_radius, Some((8, 16)));
