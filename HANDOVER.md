@@ -1,50 +1,44 @@
-# HANDOVER — Milestone 1 in progress (`M1-001` merged, `M1-002` PR ready)
+# HANDOVER — Milestone 1 in progress (`M1-001`/`M1-002` merged, `M1-003` PR pending)
 
 **Date:** 2026-12-30
-**Main verified at:** `f780680` (`Merge pull request #56`, docs reconciliation + `tools/verify.sh`)
+**Main verified at:** `210c38a` (`Merge pull request #57`, M1-002 full `StartGame` codec)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `feat/m1-002-start-game` (off `f780680`, full `StartGame` codec + session wiring ready for PR).
+**Active branch:** `feat/m1-003-resource-packs` (off `210c38a`, protocol + session resource-pack negotiation/download implemented, local verification pending before PR).
 
 ## 1. What is done and verified
 
-### PR backlog cleanup (completed)
-- Merged: PR #38 (`feat/pr21-gameplay-packets`), #40 (`feat/pr23-client-capture-flags`), #36 (`feat/wave20-pack-manifest`), #42 (`feat/wave21-cutout-mipmaps`), #43 (`feat/wave22-chunk-streaming`), #44 (`feat/wave23-translucent-triangle-sort`), #39 (`arena/ada16544-bol-rust` per-face biome tint), and the world stack #46 -> #48 -> #49 -> #50 -> #51 -> #52 (`IMPL-028`..`IMPL-033`).
-- Closed superseded: #21, #23, #25, #37, #45, #47, #41.
-- Docs were reconciled in this PR: `README.md` (public visibility + actual state), `HANDOVER.md`, `PROGRESS.md`, `docs/compatibility/parity-matrix.md`, `docs/project/roadmap.md`, `docs/project/task-registry.md` statuses, `docs/research/evidence-ledger.md` (`EV-048`), `docs/project/risk-register.md`, and `tools/verify.sh` added to the repository.
-
-### Fix: per-face tint test overflow (PR #54, merged `de9821c`)
-- `crates/bol-render/tests/per_face_tint.rs`: widened channel comparisons in `is_tinted_grass_green` to `u16`, removing debug-build `u8` addition overflow. Real-window test passed; CI green.
+### PR backlog cleanup and docs reconciliation (completed)
+- Merged: PR #38, #40, #36, #42, #43, #44, #39, and world stack #46 -> #48 -> #49 -> #50 -> #51 -> #52 (`IMPL-028`..`IMPL-033`); closed superseded PRs.
+- PR #54 (`de9821c`): fixed debug-build `u8` addition overflow in `crates/bol-render/tests/per_face_tint.rs`.
+- PR #56 (`f780680`): reconciled `README.md`, `HANDOVER.md`, `PROGRESS.md`, parity matrix, roadmap, task registry, evidence ledger (`EV-048`), risk register; added 11-stage `tools/verify.sh`.
 
 ### M1-001: Live UDP client connection driver (PR #55, merged `726779c`)
-- `crates/bol-session/src/connection.rs` (new): `ClientConnection` non-blocking UDP driver uniting `bol-raknet::ClientSession` with `GameClientSession`:
-  - `ConnectionConfig` (offline, version, desired chunk radius, device id), `ConnectionError`, `ConnectionEvent`, `GameSessionPhase` lifecycle events.
-  - `connect` / `connect_to` / `poll` / `send_packets` / `disconnect`, RakNet timeout ticking and ping/pong keepalive, automatic start on transport connect (`AwaitingNetworkSettings`), clean disconnect event ordering.
-- `crates/bol-session/src/lib.rs`: `GameSessionEvent`/`GameSessionOutcome`/`encode_packets`, ordered lifecycle phase emission, `RequestChunkRadius` sent after `StartGame` (not after `ResourcePackStack`), `ResourcePackStack` response fixed to `ResourcePackClientResponse(Completed)`, configured `device_id` wired into offline login `clientData`.
-- `crates/bol-session/tests/live_connection.rs` (new): real loopback UDP integration test with a minimal fake RakNet/protocol-766 server covering offline/connected handshake, ACK/split reassembly, `RequestNetworkSettings`/`NetworkSettings`, `Login` + ECDH `ServerToClientHandshake`/`ClientToServerHandshake`, `LoginSuccess`, `ResourcePacksInfo`/`HaveAllPacks`, `ResourcePackStack`/`Completed`, `StartGame` -> `RequestChunkRadius`, `ChunkRadiusUpdated` + `PlayerSpawn` -> `SetLocalPlayerAsInitialized`, stay-connected ping/pong over 750 ms, and `disconnect()` sending `DisconnectionNotification`.
-- Tests: `cargo test --locked -p bol-session` -> 4 pass (2 unit + 2 integration); clippy/fmt clean.
-- **Not yet verified against an official Bedrock Dedicated Server** (`M1-006` is `BLOCKED`: no legitimate BDS binary or endpoint supplied on host).
+- `bol-session::ClientConnection` over `std::net::UdpSocket` uniting `bol-raknet::ClientSession` + `GameClientSession`: non-blocking poll/tick, ping/pong keepalive, timeouts, clean disconnect, lifecycle events.
+- `crates/bol-session/tests/live_connection.rs`: real loopback UDP fake server covering handshake, ACK/split, settings/compression, login + ECDH encryption, pack info/stack, full `StartGame`, RequestChunkRadius, spawn, stay-connected >750 ms, disconnect notification.
+- Session wiring: `RequestChunkRadius` after `StartGame`, `ResourcePackStack` -> `Completed`, configured device UUID into offline login.
 
-### Docs reconciliation (PR #56, merged `f780680`)
-- Reconciled `README.md`, `HANDOVER.md`, `PROGRESS.md`, parity matrix (0/17 verified), roadmap, task registry, evidence ledger (`EV-048`); added serial 11-stage `tools/verify.sh`.
+### M1-002: Full `StartGame` (`0x0B`) protocol-766 codec (PR #57, merged `210c38a`)
+- ADR-0008: `bol-protocol` L2 (`bol-codec`, `bol-nbt`), `bol-session` L3; `tools/layers.json` and `docs/architecture/workspace.md` updated.
+- `crates/bol-protocol/src/start_game.rs`: full encode/decode pinned to `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` commit `c4d62581cb62d29ec426914c6b4d7e0ff835da9c` (`EV-049`): `LevelSettings`/`SpawnSettings`, game rules, experiments, Network LE NBT block palette, item table, player actor properties, UUID, `NetworkPermissions`; bounds/finite/trailing checks.
+- `GameSessionEvent::StartGame(Box<StartGame>)`; loopback + live UDP tests updated.
+- Verified on branch: fmt, workspace clippy `-D warnings`, `check_layers.py`, `check_public_tree.py`, full 11-stage `tools/verify.sh` passed on rerun (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-002b.log`). First full run failed stage 7 on two real-window `bol-client` smoke tests; both passed standalone and on rerun (suspected GPU/window timing flake, monitor if it recurs). CI green (`check`, `build`).
 
-### M1-002: Full `StartGame` (`0x0B`) protocol-766 codec (branch `feat/m1-002-start-game`, PR pending)
-- **ADR-0008** (`docs/architecture/adr/0008-protocol-codec-nbt-dependency.md`): allow `bol-protocol` packet codecs to reuse `bol-nbt`, promoting `bol-protocol` to L2 and `bol-session` to L3; `tools/layers.json` and `docs/architecture/workspace.md` updated.
-- **`crates/bol-protocol/src/start_game.rs`:** full `StartGame` (`0x0B`) encode/decode pinned to `pmmp/BedrockProtocol` tag `35.0.3+bedrock-1.21.50` (commit `c4d62581cb62d29ec426914c6b4d7e0ff835da9c`, `EV-049`): `LevelSettings` (spawn settings, generator/gamemode/difficulty/editor/edu/time/weather/broadcast flags, bool/int/float game rules, experiments, permissions, locked flags, vanilla version, limited world dimensions, new nether, edu URI, optional gameplay override, chat restriction, server/world/scenario identifiers), `PlayerMovementSettings`, block palette with Network LE named-root NBT compound (empty root name), item table, `playerActorProperties` NBT, `mce::UUID` byte-order conversion, `NetworkPermissions`; string/collection bounds, finite float checks, movement mode validation, trailing-byte rejection; `StartGame::prefix()` retained; exports in `bol-protocol/src/lib.rs`.
-- **Session wiring:** `GameSessionEvent::StartGame(Box<StartGame>)`, `GameClientSession` decodes full `StartGame` and preserves `local_runtime_id`/`RequestChunkRadius` flow; loopback unit test and `crates/bol-session/tests/live_connection.rs` updated to serve/assert full `StartGame`.
-- **Tests:** `bol-protocol` 13 unit + 5 integration; `bol-session` 2 unit + 2 integration; all pass. `cargo fmt --all -- --check`, workspace clippy `-D warnings`, `check_layers.py`, `check_public_tree.py` clean.
-- **Docs synced:** `EV-049`, task registry `M1-002` (`READY_FOR_INTEGRATION`), parity matrix `SYS-02`/`SYS-07`, roadmap, `README.md`, `UNK-004`, `PROGRESS.md`.
-- **Not yet verified against an official Bedrock Dedicated Server** (`M1-006` blocked, no BDS/endpoint on host).
-
-### Full verification on M1-002 branch (working tree over `f780680`)
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh`: **all 11 stages PASS** (`VERIFY_EXIT=0`), log `/tmp/opencode/bol-verify-m1-002b.log` (ephemeral).
-- First run failed stage 7 on two `bol-client` window smoke tests (`client_binary_capture_proves_visible_geometry_in_the_final_frame`, `client_pack_dir_option_loads_pack_and_reports_errors`); both passed standalone and on full rerun — suspected GPU/window timing flake unrelated to protocol changes; monitor if it recurs.
-- Earlier full verification on `origin/main@726779c`: all 11 stages PASS in 301s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-main2.log`).
+### M1-003: Resource-pack negotiation + required-pack download (branch `feat/m1-003-resource-packs`, PR pending)
+- **Protocol** (`crates/bol-protocol/src/post_login.rs`, exports in `lib.rs`): `ResourcePackDataInfo` (`0x52` S->C), `ResourcePackChunkData` (`0x53` S->C with raw binary chunk payload), `ResourcePackChunkRequest` (`0x54` C->S), `resource_pack_type` constants `0..=8`, `MAX_RESOURCE_PACK_CHUNK_BYTES = 16 MiB`; exact-byte fixtures, roundtrip, every-prefix truncation, trailing, invalid pack type, SHA length != 32, oversize payload/string tests. `bol-protocol`: 16 unit + 5 integration.
+- **Session** (`crates/bol-session/src/lib.rs`, `connection.rs`, dep `sha2 = "0.11"`):
+  - Non-empty `ResourcePacksInfo` -> `SendPacks` with `UUID_Version` ids; empty -> immediate `HaveAllPacks`.
+  - `ResourcePackDataInfo` -> validates transfer dimensions/bounds, requests chunk 0 with pack id from DataInfo; one outstanding chunk request; validates chunk pack id/index/offset/non-final size/final total; assembles archive; verifies raw 32-byte SHA-256 + compressed size; emits `GameSessionEvent::ResourcePackDownloaded { pack_id, size }`; stores `DownloadedResourcePack` (`pack_id`, `version`, `content_key`, `pack_type`, `data`); starts next pack or sends `HaveAllPacks` after all packs complete; `ResourcePackStack` accepted only after `HaveAllPacks`.
+  - Bounds: chunk <= 16 MiB, chunks <= 65,536, per-pack <= 256 MiB, total <= 512 MiB, chunk_count == ceil(size / max_chunk_size). `SessionError::ResourcePack`; accessors `downloaded_resource_packs()`/`take_downloaded_resource_packs()` on `GameClientSession` + `ClientConnection`.
+  - Loopback unit tests: two-pack multi-chunk transfer (non-UTF-8 bytes, events, request ordering, HaveAllPacks, Stack/Completed/Spawning, take accessor) and rejection matrix (SHA mismatch, wrong index, wrong offset, short non-final chunk, inconsistent chunk count, unknown pack, duplicate DataInfo, over-limit advertised pack). Live UDP fake server serves a 317-byte synthetic pack in 3 chunks and asserts `SendPacks` id, chunk requests `[0,1,2]`, verified downloaded data and events. `bol-session`: 4 unit + 2 integration.
+  - Evidence `EV-050` (pinned `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`: `ResourcePack{DataInfo,ChunkData,ChunkRequest}Packet.php`, `types/resourcepacks/ResourcePackType.php`; `pmmp/PocketMine-MP 5.24.0`: `ResourcePacksPacketHandler.php`, `ZippedResourcePack.php`, `ResourcePack.php`); schema re-expressed, no code copied verbatim, no pack assets committed.
+  - **Limitations / deferred:** encrypted packs (`content_key` non-empty) are stored/verified as wire bytes but not decrypted. On-disk cache + client `PackStack`/atlas consumption deferred to new task `M1-007` (client has no server connection flow until `M1-004`).
+- Local checks so far: `bol-protocol` tests 16 unit + 5 integration pass; `bol-session` tests 4 unit + 2 integration pass; fmt + workspace clippy `-D warnings` pass. Full `tools/verify.sh` pending on this branch.
 
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
-| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` full `StartGame` codec PR ready; `M1-003`..`M1-005` not started; `M1-006` blocked on BDS |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` protocol + session implemented, PR pending; `M1-007` (client pack cache/consumption) discovered; `M1-004` next; `M1-005` not started; `M1-006` blocked on BDS |
 | M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
@@ -58,23 +52,25 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 ## 3. Blocked / unverified items
 
 - **M1-006 official BDS live acceptance (`BLOCKED`)**: host has no legitimate `bedrock_server` (`1.21.51`/`1.21.50`) and no server endpoint was provided. Requires user-supplied BDS binary or address/port. Do not fabricate live-server verification.
-- **M1-005 Microsoft sign-in live verification**: requires user interaction with their legitimate Microsoft account. Unit/integration flow with injectable HTTP transport can be built first.
-- **Visual checks**: real-window rendering tests already run on the host's `radeonsi` GL; any check needing human visual judgment or a real Bedrock client remains the user's part.
-- **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (verify tooling, NBT validation, storage sync, atomic writes+GC, inventory, recipes/crafting/containers). It is not merged and has no open PR. Treat it as unreviewed; do not merge blindly. The useful `tools/verify.sh` portion is now added via the docs PR.
+- **M1-005 Microsoft sign-in live verification**: requires user interaction with their legitimate Microsoft account. Build injectable HTTP transport first.
+- **Visual checks**: real-window rendering tests run on the host's `radeonsi` GL; checks needing human visual judgment or a real Bedrock client remain user-side.
+- **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (no open PR); treat as unreviewed and do not merge blindly.
+- **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
 
 ## 4. Exact next task
 
-1. **Merge M1-002 PR** (`feat/m1-002-start-game`) when CI is green; then fast-forward `main` locally.
-2. **`M1-003` — Resource-pack negotiation + download flow** on a fresh feature branch off updated `main`:
-   - Add v766 `ResourcePackDataInfo` (`0x52`, S->C: `pack_id` string, `max_chunk_size` i32 LE, `chunk_count` i32 LE, `compressed_pack_size` i64 LE, `sha256` string, `is_premium` bool, `pack_type` byte), `ResourcePackChunkData` (`0x53`, S->C: `pack_id` string, `chunk_index` i32 LE, `offset` i64 LE, `data` string), `ResourcePackChunkRequest` (`0x54`, C->S: `pack_id` string, `chunk_index` i32 LE) pinned to the same `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` source (`src/types/resourcepacks/ResourcePackType.php` 0..8). Exact-byte fixtures, bounds/truncation tests, evidence entry.
-   - Extend `bol-session` negotiation: on `ResourcePacksInfo` with required/advertised packs respond `SendPacks` + ids, on `ResourcePackDataInfo` request chunks, collect/assemble chunks by index/offset, verify SHA-256 + compressed size, emit pack-ready events, then send `HaveAllPacks`; refusals/errors bounded. Loopback test with generated synthetic pack bytes (no proprietary assets).
-3. Then `M1-004` (`bol-client --server host:port` connection flow + smoke tests), `M1-005` (legitimate Microsoft device-code OAuth/XBL/XSTS/JWT flow with injectable transport), `M1-006` (official BDS acceptance once supplied).
-4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated main after merge.
+1. On `feat/m1-003-resource-packs`: run full `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh` (log `/tmp/opencode/bol-verify-m1-003.log`); commit, push, open PR against `main`, merge only when CI green, update `main`, delete branch.
+2. **`M1-004` — Desktop client server connection flow** on a fresh branch off updated `main`:
+   - Add `bol-client` CLI options `--server host:port`, offline username, connect/retry/status logging, keep `ClientConnection` polled on the winit event loop, stay connected, graceful disconnect on exit; async/non-blocking so rendering continues.
+   - Consume `GameSessionEvent`: log lifecycle/pack events, hand downloaded packs to `PackStack`/atlas when `M1-007` lands; automated loopback fake-server smoke + real-window smoke tests; no Mojang assets.
+   - Official BDS verification remains `M1-006` (blocked pending server endpoint).
+3. Then `M1-007` (pack on-disk cache + `PackStack`/atlas consumption), `M1-005` (legitimate Microsoft device-code OAuth/XBL/XSTS/JWT with injectable transport), `M1-006` (official BDS acceptance once supplied).
+4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
 
 ## 5. Useful context
 
-- Repo: `https://github.com/AmirShafi6819/BOL-rust` (public). Repo visibility was confirmed and disclosed to the user before any external code adaptation; none copied so far.
-- Host: 4 cores, ~4.8 GiB RAM; serial builds with `CARGO_BUILD_JOBS=2`; hardware GL via `radeonsi`, Vulkan only `llvmpipe`; `DISPLAY=:0.0` available.
+- Repo: `https://github.com/AmirShafi6819/BOL-rust` (public). Repo visibility was confirmed and disclosed before any external code adaptation; no code copied verbatim.
+- Host: 4 cores, ~4.8 GiB RAM; serial builds with `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=1`; hardware GL via `radeonsi`, Vulkan only `llvmpipe`; `DISPLAY=:0.0` available.
 - Shared target dir: `/home/amirhossein/Desktop/BOL-rust/target` via `CARGO_TARGET_DIR`.
 - `/tmp` is limited tmpfs; clean ephemeral files when full.
 - Running session log: `/tmp/opencode/session-progress.md`; durable log: repo `PROGRESS.md`.
