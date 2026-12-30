@@ -530,3 +530,9 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - **`bol-client`:** explicit `--online` flag (requires `--server`, conflicts with `--username`, explicit offline mode otherwise), background worker authenticates via device-code prompt then connects; cancellation on shutdown; `AuthFailed` logged with no offline fallback; 44 lib (3 new) + 5 `run_smoke` + 2 `server_smoke` tests.
 - **Docs:** `EV-054`; parity SYS-02/03/04/08/17; task-registry `M1-005`; roadmap; README; workspace architecture; `UNK-010` partial update; HANDOVER.
 - **Checks:** fmt clean, workspace clippy `-D warnings` clean; `bol-auth` 29, `bol-session` 4+4, `bol-client` 44 lib pass.
+
+## 2026-12-31 — M1-005 merged (PR #64)
+
+- `feat/m1-005-microsoft-auth` pushed; PR #64 opened; CI `check` x2 + `build` passed; merged as `44f79bc`; remote/local branch deleted; `main` fast-forwarded.
+- Merged tree on `main@44f79bc` re-verified with `tools/verify.sh` all 11 stages PASS in 101s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-005.log`).
+- Docs sync `docs/m1-005-integrated`: task-registry `INTEGRATED`; HANDOVER/README/roadmap updated. Next: live Microsoft sign-in requires the user's legitimate account (`bol-client --online --server ...`); `M1-006` official BDS acceptance blocked pending user-supplied BDS/endpoint.

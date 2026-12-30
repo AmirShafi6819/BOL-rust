@@ -1,9 +1,9 @@
-# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-004`, `M1-007` merged; `M1-005` ready for integration)
+# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-005`, `M1-007` merged; `M1-006` blocked on BDS / live sign-in)
 
 **Date:** 2026-12-31
-**Main verified at:** `0ead72d` (docs sync for M1-007)
+**Main verified at:** `44f79bc` (`Merge pull request #64`, M1-005 Microsoft/Xbox Live device-code authentication)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `feat/m1-005-microsoft-auth` (implementation, offline/online separation, deterministic auth tests; live account sign-in pending).
+**Active branch:** `docs/m1-005-integrated` (status sync only; next work awaits live Microsoft sign-in and official BDS).
 
 ## 1. What is done and verified
 
@@ -53,7 +53,8 @@
 - **Checks:** fmt clean; workspace clippy `-D warnings` clean; full 11-stage `tools/verify.sh` passed in 43s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-007.log`); CI `check` x2 + `build` green; merged as PR #62 (`3bd97d5`); merged `main` re-verified with all 11 stages in 144s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-007.log`).
 - **Limitations:** encrypted packs (`content_key` non-empty) are still downloaded/hash-verified as wire bytes but not decrypted and are skipped for cache/atlas; server pack changes only replace the atlas on the next `DownloadedPacks` delivery (current packs kept if rebuild fails); no live BDS pack transfer yet (`M1-006`); no Mojang assets committed.
 
-### M1-005: Legitimate Microsoft/Xbox Live device-code authentication
+### M1-005: Legitimate Microsoft/Xbox Live device-code authentication (PR #64, merged `44f79bc`)
+- **Merge:** `feat/m1-005-microsoft-auth` pushed; PR #64 opened; CI `check` x2 + `build` passed; merged as `44f79bc`; branch deleted. Full `tools/verify.sh` 11 stages passed on branch in 118s (`/tmp/opencode/bol-verify-m1-005.log`) and on merged `main` in 101s (`/tmp/opencode/bol-verify-main-m1-005.log`).
 - **ADR-0005** (Accepted) governs device-code Live Connect -> Xbox Live (P-256 `ProofKey` signatures) -> XSTS -> `multiplayer.minecraft.net/authentication` -> 3-link Mojang-rooted P-384 chain, explicit offline/online separation, Linux Secret Service caching, and secret redaction.
 - **`bol-auth`** (new modules `http.rs`, `proof_key.rs`, `credential_store.rs`, `client_data.rs`, `online.rs`, `microsoft.rs`; `offline.rs`/`jwt.rs`/`keys.rs` refactored):
   - Injectable `HttpTransport` (`ureq` + rustls/`webpki-roots` production, HTTPS-only, redirects disabled, timeouts; redacted zeroizing request/response), `CredentialStore` (`keyring` + pure-Rust `async-secret-service`/`async-io`/`crypto-rust` production + in-memory test store), `AuthEnvironment` (cancellation-aware system clock/sleep).
@@ -69,7 +70,7 @@
 
 | Milestone | Status |
 | :--- | :--- |
-| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` implemented/ready for integration (live account sign-in pending); `M1-006` blocked on BDS |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-006` blocked on BDS |
 | M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
@@ -91,10 +92,9 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 
 ## 4. Exact next task
 
-1. Commit/push/PR `feat/m1-005-microsoft-auth`, merge when CI/verify green, then docs sync `INTEGRATED` + PR hash.
-2. Ask the user to complete live Microsoft device-code sign-in with their legitimate account (`bol-client --online --server ...`), recording the online-mode acceptance result.
-3. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence (both offline and online mode).
-4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
+1. Ask the user to complete live Microsoft device-code sign-in with their legitimate account (`bol-client --online --server ...`), recording the online-mode acceptance result.
+2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence (both offline and online mode).
+3. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
 
 ## 5. Useful context
 

@@ -15,7 +15,7 @@
 
 ## Phase 3 — Engineering Foundation (`COMPLETE FOUNDATION`)
 - 15-crate Cargo workspace, CI verification, headless `bol-core`/`bol-codec`/`bol-nbt`/`bol-raknet`/`bol-protocol`/`bol-auth`/`bol-session`/`bol-world`/`bol-physics`/`bol-assets`/`bol-mesh`/`bol-render`/`bol-text` crates, plus `bol-cli`/`bol-client`.
-- `tools/verify.sh` 11-stage local verification gate (guards, fmt, workspace+feature clippy/tests/builds, real-window client smoke); full run passed on `726779c` (M1-001), `210c38a` (M1-002, rerun after an unrelated window-smoke flake), and `cb8028f` (M1-003), `feat/m1-004-client-server-flow` (M1-004), and `feat/m1-007-client-packs` (M1-007), and `feat/m1-005-microsoft-auth` (M1-005).
+- `tools/verify.sh` 11-stage local verification gate (guards, fmt, workspace+feature clippy/tests/builds, real-window client smoke); full run passed on `726779c` (M1-001), `210c38a` (M1-002, rerun after an unrelated window-smoke flake), and `cb8028f` (M1-003), `feat/m1-004-client-server-flow` (M1-004), and `feat/m1-007-client-packs` (M1-007), and `feat/m1-005-microsoft-auth`/`44f79bc` (M1-005).
 
 ## Phase 4 — Incremental Milestones (Dependency-Ordered)
 
@@ -23,7 +23,7 @@ Each milestone must be reachable in the real client, automated-tested, and verif
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec merged (PR #57); `M1-003` protocol + session pack negotiation/download merged (PR #58; client pack-stack/disk-cache wiring split to `M1-007`); `M1-004` client server connection flow (`--server`/`--username`/`--run-seconds`, background worker, graceful disconnect) merged (PR #60); `M1-007` bounded SHA-256 pack disk cache + server-pack `PackStack`/atlas consumption merged (PR #62); `M1-005` legitimate Microsoft/Xbox Live device-code authentication implemented/tested with deterministic fakes (live account sign-in pending); `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
+| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec merged (PR #57); `M1-003` protocol + session pack negotiation/download merged (PR #58; client pack-stack/disk-cache wiring split to `M1-007`); `M1-004` client server connection flow (`--server`/`--username`/`--run-seconds`, background worker, graceful disconnect) merged (PR #60); `M1-007` bounded SHA-256 pack disk cache + server-pack `PackStack`/atlas consumption merged (PR #62); `M1-005` legitimate Microsoft/Xbox Live device-code authentication merged (PR #64; deterministic tests, live account sign-in pending); `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
 | **M2** | Stream/render real server chunks, all block states, models, biome colors, lighting, fluids, sky | NOT STARTED |
 | **M3** | Movement/collision/swimming/climbing/camera/server corrections | NOT STARTED |
 | **M4** | Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/server forms | NOT STARTED |
