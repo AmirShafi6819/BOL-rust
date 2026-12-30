@@ -504,3 +504,14 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - `feat/m1-004-client-server-flow` pushed; PR #60 opened; CI checks (`check` x2, `build`) passed; merged as `3b3e66f`; remote/local branch deleted; `main` fast-forwarded.
 - Full `tools/verify.sh` passed all 11 stages in 81s on the feature branch (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-004.log`).
 - Task-registry `M1-004` marked `INTEGRATED`; docs/status sync branch `docs/m1-004-integrated`; next task `M1-007` (client pack on-disk cache + `PackStack`/atlas consumption).
+- Merged tree on `main@00bc34f` re-verified with `tools/verify.sh` all 11 stages PASS in 46s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-004.log`); earlier two runs hit a transient `SIGSEGV` in `bol-render --test material_passes` (passed standalone), consistent with prior GL/window flake.
+
+## 2026-12-30 — M1-007 client resource-pack cache + PackStack/atlas consumption
+
+- **Branch:** `feat/m1-007-client-packs` off `main@00bc34f`.
+- **`bol-assets`:** new `pack_cache.rs` (`PackCache`, `CachedPackInfo`, default bounds 64 entries/256 MiB per entry/512 MiB total; content-addressed `<sha256>.mcpack`; verify/reuse, atomic write, eviction, corruption deletion, symlink refusal) with `sha2 = 0.11` dep (already in lockfile, no layer change); 4 new unit tests (`bol-assets` 38 unit).
+- **`bol-session` test support:** `FakeBedrockServer::start_with_pack(bytes)` serves caller-provided synthetic pack archives.
+- **`bol-client` worker/UI:** `ServerMessage::DownloadedPacks` from `take_downloaded_resource_packs()`; `--pack-cache-dir DIR`; `apply_downloaded_packs` skips encrypted/non-resource packs with logs, parses `PackLayer::from_archive_bytes` (malformed reported nonfatally), caches verified bytes (`stored`/`reused`), combines CLI layers + server layers into `PackStack`, rebuilds/uploads terrain atlas; 41 lib unit (2 new) + 5 `run_smoke` + 2 `server_smoke` (new real-window two-run cache/atlas test).
+- **Docs synced:** task-registry `M1-007` `READY_FOR_INTEGRATION`, `EV-053`, workspace architecture (`sha2` dep note), parity SYS-08/09/17, roadmap, README, HANDOVER.
+- **Checks:** fmt clean; workspace clippy `-D warnings` clean; full `tools/verify.sh` all 11 stages passed in 43s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-007.log`).
+- **Next:** commit/push/PR for M1-007, merge when CI green, docs sync `INTEGRATED`, then M1-005 (Microsoft auth with injectable transport) and M1-006 (blocked on official BDS).

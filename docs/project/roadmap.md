@@ -6,7 +6,7 @@
 
 ## Phase 1 — Research & Recursive Discovery (`COMPLETE FOUNDATION; LIVING`)
 - Wave 1 research on Bedrock `1.21.51`/`1.21.50` protocol `766`, RakNet v11, auth flows, world/LevelDB, rendering/assets/UI.
-- Living taxonomy, evidence ledger (`EV-001`..`EV-052`), open-unknowns backlog, version delta matrix maintained under `docs/research/` and `docs/compatibility/`.
+- Living taxonomy, evidence ledger (`EV-001`..`EV-053`), open-unknowns backlog, version delta matrix maintained under `docs/research/` and `docs/compatibility/`.
 - Remaining unknowns stay explicitly flagged (e.g. `UNK-002` palette diff, `UNK-007`..`UNK-011`) and are resolved only with pinned references or live captures.
 
 ## Phase 2 — Architecture & ADRs (`COMPLETE FOUNDATION`)
@@ -15,7 +15,7 @@
 
 ## Phase 3 — Engineering Foundation (`COMPLETE FOUNDATION`)
 - 15-crate Cargo workspace, CI verification, headless `bol-core`/`bol-codec`/`bol-nbt`/`bol-raknet`/`bol-protocol`/`bol-auth`/`bol-session`/`bol-world`/`bol-physics`/`bol-assets`/`bol-mesh`/`bol-render`/`bol-text` crates, plus `bol-cli`/`bol-client`.
-- `tools/verify.sh` 11-stage local verification gate (guards, fmt, workspace+feature clippy/tests/builds, real-window client smoke); full run passed on `726779c` (M1-001), `210c38a` (M1-002, rerun after an unrelated window-smoke flake), and `cb8028f` (M1-003), and `feat/m1-004-client-server-flow` (M1-004).
+- `tools/verify.sh` 11-stage local verification gate (guards, fmt, workspace+feature clippy/tests/builds, real-window client smoke); full run passed on `726779c` (M1-001), `210c38a` (M1-002, rerun after an unrelated window-smoke flake), and `cb8028f` (M1-003), `feat/m1-004-client-server-flow` (M1-004), and `feat/m1-007-client-packs` (M1-007).
 
 ## Phase 4 — Incremental Milestones (Dependency-Ordered)
 
@@ -23,7 +23,7 @@ Each milestone must be reachable in the real client, automated-tested, and verif
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec merged (PR #57); `M1-003` protocol + session pack negotiation/download merged (PR #58; client pack-stack/disk-cache wiring split to `M1-007`); `M1-004` client server connection flow (`--server`/`--username`/`--run-seconds`, background worker, graceful disconnect) merged (PR #60); `M1-007` client pack cache/atlas wiring next; `M1-005` Microsoft auth; `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
+| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec merged (PR #57); `M1-003` protocol + session pack negotiation/download merged (PR #58; client pack-stack/disk-cache wiring split to `M1-007`); `M1-004` client server connection flow (`--server`/`--username`/`--run-seconds`, background worker, graceful disconnect) merged (PR #60); `M1-007` bounded SHA-256 pack disk cache + server-pack `PackStack`/atlas consumption implemented on `feat/m1-007-client-packs` (pending merge); `M1-005` Microsoft auth; `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
 | **M2** | Stream/render real server chunks, all block states, models, biome colors, lighting, fluids, sky | NOT STARTED |
 | **M3** | Movement/collision/swimming/climbing/camera/server corrections | NOT STARTED |
 | **M4** | Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/server forms | NOT STARTED |
