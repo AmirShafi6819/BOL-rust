@@ -100,7 +100,7 @@
 - **Responsibilities:** Chunk/SubChunk v8/v9 storage, `Data3D` biomes & heightmaps, LevelDB (`leveldb-mcpe` raw deflate type `4`) key layout & persistence, `digp`/`actorprefix`, block/item/biome registries.
 - **Children:**
   - `BOL.07.01` LevelDB chunk key codec (Overworld 9/10B, Nether/End 13/14B, tags `0x2B`–`0x41`, `0x76`) — `[STRONG]`, `Specified`
-  - `BOL.07.02` `digp` & `actorprefix` key codecs — `[VERIFIED]`, `Specified`
+  - `BOL.07.02` `digp` & `actorprefix` key codecs + modern actor storage (`digp` 8-byte key digests, global `actorprefix` LE NBT records, corpus-pinned key derivation, `0x41` version byte, `WorldStore` add/remove/load, `IMPL-031`) — `[VERIFIED]`, `Implemented` (legacy inline `0x32` entity list remains)
   - `BOL.07.03` SubChunk v8/v9 paletted storage (`bpb` `0/1/2/3/4/5/6/8/16`, `u32 LE` no-overflow packing, YZX `(x<<8)|(z<<4)|y`, multi-layer waterlogging, disk NBT vs network ZigZag palettes) — `[STRONG]`, `Specified`
   - `BOL.07.04` `Data3D` heightmap (256 × `i16 LE`) & 3D biome section reader — `[STRONG]` / `[HYPOTHESIS]`, `Specified`
   - `BOL.07.05` LevelDB storage engine adapter (`bedrock-crustaceans/leveldb` pure-Rust type `0/1/2/4` blocks) — `[VERIFIED]`, `Planned`

@@ -324,3 +324,21 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Tests: feature `leveldb-storage` unit 16 -> 17 (`list_worlds_sorts_valid_worlds_and_reports_skipped_candidates` with time/name/path tie-breaks, missing-db/malformed/missing-NetworkVersion skip errors, ignored file/symlink, missing/file/empty roots).
 - Docs synced: task-registry `IMPL-030`, parity `SYS-05`, evidence `EV-043`, taxonomy `BOL.07.06`, `HANDOVER.md`.
 - PR #49 opened against `main` (unmerged); docs sync commit records PR number and triggers PR CI.
+
+## 2026-12-30 — Wave 28 (IMPL-031) modern actor storage started
+
+- Reviewed all 17 open PRs and posted verdicts (stacked world PRs #46/#48/#49 approved merge order; #47 preferred IMPL-027; #38 canonical duplicate of #21; #40 supersedes #23; #39 preferred over #41 with CI workflow hunk removed; #45/#25/#37 superseded).
+- Branched `feat/wave28-actor-storage` from `feat/wave27-world-listing@51235c6` (stacked; `main == origin/main == 4d8d2a6`).
+- Verified format from Microsoft Learn "Actor Storage" (modern `digp<chunk key>` digest + global `actorprefix<8-byte storage key>` uncompressed LE NBT records) and `bedrock-crates/bedrock-rs` level actor module (digest = flat array of 8-byte keys, length multiple of 8; two corpus-proven storage-key derivation formulas keyed on `internalComponents`; embedded `EntityStorageKeyComponent.StorageKey` preference; `0x41` digest version = 1 byte).
+- Plan: add `bol-world::actors` codec (`ActorStorageKey`, `derive_actor_storage_key`, record-fallback derivation, `ActorDigest` unique ordered set, `ActorRecord` NBT LE unnamed compound with caps, digest-version byte), feature-gated `WorldStore` actor methods + `ChunkActors` resilient load, unit + integration + on-disk WorldDirectory lifecycle tests, docs `IMPL-031`/`EV-044`.
+
+## 2026-12-30 — IMPL-031 implementation complete (pre-commit)
+
+- `bol-nbt`: added `Tag::RawString(Vec<u8>)` so non-UTF-8 `TAG_String` payloads (actor embedded `StorageKey` bytes) round-trip losslessly in Disk LE and Network LE; valid UTF-8 still decodes to `Tag::String`; new raw string in existing roundtrip test.
+- `bol-world::actors`: added `ActorStorageKey`, derivation formulas A/B, `ActorRecord` (LE NBT cap/root/no-trailing), embedded key preference, `stamp_new_actor` with atomic validation, `ActorDigest` unique ordered keys (BTreeSet), flat 8-byte digest codec with 512 KiB cap, one-byte `0x41` version codec, `actorprefix` key codec, typed `ActorError`; exported in lib.
+- `bol-world::storage` (`leveldb-storage`): added `ActorStoreError`, `ChunkActors`, `WorldStore::{load_actor_digest,save_actor_digest,load_actor_record,save_actor_record,delete_actor_record,add_actor,remove_actor,load_chunk_actors,load_actor_digest_version,save_actor_digest_version}`; `add_actor` preflights full-digest capacity before record write; missing digest/record semantics typed; exported in lib.
+- Tests: new `crates/bol-world/tests/actor_storage.rs` (always-on codec + feature-gated WorldDirectory reopen/remove); `bol-world` feature unit 24 total (5 actors, 14 storage incl. full-digest capacity), `level_dat` 7 unchanged; `bol-nbt` 4.
+- Gates passed: fmt, workspace clippy, feature clippy, workspace tests, bol-world feature tests (24+2+7), check_layers 15 crates, check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-031`, evidence `EV-044`, parity `SYS-05`, taxonomy `BOL.07.02`, `UNK-006` note, `HANDOVER.md`.
+
+- PR #50 opened against `main` (unmerged, stacked on PR #49); docs synced and committed.

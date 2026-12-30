@@ -9,9 +9,15 @@
 //! This keeps `bol-world` consistent with ADR-0002's no-async-runtime-coupling principle
 //! (no `tokio`, unlike the crate's `leveldb-tokio` host).
 
+use crate::actors::{
+    ActorDigest, ActorError, ActorRecord, ActorStorageKey, decode_actor_digest_version,
+    encode_actor_digest_version, encode_actor_storage_key,
+};
+use crate::keys::{ChunkKeyTag, LevelDbKey, encode_chunk_key, encode_digp_key};
 use crate::level_dat::{
     LEVEL_DAT_FILE_NAME, LevelDat, LevelDatError, LevelDatFileError, WorldCreationOptions,
 };
+use bol_core::{ChunkPos, DimensionId};
 use leveldb::engine::{Engine, Input, OpId, Output, Request, Response, Time};
 use leveldb::{Error, ErrorKind, Options, ReadOptions, WriteOptions};
 use leveldb_files::{Files, Handles, MemFiles, StdFiles};
@@ -247,6 +253,244 @@ impl<F: Files> WorldStore<F> {
     /// Closes the database, optionally flushing the memtable first.
     pub fn close(mut self, flush: bool) -> Result<(), StorageError> {
         self.call(Request::Close { flush })?;
+        Ok(())
+    }
+}
+
+/// Errors from loading or saving modern actor storage in a [`WorldStore`].
+#[derive(Debug)]
+pub enum ActorStoreError {
+    /// Underlying LevelDB storage failure.
+    Storage(StorageError),
+    /// Actor digest/record codec failure.
+    Codec(ActorError),
+    /// [`WorldStore::add_actor`] was asked to add a key already in the chunk digest.
+    AlreadyInChunk {
+        /// Target chunk.
+        chunk: ChunkPos,
+        /// Target dimension.
+        dimension: DimensionId,
+        /// Storage key already referenced by the chunk digest.
+        key: ActorStorageKey,
+    },
+}
+
+impl std::fmt::Display for ActorStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(e) => write!(f, "actor storage error: {e}"),
+            Self::Codec(e) => write!(f, "actor codec error: {e}"),
+            Self::AlreadyInChunk {
+                chunk,
+                dimension,
+                key,
+            } => write!(
+                f,
+                "actor {key:?} is already in chunk ({}, {}) {}",
+                chunk.x,
+                chunk.z,
+                dimension.as_i32()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ActorStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(e) => Some(e),
+            Self::Codec(e) => Some(e),
+            Self::AlreadyInChunk { .. } => None,
+        }
+    }
+}
+
+impl From<StorageError> for ActorStoreError {
+    fn from(value: StorageError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+impl From<ActorError> for ActorStoreError {
+    fn from(value: ActorError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+/// Resolution of one chunk's `digp` digest against its `actorprefix` records.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChunkActors {
+    /// Digest entries resolved to decoded actor records, in digest order.
+    pub present: Vec<(ActorStorageKey, ActorRecord)>,
+    /// Digest entries whose `actorprefix` record is absent (dangling digest).
+    pub missing: Vec<ActorStorageKey>,
+}
+
+fn actor_digest_version_key(chunk: ChunkPos, dimension: DimensionId) -> Vec<u8> {
+    encode_chunk_key(LevelDbKey {
+        chunk,
+        dimension,
+        tag: ChunkKeyTag::ActorDigestVersion as u8,
+        subchunk_y: None,
+    })
+}
+
+impl<F: Files> WorldStore<F> {
+    /// Loads and validates a chunk's `digp` digest; a missing key yields an
+    /// empty digest.
+    pub fn load_actor_digest(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+    ) -> Result<ActorDigest, ActorStoreError> {
+        let key = encode_digp_key(chunk, dimension);
+        match self.get(&key)? {
+            Some(bytes) => Ok(ActorDigest::decode(&bytes)?),
+            None => Ok(ActorDigest::new()),
+        }
+    }
+
+    /// Encodes and writes a chunk's `digp` digest.
+    pub fn save_actor_digest(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+        digest: &ActorDigest,
+    ) -> Result<(), ActorStoreError> {
+        let key = encode_digp_key(chunk, dimension);
+        let value = digest.encode()?;
+        self.put(&key, &value)?;
+        Ok(())
+    }
+
+    /// Loads and decodes an `actorprefix` record, or `None` if absent.
+    pub fn load_actor_record(
+        &mut self,
+        key: ActorStorageKey,
+    ) -> Result<Option<ActorRecord>, ActorStoreError> {
+        let db_key = encode_actor_storage_key(key);
+        match self.get(&db_key)? {
+            Some(bytes) => Ok(Some(ActorRecord::decode(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Encodes and writes an `actorprefix` record.
+    pub fn save_actor_record(
+        &mut self,
+        key: ActorStorageKey,
+        record: &ActorRecord,
+    ) -> Result<(), ActorStoreError> {
+        let db_key = encode_actor_storage_key(key);
+        let value = record.encode()?;
+        self.put(&db_key, &value)?;
+        Ok(())
+    }
+
+    /// Deletes an `actorprefix` record, returning whether it existed.
+    pub fn delete_actor_record(&mut self, key: ActorStorageKey) -> Result<bool, ActorStoreError> {
+        let db_key = encode_actor_storage_key(key);
+        let existed = self.get(&db_key)?.is_some();
+        if existed {
+            self.delete(&db_key)?;
+        }
+        Ok(existed)
+    }
+
+    /// Adds `record` under `key` and appends the key to the chunk's digest.
+    ///
+    /// Fails with [`ActorStoreError::AlreadyInChunk`] (without modifying the
+    /// record or digest) when the digest already lists `key`. The record is
+    /// written before the digest entry so a failure never leaves a digest
+    /// entry pointing at unwritten data.
+    pub fn add_actor(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+        key: ActorStorageKey,
+        record: &ActorRecord,
+    ) -> Result<(), ActorStoreError> {
+        let mut digest = self.load_actor_digest(chunk, dimension)?;
+        if digest.contains(&key) {
+            return Err(ActorStoreError::AlreadyInChunk {
+                chunk,
+                dimension,
+                key,
+            });
+        }
+        digest.insert(key);
+        // Validate the enlarged digest before writing the record so a full
+        // digest never leaves an orphan unindexed actor record behind.
+        let digest_bytes = digest.encode()?;
+        self.save_actor_record(key, record)?;
+        let digest_key = encode_digp_key(chunk, dimension);
+        self.put(&digest_key, &digest_bytes)?;
+        Ok(())
+    }
+
+    /// Removes `key` from the chunk digest and deletes its `actorprefix`
+    /// record, returning `false` (without touching the record) if the digest
+    /// did not reference it.
+    ///
+    /// The updated digest is written before the record is deleted, so a
+    /// failure never leaves a digest entry pointing at a removed record.
+    pub fn remove_actor(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+        key: ActorStorageKey,
+    ) -> Result<bool, ActorStoreError> {
+        let mut digest = self.load_actor_digest(chunk, dimension)?;
+        if !digest.remove(&key) {
+            return Ok(false);
+        }
+        self.save_actor_digest(chunk, dimension, &digest)?;
+        self.delete_actor_record(key)?;
+        Ok(true)
+    }
+
+    /// Resolves every `digp` entry for `chunk`/`dimension` into either a
+    /// decoded actor record ([`ChunkActors::present`]) or a missing record
+    /// marker ([`ChunkActors::missing`]). Malformed digests/records are errors.
+    pub fn load_chunk_actors(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+    ) -> Result<ChunkActors, ActorStoreError> {
+        let digest = self.load_actor_digest(chunk, dimension)?;
+        let mut actors = ChunkActors::default();
+        for key in digest.keys() {
+            match self.load_actor_record(*key)? {
+                Some(record) => actors.present.push((*key, record)),
+                None => actors.missing.push(*key),
+            }
+        }
+        Ok(actors)
+    }
+
+    /// Loads the optional `0x41` digest-version byte for a chunk, or `None`
+    /// if the record is absent.
+    pub fn load_actor_digest_version(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+    ) -> Result<Option<u8>, ActorStoreError> {
+        let key = actor_digest_version_key(chunk, dimension);
+        match self.get(&key)? {
+            Some(bytes) => Ok(Some(decode_actor_digest_version(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Writes the one-byte `0x41` digest-version record for a chunk.
+    pub fn save_actor_digest_version(
+        &mut self,
+        chunk: ChunkPos,
+        dimension: DimensionId,
+        version: u8,
+    ) -> Result<(), ActorStoreError> {
+        let key = actor_digest_version_key(chunk, dimension);
+        self.put(&key, &encode_actor_digest_version(version))?;
         Ok(())
     }
 }
@@ -1158,6 +1402,293 @@ mod tests {
         assert!(empty.skipped.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn actor_storage_persists_digests_records_and_versions_across_world_reopen() {
+        use crate::actors::{
+            ACTOR_DIGEST_PREFIX, ActorError, ActorStorageKey, derive_actor_storage_key,
+            encode_actor_storage_key,
+        };
+        use crate::level_dat::WorldCreationOptions;
+        use bol_nbt::Tag;
+        use std::collections::BTreeMap;
+
+        let root = temp_world_root("actor-storage");
+        let options = WorldCreationOptions::new("Actor World", 7).with_last_played(0);
+        let mut world = WorldDirectory::create(&root, &options).expect("create actor world");
+
+        let overworld = (ChunkPos::new(0, 0), DimensionId::Overworld);
+        let nether = (ChunkPos::new(1, -2), DimensionId::Nether);
+
+        let mut zombie = ActorRecord::new();
+        zombie.insert("UniqueID", Tag::Long(0x0000_0001_0000_000A));
+        zombie.insert("internalComponents", Tag::Compound(BTreeMap::new()));
+        zombie.insert("Identifier", Tag::String("minecraft:zombie".to_owned()));
+        let zombie_key = zombie.storage_key().expect("zombie storage key");
+        assert_eq!(
+            zombie_key,
+            derive_actor_storage_key(0x0000_0001_0000_000A, true)
+        );
+
+        let mut painting = ActorRecord::new();
+        painting.insert("UniqueID", Tag::Long(42));
+        painting.insert("Identifier", Tag::String("minecraft:painting".to_owned()));
+        let painting_key = painting.storage_key().expect("painting storage key");
+        assert_eq!(painting_key, derive_actor_storage_key(42, false));
+
+        let mut piglin = ActorRecord::new();
+        piglin.insert("UniqueID", Tag::Long(99));
+        piglin.insert("internalComponents", Tag::Compound(BTreeMap::new()));
+        let piglin_key = piglin.storage_key().expect("piglin storage key");
+
+        world
+            .store_mut()
+            .add_actor(overworld.0, overworld.1, zombie_key, &zombie)
+            .expect("add zombie");
+        world
+            .store_mut()
+            .add_actor(overworld.0, overworld.1, painting_key, &painting)
+            .expect("add painting");
+        world
+            .store_mut()
+            .add_actor(nether.0, nether.1, piglin_key, &piglin)
+            .expect("add piglin");
+
+        // Duplicate add is rejected without overwriting the existing record.
+        let mut replacement = ActorRecord::new();
+        replacement.insert("Identifier", Tag::String("minecraft:creeper".to_owned()));
+        assert!(matches!(
+            world
+                .store_mut()
+                .add_actor(overworld.0, overworld.1, zombie_key, &replacement),
+            Err(ActorStoreError::AlreadyInChunk { key, .. }) if key == zombie_key
+        ));
+        assert_eq!(
+            world
+                .store_mut()
+                .load_actor_record(zombie_key)
+                .expect("load zombie"),
+            Some(zombie.clone())
+        );
+
+        // Raw key lengths match the on-disk layouts.
+        let digp_raw = world
+            .store_mut()
+            .get(&crate::keys::encode_digp_key(overworld.0, overworld.1))
+            .expect("read digp")
+            .expect("digp present");
+        assert_eq!(digp_raw.len(), 16);
+        let nether_digp = world
+            .store_mut()
+            .get(&crate::keys::encode_digp_key(nether.0, nether.1))
+            .expect("read nether digp")
+            .expect("nether digp present");
+        assert_eq!(nether_digp.len(), 8);
+        assert!(
+            crate::keys::encode_digp_key(overworld.0, overworld.1).starts_with(ACTOR_DIGEST_PREFIX)
+        );
+        let actor_db_key = encode_actor_storage_key(zombie_key);
+        assert_eq!(actor_db_key.len(), 19);
+        assert!(world.store_mut().get(&actor_db_key).unwrap().is_some());
+
+        world
+            .store_mut()
+            .save_actor_digest_version(overworld.0, overworld.1, 0)
+            .expect("save digest version");
+        assert_eq!(
+            world
+                .store_mut()
+                .load_actor_digest_version(overworld.0, overworld.1)
+                .expect("load digest version"),
+            Some(0)
+        );
+        assert_eq!(
+            world
+                .store_mut()
+                .load_actor_digest_version(nether.0, nether.1)
+                .expect("missing digest version"),
+            None
+        );
+
+        let digest = world
+            .store_mut()
+            .load_actor_digest(overworld.0, overworld.1)
+            .expect("load digest");
+        assert_eq!(digest.keys(), &[zombie_key, painting_key]);
+        let chunk_actors = world
+            .store_mut()
+            .load_chunk_actors(overworld.0, overworld.1)
+            .expect("load overworld actors");
+        assert_eq!(
+            chunk_actors.present,
+            vec![
+                (zombie_key, zombie.clone()),
+                (painting_key, painting.clone()),
+            ]
+        );
+        assert!(chunk_actors.missing.is_empty());
+        let nether_actors = world
+            .store_mut()
+            .load_chunk_actors(nether.0, nether.1)
+            .expect("load nether actors");
+        assert_eq!(nether_actors.present, vec![(piglin_key, piglin.clone())]);
+
+        // Missing digest for an untouched chunk is empty; missing actor record returns None.
+        assert_eq!(
+            world
+                .store_mut()
+                .load_actor_digest(ChunkPos::new(9, 9), DimensionId::End)
+                .expect("empty digest"),
+            ActorDigest::new()
+        );
+        assert_eq!(
+            world
+                .store_mut()
+                .load_actor_record(ActorStorageKey::from_bytes([9; 8]))
+                .expect("missing actor"),
+            None
+        );
+
+        world.close(true).expect("close actor world");
+
+        let mut reopened = WorldDirectory::open_existing(&root).expect("reopen actor world");
+        assert_eq!(
+            reopened
+                .store_mut()
+                .load_actor_digest_version(overworld.0, overworld.1)
+                .expect("reload digest version"),
+            Some(0)
+        );
+        let reopened_actors = reopened
+            .store_mut()
+            .load_chunk_actors(overworld.0, overworld.1)
+            .expect("reload overworld actors");
+        assert_eq!(
+            reopened_actors.present,
+            vec![(zombie_key, zombie), (painting_key, painting)]
+        );
+        assert_eq!(
+            reopened
+                .store_mut()
+                .load_chunk_actors(nether.0, nether.1)
+                .expect("reload nether actors")
+                .present,
+            vec![(piglin_key, piglin)]
+        );
+
+        // Removing the zombie updates both digest and record; removing again is false.
+        assert!(
+            reopened
+                .store_mut()
+                .remove_actor(overworld.0, overworld.1, zombie_key)
+                .expect("remove zombie")
+        );
+        assert_eq!(
+            reopened
+                .store_mut()
+                .load_actor_record(zombie_key)
+                .expect("removed actor"),
+            None
+        );
+        assert!(
+            !reopened
+                .store_mut()
+                .remove_actor(overworld.0, overworld.1, zombie_key)
+                .expect("remove missing actor")
+        );
+
+        // A digest entry pointing at a missing record is surfaced as missing,
+        // not an error; malformed digest/record values are typed errors.
+        let mut dangling = reopened
+            .store_mut()
+            .load_actor_digest(overworld.0, overworld.1)
+            .expect("load digest after remove");
+        dangling.insert(zombie_key);
+        reopened
+            .store_mut()
+            .save_actor_digest(overworld.0, overworld.1, &dangling)
+            .expect("save dangling digest");
+        let chunk_actors = reopened
+            .store_mut()
+            .load_chunk_actors(overworld.0, overworld.1)
+            .expect("load dangling chunk actors");
+        assert_eq!(chunk_actors.present.len(), 1);
+        assert_eq!(chunk_actors.missing, vec![zombie_key]);
+
+        let malformed_chunk = ChunkPos::new(5, 5);
+        reopened
+            .store_mut()
+            .put(
+                &crate::keys::encode_digp_key(malformed_chunk, DimensionId::Overworld),
+                &[1, 2, 3],
+            )
+            .expect("put malformed digest");
+        assert!(matches!(
+            reopened
+                .store_mut()
+                .load_actor_digest(malformed_chunk, DimensionId::Overworld),
+            Err(ActorStoreError::Codec(
+                ActorError::DigestLengthNotMultipleOfEight { len: 3 }
+            ))
+        ));
+
+        let malformed_actor_key = ActorStorageKey::from_bytes([0xAB; 8]);
+        reopened
+            .store_mut()
+            .put(
+                &encode_actor_storage_key(malformed_actor_key),
+                &[0x0A, 0x00, 0x00],
+            )
+            .expect("put malformed actor");
+        assert!(matches!(
+            reopened.store_mut().load_actor_record(malformed_actor_key),
+            Err(ActorStoreError::Codec(ActorError::Nbt(_)))
+        ));
+
+        reopened.close(true).expect("close reopened actor world");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn full_actor_digest_rejects_add_without_orphan_record() {
+        use crate::actors::{
+            MAX_ACTOR_DIGEST_BYTES, MAX_ACTOR_DIGEST_ENTRIES, encode_actor_digest,
+        };
+        use bol_nbt::Tag;
+
+        let mut store = WorldStore::open_in_memory().expect("open in-memory store");
+        let chunk = ChunkPos::new(3, 4);
+        let dimension = DimensionId::Nether;
+        let keys: Vec<ActorStorageKey> = (0..MAX_ACTOR_DIGEST_ENTRIES as u64)
+            .map(|index| ActorStorageKey::from_bytes(index.to_le_bytes()))
+            .collect();
+        let raw = encode_actor_digest(&keys).expect("encode full digest");
+        assert_eq!(raw.len(), MAX_ACTOR_DIGEST_BYTES);
+        let digest = ActorDigest::decode(&raw).expect("decode full digest");
+        assert_eq!(digest.len(), MAX_ACTOR_DIGEST_ENTRIES);
+        store
+            .save_actor_digest(chunk, dimension, &digest)
+            .expect("save full digest");
+
+        let extra = ActorStorageKey::from_bytes(u64::MAX.to_le_bytes());
+        assert!(!digest.contains(&extra));
+        let mut record = ActorRecord::new();
+        record.insert("Identifier", Tag::String("minecraft:zombie".to_owned()));
+        assert!(matches!(
+            store.add_actor(chunk, dimension, extra, &record),
+            Err(ActorStoreError::Codec(ActorError::DigestTooLarge { len, limit }))
+                if len == MAX_ACTOR_DIGEST_BYTES + 8 && limit == MAX_ACTOR_DIGEST_BYTES
+        ));
+        // No orphan actor record was written, and the digest is unchanged.
+        assert_eq!(store.load_actor_record(extra).expect("load extra"), None);
+        assert_eq!(
+            store
+                .load_actor_digest(chunk, dimension)
+                .expect("reload digest")
+                .len(),
+            MAX_ACTOR_DIGEST_ENTRIES
+        );
     }
 
     #[test]

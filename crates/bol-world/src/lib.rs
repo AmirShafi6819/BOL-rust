@@ -1,16 +1,26 @@
 //! Bedrock Edition (`1.21.50` / `1.21.51`) world format codecs:
 //! - LevelDB chunk & actor (`digp`/`actorprefix`) key layouts
+//! - Modern actor storage (`digp` digests + `actorprefix` NBT records, `IMPL-031`)
 //! - SubChunk v8/v9 multi-layer paletted storage (`u32 LE` no-overflow packing, YZX order)
 //! - `Data3D` heightmap (`256 x i16 LE`) header parsing
 //! - `level.dat` 8-byte header + Little-Endian NBT world metadata (bounded file I/O)
 //! - On-disk `WorldDirectory` (`level.dat` + `db/`) with `WorldStore`, creation defaults, and save/delete lifecycle (feature `leveldb-storage`)
 
+pub mod actors;
 pub mod keys;
 pub mod level_dat;
 #[cfg(feature = "leveldb-storage")]
 pub mod storage;
 pub mod subchunk;
 
+pub use actors::{
+    ACTOR_DIGEST_PREFIX, ACTOR_DIGEST_VERSION_TAG, ACTOR_PREFIX, ACTOR_STORAGE_KEY_LEN,
+    ActorDigest, ActorError, ActorRecord, ActorStorageKey, MAX_ACTOR_DIGEST_BYTES,
+    MAX_ACTOR_DIGEST_ENTRIES, MAX_ACTOR_RECORD_BYTES, actor_storage_key_for_record,
+    decode_actor_digest, decode_actor_digest_version, decode_actor_storage_key,
+    derive_actor_storage_key, encode_actor_digest, encode_actor_digest_version,
+    encode_actor_storage_key,
+};
 pub use keys::{
     ChunkKeyTag, LevelDbKey, decode_actor_key, decode_chunk_key, encode_actor_key,
     encode_chunk_key, encode_digp_key,
@@ -23,7 +33,7 @@ pub use level_dat::{
 };
 #[cfg(feature = "leveldb-storage")]
 pub use storage::{
-    SkippedWorld, StorageError, WORLD_DB_DIR_NAME, WorldDirectory, WorldDirectoryError, WorldInfo,
-    WorldList, WorldStore, is_valid_world_dir, list_worlds,
+    ActorStoreError, ChunkActors, SkippedWorld, StorageError, WORLD_DB_DIR_NAME, WorldDirectory,
+    WorldDirectoryError, WorldInfo, WorldList, WorldStore, is_valid_world_dir, list_worlds,
 };
 pub use subchunk::{PalettedStorage, SUBCHUNK_VOLUME, SubChunk, SubChunkError, yzx_index};
