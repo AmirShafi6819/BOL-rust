@@ -498,3 +498,9 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - **Docs synced:** `EV-051`, `EV-052`, task-registry `M1-004` (`READY_FOR_INTEGRATION`), parity matrix SYS-01/03/08/17 (`bol-client` 39 lib + 6 integration), roadmap (`ADR-0009`, evidence range), README status, workspace architecture, HANDOVER.
 - **Checks:** `bol-session` 4 unit + 2 integration; `bol-client` 39 lib + 6 integration; fmt + workspace clippy `-D warnings`; full `tools/verify.sh` all 11 stages passed in 81s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-004.log`). Earlier verify attempts hit pre-existing X11 capture/pointer flake plus one transient SIGSEGV in a smoke subprocess, resolved by `EV-052`/rerun.
 - **Next:** commit/push/PR for M1-004; merge when CI green; docs sync `INTEGRATED`; then `M1-007` client pack cache + `PackStack`/atlas consumption.
+
+## 2026-12-30 — M1-004 merged (PR #60)
+
+- `feat/m1-004-client-server-flow` pushed; PR #60 opened; CI checks (`check` x2, `build`) passed; merged as `3b3e66f`; remote/local branch deleted; `main` fast-forwarded.
+- Full `tools/verify.sh` passed all 11 stages in 81s on the feature branch (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-004.log`).
+- Task-registry `M1-004` marked `INTEGRATED`; docs/status sync branch `docs/m1-004-integrated`; next task `M1-007` (client pack on-disk cache + `PackStack`/atlas consumption).
