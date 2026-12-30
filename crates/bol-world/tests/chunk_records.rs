@@ -144,7 +144,7 @@ fn data3d_and_signed_y_chunk_column_roundtrip_through_record_store() {
     );
     let mut bad_column = column.clone();
     bad_column.data3d.as_mut().unwrap().sections.pop();
-    let before = store.0.len();
+    let before = store.0.clone();
     assert!(matches!(
         store_chunk(&mut store, &bad_column),
         Err(ChunkError::Data3D(Data3DError::WrongSectionCount {
@@ -152,7 +152,21 @@ fn data3d_and_signed_y_chunk_column_roundtrip_through_record_store() {
             actual: 23
         }))
     ));
-    assert_eq!(store.0.len(), before, "failed store must not write records");
+    assert_eq!(store.0, before, "failed store must not write records");
+    let mut invalid = column.clone();
+    invalid.subchunks.clear();
+    invalid.block_entities.push(BTreeMap::from([(
+        "mixed".into(),
+        Tag::List(vec![Tag::Long(2), Tag::Byte(1)]),
+    )]));
+    assert!(matches!(
+        store_chunk(&mut store, &invalid),
+        Err(ChunkError::Nbt(bol_nbt::NbtError::MixedList { .. }))
+    ));
+    assert_eq!(
+        store.0, before,
+        "a malformed second record must preserve all keys and values"
+    );
 
     assert!(delete_chunk(&mut store, pos, dim).expect("delete column"));
     assert!(store.0.is_empty());

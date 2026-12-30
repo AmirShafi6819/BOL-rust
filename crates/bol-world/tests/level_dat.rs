@@ -274,6 +274,19 @@ fn level_dat_encode_cap_and_atomic_write_preserves_existing_file() {
     dat.write_to_file(&path).expect("write golden level.dat");
     assert_eq!(fs::read(&path).expect("read golden file"), golden);
 
+    let mut invalid = dat.clone();
+    invalid
+        .data
+        .insert("mixed".into(), Tag::List(vec![Tag::Int(1), Tag::Long(2)]));
+    assert!(matches!(
+        invalid.write_to_file(&path),
+        Err(LevelDatFileError::Codec(LevelDatError::Nbt(
+            NbtError::MixedList { index: 1, .. }
+        )))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), golden);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
     let mut huge_data = BTreeMap::new();
     huge_data.insert(
         "Pad".to_owned(),

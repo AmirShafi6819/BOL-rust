@@ -2,7 +2,9 @@
 //! and `Data3D` heightmap parsing.
 
 use bol_codec::{ByteReader, ByteWriter, CodecError};
-use bol_nbt::{DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_named_root};
+use bol_nbt::{
+    DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_disk_compound,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -274,12 +276,7 @@ impl PalettedStorage {
             match entry {
                 PaletteEntry::Runtime(id) => w.write_var_i32(*id),
                 PaletteEntry::Persistent(map) => {
-                    write_named_root(
-                        w,
-                        "",
-                        &Tag::Compound(map.clone()),
-                        NbtEncoding::LittleEndian,
-                    );
+                    write_disk_compound(w, map, usize::MAX)?;
                 }
             }
         }

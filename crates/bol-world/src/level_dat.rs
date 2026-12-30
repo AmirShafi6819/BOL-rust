@@ -16,7 +16,9 @@
 
 use bol_codec::{ByteReader, ByteWriter, CodecError};
 use bol_core::{PROTOCOL_VERSION_766, TargetVersion};
-use bol_nbt::{DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_named_root};
+use bol_nbt::{
+    DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_disk_compound,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -376,18 +378,14 @@ impl LevelDat {
     /// Encodes this `level.dat` file with its bounded 8-byte LE header.
     pub fn encode(&self) -> Result<Vec<u8>, LevelDatError> {
         let mut nbt = ByteWriter::new();
-        write_named_root(
-            &mut nbt,
-            "",
-            &Tag::Compound(self.data.clone()),
-            NbtEncoding::LittleEndian,
-        );
-        if nbt.len() > MAX_LEVEL_DAT_BYTES {
-            return Err(LevelDatError::PayloadTooLarge {
-                len: nbt.len(),
-                limit: MAX_LEVEL_DAT_BYTES,
-            });
-        }
+        write_disk_compound(&mut nbt, &self.data, MAX_LEVEL_DAT_BYTES).map_err(
+            |err| match err {
+                NbtError::OutputTooLarge { len, limit } => {
+                    LevelDatError::PayloadTooLarge { len, limit }
+                }
+                other => LevelDatError::Nbt(other),
+            },
+        )?;
         let nbt_len = i32::try_from(nbt.len()).map_err(|_| LevelDatError::PayloadTooLarge {
             len: nbt.len(),
             limit: MAX_LEVEL_DAT_BYTES,

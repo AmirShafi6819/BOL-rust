@@ -19,7 +19,9 @@
 
 use bol_codec::{ByteReader, ByteWriter};
 use bol_core::{ChunkPos, DimensionId};
-use bol_nbt::{DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_named_root};
+use bol_nbt::{
+    DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_disk_compound,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -424,18 +426,14 @@ fn decode_block_entities(bytes: &[u8]) -> Result<Vec<BTreeMap<String, Tag>>, Chu
 fn encode_block_entities(entities: &[BTreeMap<String, Tag>]) -> Result<Vec<u8>, ChunkError> {
     let mut writer = ByteWriter::new();
     for entity in entities {
-        write_named_root(
-            &mut writer,
-            "",
-            &Tag::Compound(entity.clone()),
-            NbtEncoding::LittleEndian,
-        );
-        if writer.len() > MAX_BLOCK_ENTITIES_BYTES {
-            return Err(ChunkError::BlockEntitiesTooLarge {
-                len: writer.len(),
-                limit: MAX_BLOCK_ENTITIES_BYTES,
-            });
-        }
+        write_disk_compound(&mut writer, entity, MAX_BLOCK_ENTITIES_BYTES).map_err(
+            |err| match err {
+                NbtError::OutputTooLarge { len, limit } => {
+                    ChunkError::BlockEntitiesTooLarge { len, limit }
+                }
+                other => ChunkError::Nbt(other),
+            },
+        )?;
     }
     Ok(writer.into_bytes())
 }
@@ -1065,7 +1063,8 @@ mod tests {
             )
             .unwrap();
         let mut bad_entity = ByteWriter::new();
-        write_named_root(&mut bad_entity, "", &Tag::Int(7), NbtEncoding::LittleEndian);
+        bol_nbt::write_named_root(&mut bad_entity, "", &Tag::Int(7), NbtEncoding::LittleEndian)
+            .unwrap();
         store
             .put_record(
                 &key_bytes(pos, dim, ChunkKeyTag::BlockEntity as u8, None),
