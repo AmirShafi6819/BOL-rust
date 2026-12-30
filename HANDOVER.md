@@ -1,10 +1,10 @@
 # HANDOVER — M1-002 integrated on main; M2-001 chunk streaming on PR #53
 
 **Date:** 2026-12-30
-**Branch / PR:** `arena/ada16544-bol-rust` (PR #53, onto `main` = `cb8028f`, which adds PR #57 full `StartGame` codec and PR #58 M1-003 resource-pack transfer; PR #59 = M1-003 docs, open)
+**Branch / PR:** `arena/ada16544-bol-rust` (PR #53, onto `main` = `cb8028f`, which adds PR #57 full `StartGame` codec and PR #58 M1-003 resource-pack transfer; PR #59 = M1-003 docs, merged)
 **Scope:** PR #53 carries the M2-001 chunk-streaming increment (session `LevelChunk` capture + `ChunkColumn` assembly + driver passthrough) on top of the merged M1-001 connection driver (#55), docs reconciliation (#56), M1-002 full `StartGame` codec (#57), and M1-003 resource-pack transfer (#58). The earlier standalone client connect mode was superseded by M1-001's `ClientConnection` and removed from the branch (M1-004 stays `DISCOVERED` for a client-facing flow on top of the driver).
 
-## 1. What is on this branch (vs main `cb8028f`)
+## 1. What is on this branch (vs main `9ca8933`)
 
 - **`crates/bol-session`**: `LEVEL_CHUNK_ID` capture in `Spawning`/`Playing` (bounded `MAX_PENDING_CHUNKS = 4096`, `SessionError::ChunkQueueOverflow`), `take_chunks`/`pending_chunks` on `GameClientSession` AND `ClientConnection` passthrough, `LevelChunk` + `SUBCHUNK_REQUEST_MODE_*` re-exports (no direct client->protocol edge), loopback test extended with chunk capture/drain asserts. Merged cleanly on top of #57's full-`StartGame` session wiring.
 - **`crates/bol-world`**: `chunk_from_network_payload` (SubChunk records via `SubChunk::decode_prefix`, tag-less `Data3D` via `Data3D::decode_prefix`, Network LE NBT block entities), `ByteReader::advance`, `ChunkError::NetworkPayloadTruncated`; 3 new network-payload tests.

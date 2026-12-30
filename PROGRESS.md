@@ -495,3 +495,9 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
   - Limitation recorded: encrypted `content_key` packs downloaded/verified as wire bytes but not decrypted; on-disk cache/client consumption deferred to `M1-007`; live BDS acceptance still blocked (`M1-006`).
 - Local checks passed so far: `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p bol-protocol`, `cargo test -p bol-session`.
 - **Next:** run full `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh` on `feat/m1-003-resource-packs`, commit/push/PR, merge when green; then `M1-004` `bol-client --server host:port` connection flow.
+
+## 2026-12-30 — M1-003 merged (PR #58)
+
+- `feat/m1-003-resource-packs` pushed; PR #58 opened; CI checks (`check` x2, `build`) passed; merged as `cb8028f`; remote/local branch deleted; `main` fast-forwarded.
+- Full `tools/verify.sh` passed all 11 stages in 188s on the feature branch (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-003.log`); merged tree re-verified on `docs/m1-003-integrated`.
+- Task-registry `M1-003` marked `INTEGRATED`; PR #58 merge recorded; `M1-007` tracked as follow-up; next task `M1-004` (`bol-client --server host:port` connection flow).
