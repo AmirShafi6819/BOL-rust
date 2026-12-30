@@ -43,6 +43,10 @@ pub struct FakeServerReport {
     pub request_network_settings_protocol: Option<i32>,
     /// `client_protocol` from the client's `Login` (`0x01`).
     pub login_protocol: Option<i32>,
+    /// Raw login identity chain JSON received in `Login` (`0x01`).
+    pub login_chain_json: Option<String>,
+    /// Raw `clientData` JWT received in `Login` (`0x01`).
+    pub login_client_data_jwt: Option<String>,
     /// Whether `ClientToServerHandshake` (`0x04`) was received.
     pub client_handshake_seen: bool,
     /// Pack IDs sent in the client's `ResourcePackClientResponse(SendPacks)`.
@@ -311,6 +315,8 @@ impl FakeServer {
                 LOGIN_ID => {
                     let login = Login::decode(&packet).map_err(|e| e.to_string())?;
                     self.report.login_protocol = Some(login.client_protocol);
+                    self.report.login_chain_json = Some(login.chain_json.clone());
+                    self.report.login_client_data_jwt = Some(login.client_data_jwt.clone());
                     let (client_header, _) = verify_es384_jwt(&login.client_data_jwt, None)
                         .map_err(|e| format!("clientData JWT verify failed: {e}"))?;
                     let handshake_jwt = sign_es384_jwt(

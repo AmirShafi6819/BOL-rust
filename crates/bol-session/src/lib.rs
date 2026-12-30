@@ -12,19 +12,24 @@
 //! [`connection`] provides the live UDP driver over `std::net::UdpSocket`.
 
 pub mod connection;
+/// Microsoft/Xbox Live authentication coordination for client sessions.
+pub mod online_auth;
 /// Loopback fake Bedrock server for integration tests (`test-support` feature only).
 #[cfg(feature = "test-support")]
 pub mod testing;
 
+pub use bol_auth::{
+    AuthError, AuthMode, AuthTitle, DeviceCodePrompt, MicrosoftAuthContext,
+    MicrosoftAuthCredentials, SessionKeyPair,
+};
+pub use bol_core::TargetVersion;
 pub use connection::{ClientConnection, ConnectionConfig, ConnectionError, ConnectionEvent};
+pub use online_auth::{OnlineAuthMaterial, OnlineAuthenticator};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bol_auth::{
-    AuthError, OfflineLoginRequest, SessionKeyPair, build_offline_login, verify_es384_jwt,
-};
+use bol_auth::{OfflineLoginRequest, build_offline_login, verify_es384_jwt};
 use bol_codec::{ByteReader, PacketHeader};
-use bol_core::TargetVersion;
 use bol_protocol::{
     BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
     ClientToServerHandshake, DISCONNECT_ID, Disconnect, Login, MAX_RESOURCE_PACK_CHUNK_BYTES,
@@ -201,10 +206,16 @@ pub enum GameSessionPhase {
     Disconnected,
 }
 
+#[derive(Clone)]
+enum SessionLogin {
+    Offline { username: String },
+    Online(MicrosoftAuthCredentials),
+}
+
 /// Sans-I/O protocol-`766` client game session driver.
 pub struct GameClientSession {
     version: TargetVersion,
-    username: String,
+    login: SessionLogin,
     server_address: String,
     device_id: Uuid,
     keypair: SessionKeyPair,
@@ -231,7 +242,8 @@ impl fmt::Debug for GameClientSession {
 }
 
 impl GameClientSession {
-    /// Creates a new client session starting at [`GameSessionPhase::AwaitingStart`].
+    /// Creates a new offline-mode client session starting at
+    /// [`GameSessionPhase::AwaitingStart`].
     pub fn new(
         version: TargetVersion,
         username: String,
@@ -239,9 +251,62 @@ impl GameClientSession {
         keypair: SessionKeyPair,
         desired_chunk_radius: i32,
     ) -> Self {
+        Self::with_login(
+            version,
+            server_address,
+            keypair,
+            SessionLogin::Offline { username },
+            desired_chunk_radius,
+        )
+    }
+
+    /// Creates a new online client session using verified Microsoft/Xbox Live
+    /// login material.
+    ///
+    /// The same `keypair` that signed the online chain and `clientData` must
+    /// be passed so the post-login ECDH handshake uses the chain identity key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Auth`] if the credentials are not
+    /// [`AuthMode::MicrosoftOnline`] or are missing their chain/`clientData`.
+    pub fn new_online(
+        version: TargetVersion,
+        server_address: String,
+        keypair: SessionKeyPair,
+        credentials: MicrosoftAuthCredentials,
+        desired_chunk_radius: i32,
+    ) -> Result<Self> {
+        if credentials.mode != AuthMode::MicrosoftOnline {
+            return Err(SessionError::Auth(AuthError::InvalidResponse(
+                "online session requires MicrosoftOnline credentials",
+            )));
+        }
+        if credentials.chain_json.trim().is_empty() || credentials.client_data_jwt.trim().is_empty()
+        {
+            return Err(SessionError::Auth(AuthError::InvalidResponse(
+                "online credentials are missing chain or clientData",
+            )));
+        }
+        Ok(Self::with_login(
+            version,
+            server_address,
+            keypair,
+            SessionLogin::Online(credentials),
+            desired_chunk_radius,
+        ))
+    }
+
+    fn with_login(
+        version: TargetVersion,
+        server_address: String,
+        keypair: SessionKeyPair,
+        login: SessionLogin,
+        desired_chunk_radius: i32,
+    ) -> Self {
         Self {
             version,
-            username,
+            login,
             server_address,
             device_id: Uuid::new_v4(),
             keypair,
@@ -256,6 +321,15 @@ impl GameClientSession {
             desired_chunk_radius: desired_chunk_radius.clamp(0, 16),
             max_chunk_radius: 16,
             local_runtime_id: 1,
+        }
+    }
+
+    /// Returns the explicit authentication mode used by this session.
+    #[must_use]
+    pub const fn login_mode(&self) -> AuthMode {
+        match &self.login {
+            SessionLogin::Offline { .. } => AuthMode::Offline,
+            SessionLogin::Online(_) => AuthMode::MicrosoftOnline,
         }
     }
 
@@ -357,22 +431,31 @@ impl GameClientSession {
                     }
                     let ns = NetworkSettings::decode(&pkt)?;
                     let alg = ns.algorithm()?;
-                    let offline = build_offline_login(
-                        &self.keypair,
-                        &OfflineLoginRequest {
-                            username: &self.username,
-                            version: self.version,
-                            server_address: &self.server_address,
-                            language_code: "en_US",
-                            device_id: self.device_id,
-                            client_random_id: now_unix_secs,
+                    let login = match &self.login {
+                        SessionLogin::Offline { username } => {
+                            let offline = build_offline_login(
+                                &self.keypair,
+                                &OfflineLoginRequest {
+                                    username,
+                                    version: self.version,
+                                    server_address: &self.server_address,
+                                    language_code: "en_US",
+                                    device_id: self.device_id,
+                                    client_random_id: now_unix_secs,
+                                },
+                                now_unix_secs,
+                            )?;
+                            Login {
+                                client_protocol: self.version.protocol_version(),
+                                chain_json: offline.chain_json,
+                                client_data_jwt: offline.client_data_jwt,
+                            }
+                        }
+                        SessionLogin::Online(credentials) => Login {
+                            client_protocol: self.version.protocol_version(),
+                            chain_json: credentials.chain_json.as_str().to_owned(),
+                            client_data_jwt: credentials.client_data_jwt.as_str().to_owned(),
                         },
-                        now_unix_secs,
-                    )?;
-                    let login = Login {
-                        client_protocol: self.version.protocol_version(),
-                        chain_json: offline.chain_json,
-                        client_data_jwt: offline.client_data_jwt,
                     }
                     .encode();
                     self.batch

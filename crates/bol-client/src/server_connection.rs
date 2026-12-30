@@ -9,12 +9,16 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bol_session::{
-    ClientConnection, ConnectionConfig, ConnectionEvent, DownloadedResourcePack, GameSessionEvent,
+    AuthError, AuthTitle, ClientConnection, ConnectionConfig, ConnectionEvent, DeviceCodePrompt,
+    DownloadedResourcePack, GameSessionEvent, OnlineAuthMaterial, OnlineAuthenticator,
+    TargetVersion,
 };
 
 /// Initial delay before retrying a failed connection attempt.
@@ -27,7 +31,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Status message emitted by the background server-connection worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
-    /// A new connection attempt is starting.
+    /// A new offline connection attempt is starting.
     Connecting {
         /// One-based attempt number (increases until transport connects).
         attempt: u32,
@@ -35,6 +39,25 @@ pub enum ServerMessage {
         server: String,
         /// Offline-mode username sent in the login JWT.
         username: String,
+    },
+    /// Online mode is starting Microsoft/Xbox Live sign-in for the server.
+    Authenticating {
+        /// Configured server endpoint (`host:port`).
+        server: String,
+    },
+    /// Device-code prompt emitted by the background authentication worker.
+    AuthPrompt(DeviceCodePrompt),
+    /// Online authentication failed; the worker stopped without offline fallback.
+    AuthFailed {
+        /// Human-readable failure reason (never contains credentials).
+        error: String,
+    },
+    /// A new authenticated online connection attempt is starting.
+    OnlineConnecting {
+        /// One-based attempt number (increases until transport connects).
+        attempt: u32,
+        /// Configured server endpoint (`host:port`).
+        server: String,
     },
     /// A protocol or lifecycle event from the active connection.
     Event {
@@ -86,6 +109,29 @@ pub fn format_server_message(message: &ServerMessage) -> String {
             username,
         } => format!(
             "bol-client: server: attempt {attempt} connecting to {server} as offline user \"{username}\""
+        ),
+        ServerMessage::Authenticating { server } => {
+            format!("bol-client: auth: authenticating with Microsoft/Xbox Live for {server}")
+        }
+        ServerMessage::AuthPrompt(prompt) => {
+            let mut line = format!(
+                "bol-client: auth: open {} and enter code {} (expires in {}s)",
+                prompt.verification_uri, prompt.user_code, prompt.expires_in_secs
+            );
+            if let Some(message) = prompt.message.as_deref() {
+                let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !message.is_empty() {
+                    line.push_str("; ");
+                    line.push_str(&message);
+                }
+            }
+            line
+        }
+        ServerMessage::AuthFailed { error } => {
+            format!("bol-client: auth: sign-in failed: {error}; offline fallback disabled")
+        }
+        ServerMessage::OnlineConnecting { attempt, server } => format!(
+            "bol-client: server: attempt {attempt} connecting to {server} as Microsoft/Xbox Live online user"
         ),
         ServerMessage::Event { attempt, event } => format_connection_event(*attempt, event),
         ServerMessage::DownloadedPacks { attempt, packs } => {
@@ -176,10 +222,19 @@ fn format_connection_event(attempt: u32, event: &ConnectionEvent) -> String {
     }
 }
 
+type OnlineAuthRunner = Box<
+    dyn FnOnce(
+            Arc<AtomicBool>,
+            &mut dyn FnMut(&DeviceCodePrompt),
+        ) -> Result<OnlineAuthMaterial, AuthError>
+        + Send,
+>;
+
 /// Handle to a running background server-connection worker.
 pub struct ServerWorker {
     receiver: Receiver<ServerMessage>,
     shutdown: Option<Sender<()>>,
+    cancel_auth: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -206,12 +261,68 @@ impl ServerWorker {
     ) -> io::Result<Self> {
         let (message_tx, message_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let cancel_auth = Arc::new(AtomicBool::new(false));
         let handle = thread::Builder::new()
             .name("bol-server-connection".to_string())
-            .spawn(move || run_worker(config, message_tx, shutdown_rx, wake))?;
+            .spawn(move || run_connection_loop(config, message_tx, shutdown_rx, wake))?;
         Ok(Self {
             receiver: message_rx,
             shutdown: Some(shutdown_tx),
+            cancel_auth,
+            handle: Some(handle),
+        })
+    }
+
+    /// Spawns a background worker that authenticates with Microsoft/Xbox Live
+    /// using the device-code flow (or cached Secret Service refresh token),
+    /// then connects to `server_address` in online mode.
+    ///
+    /// Device-code prompts are forwarded as [`ServerMessage::AuthPrompt`].
+    /// Authentication failures stop the worker with
+    /// [`ServerMessage::AuthFailed`]; it never falls back to offline mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS thread-spawn error.
+    pub fn spawn_online(
+        server_address: impl Into<String>,
+        title: AuthTitle,
+        wake: Box<dyn Fn() + Send + 'static>,
+    ) -> io::Result<Self> {
+        let server_address = server_address.into();
+        let auth_server = server_address.clone();
+        let authenticate: OnlineAuthRunner = Box::new(move |cancelled, on_prompt| {
+            let authenticator = OnlineAuthenticator::with_production(title, cancelled);
+            authenticator.sign_in(&auth_server, TargetVersion::V1_21_51, "en_US", on_prompt)
+        });
+        Self::spawn_online_with(server_address, authenticate, wake)
+    }
+
+    fn spawn_online_with(
+        server_address: String,
+        authenticate: OnlineAuthRunner,
+        wake: Box<dyn Fn() + Send + 'static>,
+    ) -> io::Result<Self> {
+        let (message_tx, message_rx) = mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let cancel_auth = Arc::new(AtomicBool::new(false));
+        let cancel_for_worker = cancel_auth.clone();
+        let handle = thread::Builder::new()
+            .name("bol-server-connection".to_string())
+            .spawn(move || {
+                run_online_worker(
+                    server_address,
+                    authenticate,
+                    cancel_for_worker,
+                    message_tx,
+                    shutdown_rx,
+                    wake,
+                );
+            })?;
+        Ok(Self {
+            receiver: message_rx,
+            shutdown: Some(shutdown_tx),
+            cancel_auth,
             handle: Some(handle),
         })
     }
@@ -226,6 +337,7 @@ impl ServerWorker {
     ///
     /// Calling this more than once is harmless.
     pub fn shutdown(&mut self) {
+        self.cancel_auth.store(true, Ordering::SeqCst);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -241,7 +353,88 @@ impl Drop for ServerWorker {
     }
 }
 
-fn run_worker(
+fn run_online_worker(
+    server_address: String,
+    authenticate: OnlineAuthRunner,
+    cancel_auth: Arc<AtomicBool>,
+    messages: Sender<ServerMessage>,
+    shutdown: Receiver<()>,
+    wake: Box<dyn Fn() + Send + 'static>,
+) {
+    if shutdown_requested(&shutdown) {
+        finish_auth_shutdown(&messages, &wake);
+        return;
+    }
+    if !send_message(
+        &messages,
+        &wake,
+        ServerMessage::Authenticating {
+            server: server_address.clone(),
+        },
+    ) {
+        return;
+    }
+    let mut on_prompt = |prompt: &DeviceCodePrompt| {
+        let _ = send_message(&messages, &wake, ServerMessage::AuthPrompt(prompt.clone()));
+    };
+    match authenticate(cancel_auth, &mut on_prompt) {
+        Ok(material) => {
+            let config = match ConnectionConfig::online(
+                server_address,
+                material.credentials,
+                material.keypair,
+                material.device_id,
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    let _ = send_message(
+                        &messages,
+                        &wake,
+                        ServerMessage::AuthFailed {
+                            error: error.to_string(),
+                        },
+                    );
+                    let _ = send_message(&messages, &wake, ServerMessage::Stopped);
+                    return;
+                }
+            };
+            run_connection_loop(config, messages, shutdown, wake);
+        }
+        Err(AuthError::Cancelled) => finish_auth_shutdown(&messages, &wake),
+        Err(error) => {
+            let _ = send_message(
+                &messages,
+                &wake,
+                ServerMessage::AuthFailed {
+                    error: error.to_string(),
+                },
+            );
+            let _ = send_message(&messages, &wake, ServerMessage::Stopped);
+        }
+    }
+}
+
+fn finish_auth_shutdown(messages: &Sender<ServerMessage>, wake: &(dyn Fn() + Send)) {
+    let _ = send_message(messages, wake, ServerMessage::ShuttingDown);
+    let _ = send_message(messages, wake, ServerMessage::Stopped);
+}
+
+fn connecting_message(config: &ConnectionConfig, attempt: u32) -> ServerMessage {
+    if config.is_online() {
+        ServerMessage::OnlineConnecting {
+            attempt,
+            server: config.server_address.clone(),
+        }
+    } else {
+        ServerMessage::Connecting {
+            attempt,
+            server: config.server_address.clone(),
+            username: config.username.clone(),
+        }
+    }
+}
+
+fn run_connection_loop(
     config: ConnectionConfig,
     messages: Sender<ServerMessage>,
     shutdown: Receiver<()>,
@@ -255,15 +448,7 @@ fn run_worker(
             return;
         }
         attempt = attempt.saturating_add(1);
-        if !send_message(
-            &messages,
-            &wake,
-            ServerMessage::Connecting {
-                attempt,
-                server: config.server_address.clone(),
-                username: config.username.clone(),
-            },
-        ) {
+        if !send_message(&messages, &wake, connecting_message(&config, attempt)) {
             return;
         }
 
@@ -470,6 +655,35 @@ mod tests {
             format_server_message(&packs),
             "bol-client: server: [attempt 2] delivered 1 verified resource pack(s): pack-a (3 bytes)"
         );
+        let prompt = DeviceCodePrompt {
+            user_code: "ABCD-EFGH".to_string(),
+            verification_uri: "https://microsoft.com/link".to_string(),
+            message: Some("Open the link\nand enter the code".to_string()),
+            expires_in_secs: 900,
+        };
+        assert_eq!(
+            format_server_message(&ServerMessage::Authenticating {
+                server: "127.0.0.1:19132".to_string(),
+            }),
+            "bol-client: auth: authenticating with Microsoft/Xbox Live for 127.0.0.1:19132"
+        );
+        assert_eq!(
+            format_server_message(&ServerMessage::AuthPrompt(prompt)),
+            "bol-client: auth: open https://microsoft.com/link and enter code ABCD-EFGH (expires in 900s); Open the link and enter the code"
+        );
+        assert_eq!(
+            format_server_message(&ServerMessage::AuthFailed {
+                error: "OAuth error: authorization_declined (user denied)".to_string(),
+            }),
+            "bol-client: auth: sign-in failed: OAuth error: authorization_declined (user denied); offline fallback disabled"
+        );
+        assert_eq!(
+            format_server_message(&ServerMessage::OnlineConnecting {
+                attempt: 1,
+                server: "127.0.0.1:19132".to_string(),
+            }),
+            "bol-client: server: attempt 1 connecting to 127.0.0.1:19132 as Microsoft/Xbox Live online user"
+        );
         assert_eq!(
             format_server_message(&ServerMessage::ShuttingDown),
             "bol-client: server: shutting down connection"
@@ -525,5 +739,122 @@ mod tests {
         }
         assert!(messages.contains(&ServerMessage::ShuttingDown));
         assert!(messages.contains(&ServerMessage::Stopped));
+    }
+
+    #[test]
+    fn online_worker_prompts_and_cancels_on_shutdown() {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let prompt = DeviceCodePrompt {
+            user_code: "ABCD-EFGH".to_string(),
+            verification_uri: "https://microsoft.com/link".to_string(),
+            message: Some("Device code prompt".to_string()),
+            expires_in_secs: 900,
+        };
+        let prompt_for_auth = prompt.clone();
+        let authenticate: OnlineAuthRunner = Box::new(move |cancelled, on_prompt| {
+            on_prompt(&prompt_for_auth);
+            while !cancelled.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(AuthError::Cancelled)
+        });
+        let mut worker = ServerWorker::spawn_online_with(
+            "127.0.0.1:19132".to_string(),
+            authenticate,
+            Box::new(move || {
+                let _ = wake_tx.send(());
+            }),
+        )
+        .expect("spawn online worker");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut messages = Vec::new();
+        let mut saw_prompt = false;
+        while Instant::now() < deadline && !saw_prompt {
+            while let Some(message) = worker.try_recv() {
+                if matches!(&message, ServerMessage::AuthPrompt(received) if *received == prompt) {
+                    saw_prompt = true;
+                }
+                messages.push(message);
+            }
+            if !saw_prompt {
+                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            }
+        }
+        assert!(saw_prompt, "auth prompt missing from {messages:?}");
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ServerMessage::Authenticating { server } if server == "127.0.0.1:19132"
+        )));
+
+        let started = Instant::now();
+        worker.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown blocked while waiting for authentication"
+        );
+        while let Some(message) = worker.try_recv() {
+            messages.push(message);
+        }
+        assert!(messages.contains(&ServerMessage::ShuttingDown));
+        assert!(messages.contains(&ServerMessage::Stopped));
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ServerMessage::Connecting { .. }
+                | ServerMessage::OnlineConnecting { .. }
+                | ServerMessage::AttemptFailed { .. }
+        )));
+    }
+
+    #[test]
+    fn online_auth_failure_stops_without_offline_fallback() {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let authenticate: OnlineAuthRunner = Box::new(|_cancelled, _on_prompt| {
+            Err(AuthError::OAuth {
+                code: "authorization_declined".to_string(),
+                description: "user denied".to_string(),
+            })
+        });
+        let mut worker = ServerWorker::spawn_online_with(
+            "127.0.0.1:19132".to_string(),
+            authenticate,
+            Box::new(move || {
+                let _ = wake_tx.send(());
+            }),
+        )
+        .expect("spawn online worker");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut messages = Vec::new();
+        while Instant::now() < deadline
+            && !messages
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Stopped))
+        {
+            while let Some(message) = worker.try_recv() {
+                messages.push(message);
+            }
+            if !messages
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Stopped))
+            {
+                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            }
+        }
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ServerMessage::AuthFailed { error } if error.contains("authorization_declined")
+            )),
+            "missing typed auth failure in {messages:?}"
+        );
+        assert!(messages.contains(&ServerMessage::Stopped));
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ServerMessage::Connecting { .. }
+                | ServerMessage::OnlineConnecting { .. }
+                | ServerMessage::AttemptFailed { .. }
+        )));
+        worker.shutdown();
     }
 }
