@@ -69,6 +69,13 @@ pub enum WorldDirectoryError {
     NotAWorld(PathBuf),
     /// Filesystem failure while creating, saving, or deleting the world layout.
     Io(std::io::Error),
+    /// Closing the database or cleaning up an unsuccessful creation also failed.
+    CreationCleanup {
+        /// Initial creation failure, including whether metadata was published.
+        original: Box<WorldDirectoryError>,
+        /// Failure during close or cleanup.
+        cleanup: Box<WorldDirectoryError>,
+    },
 }
 
 impl std::fmt::Display for WorldDirectoryError {
@@ -88,6 +95,9 @@ impl std::fmt::Display for WorldDirectoryError {
                 write!(f, "directory is not a Bedrock world: {}", path.display())
             }
             Self::Io(e) => write!(f, "world directory I/O error: {e}"),
+            Self::CreationCleanup { original, cleanup } => {
+                write!(f, "{original}; creation cleanup failed: {cleanup}")
+            }
         }
     }
 }
@@ -100,6 +110,7 @@ impl std::error::Error for WorldDirectoryError {
             Self::Metadata(e) => Some(e),
             Self::Io(e) => Some(e),
             Self::AlreadyExists(_) | Self::NotAWorld(_) => None,
+            Self::CreationCleanup { original, .. } => Some(original.as_ref()),
         }
     }
 }
@@ -612,16 +623,24 @@ impl WorldDirectory {
     ///
     /// The target must be absent, an empty directory, or a directory with none
     /// of `level.dat` / `db`; otherwise [`WorldDirectoryError::AlreadyExists`]
-    /// is returned without modifying existing data. Partial directories created
-    /// here are rolled back if opening or writing metadata fails.
+    /// is returned without modifying existing data. Pre-publication failures
+    /// roll back newly created data. A directory sync failure after rename
+    /// leaves the complete layout in place for inspection and reopening.
     pub fn create(
         root: impl AsRef<Path>,
         options: &WorldCreationOptions,
     ) -> Result<Self, WorldDirectoryError> {
-        let root = root.as_ref().to_path_buf();
+        Self::create_with_sync(root.as_ref(), options, std::fs::File::sync_all)
+    }
+
+    fn create_with_sync(
+        root: &Path,
+        options: &WorldCreationOptions,
+        sync_directory: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> Result<Self, WorldDirectoryError> {
+        let root = root.to_path_buf();
         let db_dir = root.join(WORLD_DB_DIR_NAME);
-        let mut created_root = false;
-        match std::fs::symlink_metadata(&root) {
+        let created_root = match std::fs::symlink_metadata(&root) {
             Ok(meta) => {
                 if !meta.file_type().is_dir()
                     || root.join(LEVEL_DAT_FILE_NAME).exists()
@@ -632,34 +651,59 @@ impl WorldDirectory {
                 if std::fs::read_dir(&root)?.next().is_some() {
                     return Err(WorldDirectoryError::AlreadyExists(root));
                 }
+                false
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(&root)?;
-                created_root = true;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(err) => return Err(WorldDirectoryError::Io(err)),
+        };
+        let bytes = LevelDat::new_world(options)
+            .encode()
+            .map_err(LevelDatFileError::Codec)?;
+        if created_root {
+            if let Some(parent) = root.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::create_dir(&root)?;
         }
 
-        std::fs::create_dir(&db_dir)?;
-        let rollback = || {
-            let _ = std::fs::remove_dir_all(&db_dir);
-            if created_root {
-                let _ = std::fs::remove_dir(&root);
+        let rollback = |original: WorldDirectoryError, remove_db: bool| {
+            let cleanup = || -> std::io::Result<()> {
+                if remove_db {
+                    std::fs::remove_dir_all(&db_dir)?;
+                }
+                if created_root {
+                    std::fs::remove_dir(&root)?;
+                }
+                Ok(())
+            };
+            match cleanup() {
+                Ok(()) => original,
+                Err(err) => WorldDirectoryError::CreationCleanup {
+                    original: Box::new(original),
+                    cleanup: Box::new(err.into()),
+                },
             }
         };
-
-        let store = match WorldStore::open_on_disk(&db_dir, true) {
-            Ok(store) => store,
-            Err(err) => {
-                rollback();
-                return Err(err.into());
+        std::fs::create_dir(&db_dir).map_err(|err| rollback(err.into(), false))?;
+        let store =
+            WorldStore::open_on_disk(&db_dir, true).map_err(|err| rollback(err.into(), true))?;
+        if let Err(err) = crate::level_dat::write_file_atomic(
+            &root.join(LEVEL_DAT_FILE_NAME),
+            &bytes,
+            sync_directory,
+        ) {
+            let published = matches!(err, LevelDatFileError::DirectorySync(_));
+            if let Err(close) = store.close(false) {
+                return Err(WorldDirectoryError::CreationCleanup {
+                    original: Box::new(err.into()),
+                    cleanup: Box::new(close.into()),
+                });
             }
-        };
-        let metadata = LevelDat::new_world(options);
-        if let Err(err) = metadata.write_to_file(root.join(LEVEL_DAT_FILE_NAME)) {
-            let _ = store.close(false);
-            rollback();
-            return Err(err.into());
+            return Err(if published {
+                err.into()
+            } else {
+                rollback(err.into(), true)
+            });
         }
         Ok(Self { root, store })
     }
@@ -681,8 +725,13 @@ impl WorldDirectory {
     /// after validating required inline metadata.
     pub fn save(&mut self, dat: &LevelDat) -> Result<(), WorldDirectoryError> {
         dat.validate_world_metadata()?;
+        let bytes = dat.encode().map_err(LevelDatFileError::Codec)?;
         self.store.flush()?;
-        self.write_level_dat(dat)?;
+        crate::level_dat::write_file_atomic(
+            &self.level_dat_path(),
+            &bytes,
+            std::fs::File::sync_all,
+        )?;
         Ok(())
     }
 
@@ -1138,6 +1187,58 @@ mod tests {
         final_open.close(true).expect("close final open");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn creation_sync_error_preserves_published_database_and_metadata() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_world_root("sync-error");
+        let options = WorldCreationOptions::new("Sync failure", 47).with_last_played(100);
+        let expected = LevelDat::new_world(&options);
+        let result = WorldDirectory::create_with_sync(&root, &options, |directory| {
+            let actual = directory.metadata().unwrap();
+            let target = std::fs::metadata(&root).unwrap();
+            assert_eq!((actual.dev(), actual.ino()), (target.dev(), target.ino()));
+            assert_eq!(
+                LevelDat::read_from_file(root.join(LEVEL_DAT_FILE_NAME)).unwrap(),
+                expected
+            );
+            assert!(root.join(WORLD_DB_DIR_NAME).is_dir());
+            Err(std::io::Error::other("injected directory sync failure"))
+        });
+        assert!(matches!(
+            result,
+            Err(WorldDirectoryError::LevelDat(
+                LevelDatFileError::DirectorySync(_)
+            ))
+        ));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        let world = WorldDirectory::open_existing(&root).unwrap();
+        assert_eq!(world.read_level_dat().unwrap(), expected);
+        world.close(false).unwrap();
+        assert!(WorldDirectory::delete(&root).unwrap());
+    }
+
+    #[test]
+    fn invalid_metadata_creates_no_layout_and_preserves_empty_directory() {
+        let root = temp_world_root("preflight");
+        let options = WorldCreationOptions::new("x".repeat(bol_nbt::DEFAULT_MAX_STRING_LEN + 1), 1);
+        for exists in [false, true] {
+            if exists {
+                std::fs::create_dir(&root).unwrap();
+            }
+            assert!(matches!(
+                WorldDirectory::create(&root, &options),
+                Err(WorldDirectoryError::LevelDat(LevelDatFileError::Codec(
+                    LevelDatError::Nbt(_)
+                )))
+            ));
+            assert_eq!(root.exists(), exists);
+            if exists {
+                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+                std::fs::remove_dir(&root).unwrap();
+            }
+        }
     }
 
     #[test]

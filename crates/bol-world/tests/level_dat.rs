@@ -355,6 +355,36 @@ fn level_dat_encode_cap_and_atomic_write_preserves_existing_file() {
 }
 
 #[test]
+fn atomic_write_is_private_and_rejects_non_regular_destinations() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = temp_dir("private-replacement");
+    let path = dir.join(LEVEL_DAT_FILE_NAME);
+    let (golden, dat) = golden_level_dat();
+    dat.write_to_file(&path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    let link = dir.join("link");
+    symlink(&path, &link).unwrap();
+    let dangling = dir.join("dangling");
+    symlink(dir.join("missing"), &dangling).unwrap();
+    let replacement = LevelDat {
+        format_version: LEVEL_DAT_VERSION_MODERN,
+        data: BTreeMap::new(),
+    };
+    for destination in [&link, &dangling, &dir] {
+        assert!(
+            matches!(replacement.write_to_file(destination), Err(LevelDatFileError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+    assert!(link.is_symlink() && dangling.is_symlink());
+    assert_eq!(fs::read(&path).unwrap(), golden);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    replacement.write_to_file(&path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    assert_eq!(LevelDat::read_from_file(&path).unwrap(), replacement);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn level_dat_file_io_roundtrip_and_bounds() {
     let dir = temp_dir("files");
     let path = dir.join(LEVEL_DAT_FILE_NAME);

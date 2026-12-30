@@ -1,5 +1,11 @@
 # BOL-rust Progress Log
 
+## Metadata write durability — follow-up to 664ae43
+
+- [VERIFIED] `crates/bol-world/src/level_dat.rs::write_file_atomic` now syncs the parent after rename, requests mode 0600, rejects non-regular destinations and reports cleanup failures. `storage.rs::WorldDirectory` encodes before flushing or creating directories and preserves the published database after a directory-sync error.
+- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 156s (`/tmp/opencode/bol-verify-durability.log`): 211 workspace tests, 56 storage-feature tests, zero failed or ignored, both Clippy runs, dev builds, formatting, repository checks and five hardware GL frames. `creation_sync_error_preserves_published_database_and_metadata` injected an error at directory sync and reopened the actual database. See also `tests/level_dat.rs` for permissions and symlink checks.
+- [UNKNOWN] Power-loss behavior and transactions across LevelDB and metadata remain unverified. Assumes one writer in a trusted directory. No local blocker. Next: direct push and CI verification.
+
 ## NBT reader integrity — follow-up to fc1c8e6
 
 - [VERIFIED] `crates/bol-nbt/src/lib.rs::read_tag_payload` at `fc1c8e6` overwrote repeated field names and skipped the element type check for empty lists. Implemented duplicate rejection, element-type checks and early rejection of lists exceeding the remaining node budget.
