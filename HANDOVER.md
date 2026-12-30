@@ -110,6 +110,7 @@ DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo run -q -p bol-client -- --frames 5
 - `DISPLAY=:0.0 cargo test --workspace`: PASS. Counts: `bol-world` 18 default (5 unit + 13 integration); `bol-client` 29 (25 unit + 1 `chunk_column_mesh` + 3 `run_smoke`); `bol-mesh` 11; `bol-render` 50 (41 lib + 9 integration); `bol-assets` 29; all other crates unchanged and green.
 - `cargo test -p bol-world --features leveldb-storage`: PASS (12 unit + 13 integration), including `storage::tests::full_chunk_column_roundtrips_and_deletes_on_disk`.
 - Hardware GL smoke `bol-client --frames 5`: exit 0 on `(radeonsi, kabini, ACO)`, 27 buckets / 9 subchunks, drew 18/27, 9 culled.
+- GitHub PR #45 CI: green (`build`, `check`, `check`).
 
 ## 6. Known risks / limitations
 
