@@ -17,7 +17,7 @@ Statuses:
 | `SYS-10` | Gameplay | Movement, Physics & `PlayerAuthInput` | Understood | Understood | Constants (`bol-core`) | None | `0.5625` step, `f32`, Haste/Fatigue |
 | `SYS-11` | Gameplay | Inventory, Crafting & Containers | Understood | Understood | None | None | `ItemStackRequest` (`0x93`/`0x94`) |
 | `SYS-12` | Gameplay | Entities, AI, Combat & Effects | Understood | Understood | None | None | No attack cooldown/sweep |
-| `SYS-13` | UI / HUD | Menus, HUD, Screens, Chat, Forms | Understood | Understood | `bol-text` in progress | None | Clean-room native UI; no Gameface |
+| `SYS-13` | UI / HUD | Menus, HUD, Screens, Chat, Forms | Understood | Understood | `bol-text` 18 unit tests (`IMPL-028`: `§`-span parser, cycle-safe `.lang` substitution, rawtext decode/resolve incl. fixtures pinned to Microsoft Learn + Bedrock Wiki + pmmp `TextPacket`) | None | Clean-room native UI; no Gameface; rawtext `selector`/`score` resolution needs world data (`DynamicTextResolver`) and stays typed-unresolved without it; rawtext production wiring waits on `bol-protocol` `Text` packet (`feat/pr21-gameplay-packets` in flight) |
 | `SYS-14` | Audio | Sound Events, Music, Vorbis | Understood | Understood | None | None | `kira` + `cpal` + `lewton` |
 | `SYS-15` | Input | Keyboard, Mouse, Controllers | Understood | Understood | `bol-client` 14 controller unit tests (`IMPL-014`) | None | `winit` keyboard state (WASD/arrows + Space/Shift relative to yaw) + raw mouse motion with pitch clamp wired in `bol-client`; controllers (`gilrs`) not started yet |
 | `SYS-16` | Singleplayer | Local World Generation & Server Loop | Investigated | Investigated | None | None | Requires `bol-world` + `bol-game` |

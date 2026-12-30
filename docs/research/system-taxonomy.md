@@ -113,9 +113,9 @@
 - **Parent:** `BOL`
 - **Responsibilities:** Bedrock `§0–§f` / `§g–§v` / `§k–§r` formatting parser, `.lang` localization loader with `%key` / `%1..%n` / `%%1` escaping, JSON rawtext decoder.
 - **Children:**
-  - `BOL.08.01` `§`-code rich text span parser (Bedrock material colors `§m` redstone, `§n` copper, `§v` resin — NOT Java!) — `[STRONG]`, `Specified`
-  - `BOL.08.02` `.lang` key-value parser + cyclic-recursion-safe `%key` / positional substitution — `[STRONG]`, `Specified`
-  - `BOL.08.03` JSON rawtext (`{"rawtext":[...]}`) decoder — `[STRONG]`, `Planned`
+  - `BOL.08.01` `§`-code rich text span parser (Bedrock material colors `§m` redstone, `§n` copper, `§v` resin — NOT Java!) — `[STRONG]`, `Unit-Tested`
+  - `BOL.08.02` `.lang` key-value parser + cyclic-recursion-safe `%key` / positional substitution — `[STRONG]`, `Unit-Tested`
+  - `BOL.08.03` JSON rawtext (`{"rawtext":[...]}`) decoder + `.lang`-backed resolver with `%%1`/`%%s` slots, both `with` shapes, and typed `selector`/`score` nodes (`IMPL-028`, `EV-040`) — `[VERIFIED]`, `Unit-Tested`
 - **Dependencies:** `BOL.01` (Layer 1)
 - **Known Unknowns:** Exact color-code reset behavior on `§l`/`§o`/`§k`; exact `§v` RGB constant.
 
