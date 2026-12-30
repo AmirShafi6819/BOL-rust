@@ -23,7 +23,7 @@ pub use level_dat::{
 };
 #[cfg(feature = "leveldb-storage")]
 pub use storage::{
-    StorageError, WORLD_DB_DIR_NAME, WorldDirectory, WorldDirectoryError, WorldStore,
-    is_valid_world_dir,
+    SkippedWorld, StorageError, WORLD_DB_DIR_NAME, WorldDirectory, WorldDirectoryError, WorldInfo,
+    WorldList, WorldStore, is_valid_world_dir, list_worlds,
 };
 pub use subchunk::{PalettedStorage, SUBCHUNK_VOLUME, SubChunk, SubChunkError, yzx_index};

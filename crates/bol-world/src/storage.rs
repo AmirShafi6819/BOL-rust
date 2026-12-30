@@ -434,6 +434,107 @@ impl WorldDirectory {
     }
 }
 
+/// A valid discoverable world returned by [`list_worlds`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldInfo {
+    /// World root directory containing `level.dat` and `db/`.
+    pub root: PathBuf,
+    /// Decoded and validated `level.dat` metadata.
+    pub metadata: LevelDat,
+}
+
+impl WorldInfo {
+    /// Convenience accessor for the world's `LevelName`.
+    #[must_use]
+    pub fn level_name(&self) -> Option<&str> {
+        self.metadata.level_name()
+    }
+}
+
+/// A world-directory candidate that failed discovery validation.
+#[derive(Debug)]
+pub struct SkippedWorld {
+    /// Candidate directory path.
+    pub path: PathBuf,
+    /// Why this candidate was skipped.
+    pub error: WorldDirectoryError,
+}
+
+/// Result of scanning a worlds root with [`list_worlds`].
+#[derive(Debug, Default)]
+pub struct WorldList {
+    /// Valid worlds sorted newest `LastPlayed` first, then `LevelName`, then path.
+    pub worlds: Vec<WorldInfo>,
+    /// Invalid world-directory candidates sorted by path.
+    pub skipped: Vec<SkippedWorld>,
+}
+
+/// Scans `worlds_root` for Bedrock world directories.
+///
+/// Only real directories are considered (regular files and symlinks are ignored).
+/// Each candidate must have the `level.dat` file + `db/` directory layout and
+/// metadata that decodes and passes [`LevelDat::validate_world_metadata`]; invalid
+/// candidates are reported in [`WorldList::skipped`] without failing the scan.
+/// Returns an I/O error if `worlds_root` itself cannot be read.
+pub fn list_worlds(worlds_root: impl AsRef<Path>) -> Result<WorldList, WorldDirectoryError> {
+    let mut directories = Vec::new();
+    for entry in std::fs::read_dir(worlds_root.as_ref())? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort();
+
+    let mut worlds = Vec::new();
+    let mut skipped = Vec::new();
+    for path in directories {
+        if !is_valid_world_dir(&path) {
+            skipped.push(SkippedWorld {
+                path: path.clone(),
+                error: WorldDirectoryError::NotAWorld(path),
+            });
+            continue;
+        }
+        let metadata = match LevelDat::read_from_file(path.join(LEVEL_DAT_FILE_NAME)) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                skipped.push(SkippedWorld {
+                    path,
+                    error: WorldDirectoryError::LevelDat(err),
+                });
+                continue;
+            }
+        };
+        if let Err(err) = metadata.validate_world_metadata() {
+            skipped.push(SkippedWorld {
+                path,
+                error: WorldDirectoryError::Metadata(err),
+            });
+            continue;
+        }
+        worlds.push(WorldInfo {
+            root: path,
+            metadata,
+        });
+    }
+
+    worlds.sort_by(|a, b| {
+        let a_played = a.metadata.last_played().unwrap_or(i64::MIN);
+        let b_played = b.metadata.last_played().unwrap_or(i64::MIN);
+        b_played
+            .cmp(&a_played)
+            .then_with(|| {
+                a.metadata
+                    .level_name()
+                    .unwrap_or("")
+                    .cmp(b.metadata.level_name().unwrap_or(""))
+            })
+            .then_with(|| a.root.cmp(&b.root))
+    });
+    Ok(WorldList { worlds, skipped })
+}
+
 /// Returns whether `root` has both a `level.dat` file and a `db/` directory
 /// (mirrors pinned PMMP `LevelDB::isValid`).
 #[must_use]
@@ -959,6 +1060,104 @@ mod tests {
         assert!(real_metadata.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_worlds_sorts_valid_worlds_and_reports_skipped_candidates() {
+        use crate::level_dat::WorldCreationOptions;
+
+        let base = temp_world_root("listing");
+        let worlds_root = base.join("worlds");
+        std::fs::create_dir_all(&worlds_root).unwrap();
+        let create_world = |dir: &str, name: &str, last_played: i64| {
+            let options = WorldCreationOptions::new(name, 1)
+                .with_last_played(last_played)
+                .with_spawn([1, 64, 1]);
+            let world = WorldDirectory::create(worlds_root.join(dir), &options)
+                .expect("create listing world");
+            world.close(false).expect("close listing world");
+        };
+        create_world("older", "Older", 100);
+        create_world("newest", "Newest", 300);
+        create_world("middle", "Middle", 200);
+        create_world("tie-alpha", "Alpha", 200);
+        create_world("twin-a", "Twin", 50);
+        create_world("twin-b", "Twin", 50);
+
+        // Invalid candidates: missing db dir, malformed level.dat, invalid metadata.
+        std::fs::create_dir_all(worlds_root.join("layout-only")).unwrap();
+        let malformed = worlds_root.join("malformed");
+        std::fs::create_dir_all(malformed.join(WORLD_DB_DIR_NAME)).unwrap();
+        std::fs::write(malformed.join(LEVEL_DAT_FILE_NAME), b"bad").unwrap();
+        let bad_metadata = worlds_root.join("bad-metadata");
+        std::fs::create_dir_all(bad_metadata.join(WORLD_DB_DIR_NAME)).unwrap();
+        let options = WorldCreationOptions::new("Bad", 1).with_last_played(0);
+        let mut dat = LevelDat::new_world(&options);
+        dat.data.remove("NetworkVersion");
+        dat.write_to_file(bad_metadata.join(LEVEL_DAT_FILE_NAME))
+            .unwrap();
+
+        // Non-directories are ignored: a regular file and a symlink to a world.
+        std::fs::write(worlds_root.join("notes.txt"), b"not a world").unwrap();
+        std::os::unix::fs::symlink(
+            worlds_root.join("newest"),
+            worlds_root.join("link-to-newest"),
+        )
+        .unwrap();
+
+        let list = list_worlds(&worlds_root).expect("list worlds");
+        let names: Vec<_> = list
+            .worlds
+            .iter()
+            .map(|world| world.level_name().expect("world name"))
+            .collect();
+        assert_eq!(
+            names,
+            ["Newest", "Alpha", "Middle", "Older", "Twin", "Twin"]
+        );
+        assert_eq!(list.worlds[0].root, worlds_root.join("newest"));
+        assert_eq!(list.worlds[4].root, worlds_root.join("twin-a"));
+        assert_eq!(list.worlds[5].root, worlds_root.join("twin-b"));
+        assert_eq!(list.worlds[0].metadata.last_played(), Some(300));
+
+        assert_eq!(list.skipped.len(), 3);
+        let skipped: Vec<_> = list
+            .skipped
+            .iter()
+            .map(|entry| (entry.path.clone(), &entry.error))
+            .collect();
+        assert_eq!(skipped[0].0, worlds_root.join("bad-metadata"));
+        assert!(matches!(
+            skipped[0].1,
+            WorldDirectoryError::Metadata(LevelDatError::MissingRequiredTag("NetworkVersion"))
+        ));
+        assert_eq!(skipped[1].0, worlds_root.join("layout-only"));
+        assert!(matches!(skipped[1].1, WorldDirectoryError::NotAWorld(_)));
+        assert_eq!(skipped[2].0, worlds_root.join("malformed"));
+        assert!(matches!(
+            skipped[2].1,
+            WorldDirectoryError::LevelDat(LevelDatFileError::Codec(LevelDatError::TruncatedHeader))
+        ));
+
+        assert!(matches!(
+            list_worlds(base.join("missing")),
+            Err(WorldDirectoryError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound
+        ));
+        let file_root = base.join("file-root");
+        std::fs::write(&file_root, b"x").unwrap();
+        assert!(matches!(
+            list_worlds(&file_root),
+            Err(WorldDirectoryError::Io(_))
+        ));
+
+        // An empty worlds root is a successful empty listing.
+        let empty_root = base.join("empty-worlds");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        let empty = list_worlds(&empty_root).expect("list empty worlds root");
+        assert!(empty.worlds.is_empty());
+        assert!(empty.skipped.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
