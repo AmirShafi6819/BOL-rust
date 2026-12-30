@@ -43,9 +43,9 @@
 ## 4. Deferred / known limits
 
 - Raw `Data3D` heightmap index order is exposed uninterpreted until a live save fixture verifies it.
-- Multi-key chunk writes prevalidate and snapshot changed records, then compensate in reverse on write failure; this is not an atomic LevelDB batch. Concurrent writers are unsupported, and a failed restore returns `ChunkError::Rollback` because records may remain partially updated.
+- Multi-key chunk writes, deletes, and actor add/remove now commit as native LevelDB `WriteBatch` transactions. Power-loss durability still requires `flush`, cross-store transactions with `level.dat` are not atomic, and actor orphan GC assumes the caller is the sole writer between its snapshot scan and delete batch.
 - Pre-1.18 legacy chunk (`0x76`/`Data2D`) upgrade/regeneration is rejected with typed errors, not migrated.
-- Global orphan `actorprefix` GC, collision-reserving actor ID allocator, and client runtime world loading remain deferred.
+- Orphan `actorprefix` GC now uses a bounded single-snapshot scan plus one atomic delete batch (`collect_orphan_actor_keys`/`gc_orphan_actor_records`); collision-reserving actor ID allocator and client runtime world loading remain deferred.
 
 ## 5. Evidence and docs
 

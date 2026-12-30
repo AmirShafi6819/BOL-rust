@@ -1,5 +1,9 @@
 # BOL-rust Progress Log
 
+## Atomic LevelDB batches, bounded scans, and actor orphan GC
+
+- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 105s (`/tmp/opencode/bol-verify-atomic-storage.log`): 212 workspace tests plus 61 `bol-world --features leveldb-storage` tests (47 unit + 3 `actor_storage` + 2 `chunk_records` + 9 `level_dat`), zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. Implemented native LevelDB `WriteBatch` atomic writes for `store_chunk`/`delete_chunk` and `add_actor`/`remove_actor`, `ChunkRecordStore::apply_chunk_writes`, bounded snapshot prefix scans with typed caps, and single-snapshot orphan `actorprefix` GC that refuses malformed digests/over-limit scans without deleting. Not verified: power-loss durability beyond `flush`, atomic transactions spanning LevelDB + `level.dat`, concurrent multi-process writers. CI pending.
+
 ## Chunk write rollback — partial-update hardening
 
 - [VERIFIED] CI passed for `8bead8d` (`check` job). `store_chunk` now snapshots pre-existing values for changed keys before writing, applies only changes, and restores them in reverse on failure; restoration failure returns `ChunkError::Rollback` and is documented as partial-state risk. Not an atomic batch and unsupported for concurrent writers.

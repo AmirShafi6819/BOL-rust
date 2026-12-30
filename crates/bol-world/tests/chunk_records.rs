@@ -6,9 +6,9 @@ use bol_nbt::Tag;
 use bol_world::subchunk::PaletteEntry;
 use bol_world::{
     BIOME_SECTION_COUNT, BiomeSection, CHUNK_VERSION_1_21_40, ChunkColumn, ChunkError,
-    ChunkFinalization, ChunkRecordError, ChunkRecordStore, Data3D, Data3DError, MAX_SUBCHUNK_Y,
-    MIN_SUBCHUNK_Y, PalettedStorage, SUBCHUNK_VOLUME, SubChunk, delete_chunk, encode_chunk_key,
-    load_chunk, store_chunk, yzx_index,
+    ChunkFinalization, ChunkRecordError, ChunkRecordStore, ChunkRecordWrite, Data3D, Data3DError,
+    MAX_SUBCHUNK_Y, MIN_SUBCHUNK_Y, PalettedStorage, SUBCHUNK_VOLUME, SubChunk, delete_chunk,
+    encode_chunk_key, load_chunk, store_chunk, yzx_index,
 };
 use std::collections::BTreeMap;
 
@@ -19,12 +19,17 @@ impl ChunkRecordStore for MapStore {
     fn get_record(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ChunkRecordError> {
         Ok(self.0.get(key).cloned())
     }
-    fn put_record(&mut self, key: &[u8], value: &[u8]) -> Result<(), ChunkRecordError> {
-        self.0.insert(key.to_vec(), value.to_vec());
-        Ok(())
-    }
-    fn delete_record(&mut self, key: &[u8]) -> Result<(), ChunkRecordError> {
-        self.0.remove(key);
+    fn apply_chunk_writes(&mut self, writes: &[ChunkRecordWrite]) -> Result<(), ChunkRecordError> {
+        for write in writes {
+            match write {
+                ChunkRecordWrite::Put { key, value } => {
+                    self.0.insert(key.clone(), value.clone());
+                }
+                ChunkRecordWrite::Delete { key } => {
+                    self.0.remove(key);
+                }
+            }
+        }
         Ok(())
     }
 }
