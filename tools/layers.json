@@ -34,9 +34,10 @@
       ]
     },
     "bol-protocol": {
-      "layer": 1,
+      "layer": 2,
       "allowed_deps": [
-        "bol-codec"
+        "bol-codec",
+        "bol-nbt"
       ]
     },
     "bol-auth": {
@@ -52,7 +53,7 @@
       ]
     },
     "bol-session": {
-      "layer": 2,
+      "layer": 3,
       "allowed_deps": [
         "bol-core",
         "bol-codec",

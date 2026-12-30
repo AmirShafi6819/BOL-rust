@@ -291,6 +291,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "bol-codec",
+ "bol-nbt",
  "ctr",
  "flate2",
  "sha2",

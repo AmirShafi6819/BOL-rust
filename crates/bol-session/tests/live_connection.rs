@@ -19,7 +19,8 @@ use bol_protocol::{
     REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
     RequestNetworkSettings, ResourcePackClientResponse, ResourcePackResponseStatus,
     ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
-    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGamePrefix, TexturePackInfo,
+    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TexturePackInfo,
+    generator_type,
 };
 use bol_raknet::connected::unspecified_v4;
 use bol_raknet::{
@@ -294,15 +295,21 @@ impl FakeServer {
                         }
                         ResourcePackResponseStatus::Completed => {
                             self.report.completed_seen = true;
-                            let start_game = StartGamePrefix {
+                            let start_game = StartGame {
                                 entity_unique_id: -77,
                                 entity_runtime_id: 777,
                                 player_game_mode: 0,
                                 player_position: [0.0, 64.0, 0.0],
                                 pitch: 0.0,
                                 yaw: 0.0,
+                                level_settings: bol_protocol::LevelSettings {
+                                    generator: generator_type::OVERWORLD,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
                             }
-                            .encode();
+                            .encode()
+                            .map_err(|e| e.to_string())?;
                             let radius = ChunkRadiusUpdated { chunk_radius: 8 }.encode();
                             let spawn = PlayStatus::PlayerSpawn.encode();
                             let batch = self
@@ -517,17 +524,23 @@ fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
         event,
         ConnectionEvent::Game(GameSessionEvent::ResourcePackStack { pack_count: 0 })
     )));
-    let expected_prefix = StartGamePrefix {
+    let expected_start_game = StartGame {
         entity_unique_id: -77,
         entity_runtime_id: 777,
         player_game_mode: 0,
         player_position: [0.0, 64.0, 0.0],
         pitch: 0.0,
         yaw: 0.0,
+        level_settings: bol_protocol::LevelSettings {
+            generator: generator_type::OVERWORLD,
+            ..Default::default()
+        },
+        ..Default::default()
     };
     assert!(events.iter().any(|event| matches!(
         event,
-        ConnectionEvent::Game(GameSessionEvent::StartGame(prefix)) if *prefix == expected_prefix
+        ConnectionEvent::Game(GameSessionEvent::StartGame(sg))
+            if **sg == expected_start_game
     )));
     assert!(
         events

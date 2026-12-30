@@ -2,7 +2,7 @@
 
 **BOL-rust** is an independent, native Linux reimplementation of the **Minecraft Bedrock Edition** client, written primarily in Rust.
 
-> **Repository Status:** Public clean-room engineering project. Foundation crates and rendering/world components are integrated; **Milestone 1 (official Bedrock Dedicated Server connection)** is in progress (`M1-001` live UDP client driver merged; full `StartGame` codec, resource-pack negotiation/download, desktop server connection, and Microsoft authentication remain).
+> **Repository Status:** Public clean-room engineering project. Foundation crates and rendering/world components are integrated; **Milestone 1 (official Bedrock Dedicated Server connection)** is in progress (`M1-001` live UDP client driver merged; `M1-002` full `StartGame` `0x0B` codec implemented; resource-pack negotiation/download, desktop server connection, and Microsoft authentication remain).
 > No proprietary Minecraft binaries, assets, or captured account data are stored in this repository. All game textures, models, sounds, strings, and UI art are loaded at runtime from the user's own files.
 
 ## Project Targets
