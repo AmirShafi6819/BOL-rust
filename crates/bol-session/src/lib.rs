@@ -24,10 +24,10 @@ use bol_codec::{ByteReader, PacketHeader};
 use bol_core::TargetVersion;
 use bol_protocol::{
     BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login,
-    NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError,
-    RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
-    ResourcePackClientResponse, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
+    ClientToServerHandshake, DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login, NETWORK_SETTINGS_ID,
+    NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError, RESOURCE_PACK_STACK_ID,
+    RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackClientResponse,
+    ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
     SetLocalPlayerAsInitialized, StartGame,
 };
