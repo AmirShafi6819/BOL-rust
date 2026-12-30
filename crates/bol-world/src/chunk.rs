@@ -840,7 +840,9 @@ mod tests {
                 persistent_block("minecraft:sand"),
             ],
         );
-        column.set_subchunk(if v9 { 0 } else { -4 }, sc.clone()).unwrap();
+        column
+            .set_subchunk(if v9 { 0 } else { -4 }, sc.clone())
+            .unwrap();
         column.set_subchunk(second_y, second.clone()).unwrap();
         let data3d = sample_data3d();
         column.data3d = Some(data3d.clone());
