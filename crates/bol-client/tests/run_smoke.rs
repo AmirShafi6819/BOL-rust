@@ -106,6 +106,16 @@ fn client_binary_help_and_bad_args_need_no_window() {
         file_stderr.contains("--pack-file requires an archive path"),
         "expected --pack-file usage error, got:\n{file_stderr}"
     );
+    let missing_cache = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .arg("--pack-cache-dir")
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(!missing_cache.status.success());
+    let cache_stderr = String::from_utf8_lossy(&missing_cache.stderr);
+    assert!(
+        cache_stderr.contains("--pack-cache-dir requires a directory"),
+        "expected --pack-cache-dir usage error, got:\n{cache_stderr}"
+    );
     let bad_server = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .args(["--server", "localhost"])
         .output()

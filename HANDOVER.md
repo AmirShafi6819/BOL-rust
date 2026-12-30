@@ -1,9 +1,9 @@
-# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-004` merged, `M1-007` next)
+# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-004` merged, `M1-007` ready for integration)
 
 **Date:** 2026-12-30
 **Main verified at:** `3b3e66f` (`Merge pull request #60`, M1-004 client server flow)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `docs/m1-004-integrated` (status sync only; then fresh branch for `M1-007`).
+**Active branch:** `feat/m1-007-client-packs` (M1-007 implementation + docs; PR pending).
 
 ## 1. What is done and verified
 
@@ -44,11 +44,20 @@
 - **Local checks:** `bol-session` 4 unit + 2 integration; `bol-client` 39 lib + 6 integration (5 `run_smoke` + 1 `server_smoke`, display available); fmt + workspace clippy `-D warnings`; full 11-stage `tools/verify.sh` passed in 81s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-004.log`); CI `check` x2 + `build` green; merged as PR #60 (`3b3e66f`); branch deleted.
 - **Limitations:** only explicit offline-mode servers (`online-mode=false`); client logs pack events but does not yet cache/consume downloaded packs into `PackStack`/atlas (`M1-007`); official BDS live acceptance remains blocked (`M1-006`).
 
+### M1-007: Client resource-pack disk cache + `PackStack`/atlas consumption (branch `feat/m1-007-client-packs`, PR pending)
+- **Cache (`crates/bol-assets/src/pack_cache.rs`, new; `sha2 = 0.11` dep):** `PackCache` content-addressed `<sha256>.mcpack` entries; defaults 64 entries / 256 MiB per entry / 512 MiB total; `with_limits` validates bounds; `store()` verifies and reuses existing matching entries (refreshing mtime), rejects oversized input before disk writes, evicts oldest-by-mtime entries to fit, writes atomically (temp + fsync + rename); `load_verified()` re-hashes and deletes corrupt/oversized entries and refuses symlinks/non-files; invalid digests rejected. 4 unit tests (`bol-assets` 38 unit total).
+- **Session test support:** `FakeBedrockServer::start_with_pack(bytes)` serves a caller-provided non-empty synthetic archive (chunk count/SHA-256/DataInfo derived from bytes).
+- **Worker -> UI:** `ServerMessage::DownloadedPacks { attempt, packs }` sent from `ClientConnection::take_downloaded_resource_packs()` after poll in `crates/bol-client/src/server_connection.rs`, with deterministic formatted summary.
+- **Client wiring (`crates/bol-client/src/app.rs`):** new `--pack-cache-dir DIR` (optional, non-empty; cache opened/logged at startup). `process_server_messages` calls `apply_downloaded_packs`: encrypted (`content_key` non-empty) and non-resource (`pack_type != 6`) packs are logged and skipped for stack/atlas/cache; malformed archives are reported (stderr) without dropping the connection; valid archives become `PackLayer::from_archive_bytes` layers cached on disk (`stored`/`reused` logs); stack combines CLI layers (highest priority) then server packs in download order; atlas rebuilds and uploads via `Renderer::upload_terrain_atlas` with pack/fallback logs; renderer upload failure is fatal. 41 lib tests (2 new).
+- **Real-window smoke (`crates/bol-client/tests/server_smoke.rs`):** `client_caches_applies_and_reuses_server_resource_pack` serves a clean-room STORE ZIP (manifest + `terrain_texture.json` + solid stone PNG) twice against one cache dir, asserting `stored` then `reused` cache logs, cache file bytes equal the archive, SHA-256 log, atlas `1 tile(s) from pack, 10 fallback tile(s)`, clean disconnect, and empty stderr. `run_smoke.rs` covers `--pack-cache-dir` usage error. `bol-client` 48 tests (41 lib + 5 `run_smoke` + 2 `server_smoke`).
+- **Checks:** fmt clean; workspace clippy `-D warnings` clean; full 11-stage `tools/verify.sh` passed in 43s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-007.log`).
+- **Limitations:** encrypted packs (`content_key` non-empty) are still downloaded/hash-verified as wire bytes but not decrypted and are skipped for cache/atlas; server pack changes only replace the atlas on the next `DownloadedPacks` delivery (current packs kept if rebuild fails); no live BDS pack transfer yet (`M1-006`); no Mojang assets committed.
+
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
-| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` (client pack cache/consumption) next; `M1-005` not started; `M1-006` blocked on BDS |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` implemented on feature branch (PR pending); `M1-005` not started; `M1-006` blocked on BDS |
 | M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
@@ -66,15 +75,13 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 - **Visual checks**: real-window rendering tests run on the host's `radeonsi` GL; checks needing human visual judgment or a real Bedrock client remain user-side.
 - **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (no open PR); treat as unreviewed and do not merge blindly.
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
-- **M1-004 limitations**: only explicit offline-mode servers; pack events are logged but not yet handed to `PackStack`/terrain atlas or cached on disk (`M1-007`); live official BDS acceptance still `M1-006`.
+- **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
 
 ## 4. Exact next task
 
-1. Merge the `docs/m1-004-integrated` status sync PR, then fast-forward `main` and verify the merged tree.
-2. **`M1-007` — Client resource-pack cache + consumption** on a fresh branch off updated `main`:
-   - Bounded on-disk pack cache (verify/reuse by SHA-256, no Mojang assets in Git) and wire `GameClientSession::take_downloaded_resource_packs()` into `bol-assets::PackStack`/terrain atlas loading in `bol-client`.
-   - Expose downloaded packs from the client worker to the UI/renderer once the connection reaches playing; automated tests with synthetic packs; encrypted `content_key` packs remain a documented limitation.
-3. Then `M1-005` (legitimate Microsoft device-code OAuth/XBL/XSTS/JWT with injectable transport), `M1-006` (official BDS acceptance once supplied).
+1. Commit/push `feat/m1-007-client-packs`, open PR, merge when CI green; then docs sync marks `M1-007` `INTEGRATED` and re-verifies merged `main`.
+2. **`M1-005` — Legitimate Microsoft/Xbox Live device-code authentication** (injectable HTTP transport for tests; explicit offline/online separation; secure Linux credential cache; no auth bypass). Live sign-in verification requires user account interaction.
+3. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
 
 ## 5. Useful context

@@ -13,7 +13,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use bol_session::{ClientConnection, ConnectionConfig, ConnectionEvent, GameSessionEvent};
+use bol_session::{
+    ClientConnection, ConnectionConfig, ConnectionEvent, DownloadedResourcePack, GameSessionEvent,
+};
 
 /// Initial delay before retrying a failed connection attempt.
 pub const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -40,6 +42,14 @@ pub enum ServerMessage {
         attempt: u32,
         /// Event emitted by `ClientConnection::poll`.
         event: ConnectionEvent,
+    },
+    /// Verified resource-pack archives collected from the session so the UI
+    /// can cache them and rebuild the pack stack/terrain atlas.
+    DownloadedPacks {
+        /// Attempt number that downloaded the packs.
+        attempt: u32,
+        /// Verified pack archives in download order.
+        packs: Vec<DownloadedResourcePack>,
     },
     /// An attempt failed before or during polling and a retry was scheduled.
     AttemptFailed {
@@ -78,6 +88,17 @@ pub fn format_server_message(message: &ServerMessage) -> String {
             "bol-client: server: attempt {attempt} connecting to {server} as offline user \"{username}\""
         ),
         ServerMessage::Event { attempt, event } => format_connection_event(*attempt, event),
+        ServerMessage::DownloadedPacks { attempt, packs } => {
+            let summary = packs
+                .iter()
+                .map(|pack| format!("{} ({} bytes)", pack.pack_id, pack.data.len()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "bol-client: server: [attempt {attempt}] delivered {} verified resource pack(s): {summary}",
+                packs.len()
+            )
+        }
         ServerMessage::AttemptFailed {
             attempt,
             error,
@@ -290,6 +311,16 @@ fn run_worker(
                             disconnected = true;
                         }
                     }
+                    let packs = connection.take_downloaded_resource_packs();
+                    if !packs.is_empty()
+                        && !send_message(
+                            &messages,
+                            &wake,
+                            ServerMessage::DownloadedPacks { attempt, packs },
+                        )
+                    {
+                        return;
+                    }
                     if disconnected {
                         let delay = retry_delay;
                         retry_delay = next_retry_delay(retry_delay);
@@ -424,6 +455,20 @@ mod tests {
                 retry_in: Duration::from_millis(500),
             }),
             "bol-client: server: attempt 3 failed: resolution failed; retrying in 500 ms"
+        );
+        let packs = ServerMessage::DownloadedPacks {
+            attempt: 2,
+            packs: vec![DownloadedResourcePack {
+                pack_id: "pack-a".to_string(),
+                version: "1.0.0".to_string(),
+                content_key: String::new(),
+                pack_type: 6,
+                data: vec![1, 2, 3],
+            }],
+        };
+        assert_eq!(
+            format_server_message(&packs),
+            "bol-client: server: [attempt 2] delivered 1 verified resource pack(s): pack-a (3 bytes)"
         );
         assert_eq!(
             format_server_message(&ServerMessage::ShuttingDown),

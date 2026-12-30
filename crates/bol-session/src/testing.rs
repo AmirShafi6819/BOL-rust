@@ -81,10 +81,31 @@ impl FakeBedrockServer {
     ///
     /// Returns the socket bind or read-timeout configuration error.
     pub fn start() -> io::Result<Self> {
+        Self::start_with_pack(default_pack_data())
+    }
+
+    /// Starts the fake server serving `pack_data` as its single resource pack.
+    ///
+    /// The pack must be non-empty; chunk count, SHA-256, and `ResourcePackDataInfo`
+    /// are derived from these bytes. Used by client resource-pack cache/atlas
+    /// tests with a valid synthetic archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if binding the loopback socket fails or `pack_data`
+    /// is empty.
+    pub fn start_with_pack(pack_data: Vec<u8>) -> io::Result<Self> {
+        if pack_data.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fake resource-pack data must not be empty",
+            ));
+        }
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let address = socket.local_addr()?;
-        let handle = std::thread::spawn(move || run_fake_server(socket, FAKE_SERVER_TIMEOUT));
+        let handle =
+            std::thread::spawn(move || run_fake_server(socket, FAKE_SERVER_TIMEOUT, pack_data));
         Ok(Self { address, handle })
     }
 
@@ -130,10 +151,7 @@ struct FakeServer {
 }
 
 impl FakeServer {
-    fn new() -> Self {
-        let mut pack_data = Vec::with_capacity(PACK_DATA_LEN);
-        pack_data.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0x80]);
-        pack_data.extend((0..309).map(|i| (i * 37 % 251) as u8));
+    fn new(pack_data: Vec<u8>) -> Self {
         Self {
             batch: BatchCodec::new(),
             keypair: SessionKeyPair::generate().expect("server P-384 key"),
@@ -543,9 +561,20 @@ impl FakeServer {
     }
 }
 
-fn run_fake_server(socket: UdpSocket, timeout: Duration) -> Result<FakeServerReport, String> {
+fn default_pack_data() -> Vec<u8> {
+    let mut pack_data = Vec::with_capacity(PACK_DATA_LEN);
+    pack_data.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0x80]);
+    pack_data.extend((0..309).map(|i| (i * 37 % 251) as u8));
+    pack_data
+}
+
+fn run_fake_server(
+    socket: UdpSocket,
+    timeout: Duration,
+    pack_data: Vec<u8>,
+) -> Result<FakeServerReport, String> {
     let started = Instant::now();
-    let mut server = FakeServer::new();
+    let mut server = FakeServer::new(pack_data);
     let mut buffer = [0u8; 65_535];
     loop {
         if server.report.disconnect_notification_seen {
