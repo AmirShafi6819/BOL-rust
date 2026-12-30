@@ -863,13 +863,9 @@ mod tests {
         );
         payload.extend_from_slice(&writer.into_bytes());
 
-        let parsed = chunk_from_network_payload(
-            2,
-            ChunkPos::new(3, -7),
-            DimensionId::Overworld,
-            &payload,
-        )
-        .unwrap();
+        let parsed =
+            chunk_from_network_payload(2, ChunkPos::new(3, -7), DimensionId::Overworld, &payload)
+                .unwrap();
         assert_eq!(parsed.pos, ChunkPos::new(3, -7));
         assert_eq!(parsed.dimension, DimensionId::Overworld);
         assert_eq!(parsed.subchunks.len(), 2);
@@ -913,8 +909,10 @@ mod tests {
         // Trailing garbage that is not a compound: typed error, never ignored.
         let mut bad = payload.clone();
         bad.push(0x7F);
-        assert!(chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &bad)
-            .is_err());
+        assert!(
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &bad)
+                .is_err()
+        );
         // Declared record count exceeding the payload truncates a record.
         assert!(
             chunk_from_network_payload(2, ChunkPos::new(0, 0), DimensionId::Overworld, &payload)
