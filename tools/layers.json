@@ -51,6 +51,12 @@
         "bol-core"
       ]
     },
+    "bol-game": {
+      "layer": 2,
+      "allowed_deps": [
+        "bol-protocol"
+      ]
+    },
     "bol-session": {
       "layer": 2,
       "allowed_deps": [

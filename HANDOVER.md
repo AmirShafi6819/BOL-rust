@@ -1,52 +1,58 @@
-# HANDOVER — Wave 30: Chunk Records (`IMPL-033`)
+# HANDOVER — Wave 31: Inventory Wire Codecs & Authoritative Player Inventory (`IMPL-035`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave30-chunk-records` (from `feat/wave29-legacy-actor-list@8bdb373`; PR #52, stacked on PR #51)
-**Scope:** Complete modern chunk-column storage end-to-end: full `Data3D` biome codec, signed-Y chunk column load/store/delete over a raw record-store trait implemented by `WorldStore`, strict SubChunk validation, finalization state, and block entities. Supersedes unmerged IMPL-027 PRs #45/#47 (signed-Y fix from #45 plus our stronger strictness/actor coexistence). No new dependencies, no `unsafe`.
+**Branch / PR:** `test/low-memory-verification` (direct commits, no new PR)
+**Base:** `ad7a6fe` (`world: apply atomic LevelDB batches and bounded actor GC`), stacked on unmerged PR #52 and earlier stacked PRs
+**Scope:** Protocol-766 inventory packet/type codecs in `bol-protocol` plus a new server-authoritative `bol-game` crate implementing the fixed player inventory and atomic `ItemStackRequest` execution (Take/Place/Swap/Drop/Destroy). No new dependencies, no `unsafe`.
 
 ## 1. What was implemented
 
-- **`crates/bol-world/src/data3d.rs` (new):**
-  - `Data3D` (`[i16; 256]` heightmap + 24 `BiomeSection`s), `BiomeSection::{uniform,get}`, `Data3D::biome(x, world_y, z)` over world Y `-64..=319`.
-  - Wire format: section header `bpb << 1`; `bpb` in `{0,1,2,3,4,5,6,8,16}`; `bpb == 127` repeat-previous sentinel (clones previous, rejected first); `bpb == 0` single `i32 LE` biome id with omitted palette length/words; `bpb > 0` packed YZX `u32 LE` words + bounded `i32 LE` palette length + `i32 LE` ids; exactly 24 sections and no trailing bytes; encode validates indices/palette/bpb.
-- **`crates/bol-world/src/subchunk.rs`:**
-  - `SubChunk::decode` rejects trailing bytes; `SubChunk::encode` requires embedded Y for v9 (`MissingSubchunkY`) and rejects embedded Y on v8 (`UnexpectedSubchunkY`); palette length bounded by `1 << bpb` and volume on decode/encode.
-- **`crates/bol-world/src/chunk.rs` (new):**
-  - Constants `CHUNK_VERSION_1_18_30=40`, `CHUNK_VERSION_1_21_40=41`, `MIN_SUBCHUNK_Y=-4`, `MAX_SUBCHUNK_Y=19`, `MAX_BLOCK_ENTITIES_BYTES=16 MiB`.
-  - `ChunkFinalization` one-byte `0x36` state (`0`/`1`/`2`, absent = `Done`).
-  - `ChunkColumn { version, pos, dimension, data3d, subchunks: BTreeMap<i8, SubChunk>, finalization, block_entities }`; `section_y_for_world_y`; `set_subchunk`/`subchunk`/`remove_subchunk`; `block`/`biome`/`heightmap`.
-  - `ChunkRecordStore::{get,put,delete}_record`, `ChunkRecordError`, typed `ChunkError`.
-  - `load_chunk`: exact one-byte `0x2C`; legacy `0x76` -> `LegacyVersionRecord`; `Data2D` (`0x2D`) without `Data3D` -> `LegacyData2D`; 24-section `Data3D`; signed-Y `0x2F` records `-4..=19` (`-4 -> 0xFC`) with v9 embedded-Y match; one-byte finalization; concatenated LE NBT block entities `0x31` (16 MiB cap); `Ok(None)` only when no chunk record exists.
-  - `store_chunk`: validates/encodes everything before first write; writes `Data3D`/subchunks/block entities/finalization; deletes absent records + legacy `0x76`/`0x2D`; writes `0x2C` last.
-  - `delete_chunk`: removes all chunk-scoped tags for the column; returns whether a version/`Data2D` existed; leaves global `actorprefix`/`digp` to actor API.
-- **`crates/bol-world/src/storage.rs`:** `impl<F: Files> ChunkRecordStore for WorldStore<F>`.
-- **`crates/bol-world/src/keys.rs`:** corrected `0x36` doc to one byte.
-- **`crates/bol-world/src/lib.rs`:** module/public exports for `chunk` and `data3d`.
+- **`crates/bol-protocol/src/inventory.rs` (new):**
+  - Packet IDs `InventoryContent = 0x31`, `InventorySlot = 0x32`, `ItemStackRequest = 0x93`, `ItemStackResponse = 0x94`.
+  - `ContainerUiId` with all 64 `ContainerUIIds` (`0..=63`, including `DYNAMIC = 63`); legacy `ContainerIds` references documented from PMMP (`INVENTORY=0`, `OFFHAND=119`, `ARMOR=120`, `UI=124`).
+  - `FullContainerName` (`u8` container ID + bool + optional `i32 LE` dynamic ID).
+  - `ItemStack` (signed ZigZag `VarInt` id; when non-zero `i16 LE` count + `VarUInt` meta; footer `VarInt` block runtime ID + raw byte-string extra data with `VarUInt` length; raw extra data is not UTF-8 validated).
+  - `ItemStackWrapper` (stack header; on non-null stacks bool + optional signed `VarInt` server stack ID + footer; null stack encodes only id `0`).
+  - `ItemStackRequestSlotInfo` (`FullContainerName`, `u8` slot, signed `VarInt` stack ID).
+  - All 18 `ItemStackRequestAction` variants at IDs `0..=6`, `9..=19` with exact pinned payload layouts (including `CraftRecipeAuto` descriptors and duplicate repetitions field, `CraftRecipeOptional` `i32 LE` filter index, `Grindstone` signed `VarInt` repair cost, `Loom` string pattern, deprecated results stacks).
+  - `RecipeIngredient` + `ItemDescriptor` types `1..=5` (`IntIdMeta` signed `i16 LE` id/meta with meta omitted for air, `Molang` string+`u8`, `Tag` string, `StringIdMeta` string+`u16 LE`, `ComplexAlias` string) plus `None` type `0`; signed `VarInt` count.
+  - `ItemStackRequest` (`request_id`, `actions`, `filter_strings`, `i32 LE` cause) / packets.
+  - `ItemStackResponse` (`u8` result; container updates only on result `0`), `ItemStackResponseContainerInfo`, `ItemStackResponseSlotInfo`; error constant `1`.
+  - Typed errors `InvalidInventoryPayload`, `UnknownItemStackRequestAction`; strict bounds (`512` inventory stacks/requests, `256` actions/filter strings/deprecated results, `32 KiB` strings, `256 KiB` raw extra data, count `1..=255` for non-null stacks), trailing-byte rejection, exports in `lib.rs`.
+
+- **`crates/bol-game/` (new workspace crate, layer 2, depends only on `bol-protocol`):**
+  - `ItemStack` domain validator/wire conversion (rejects non-canonical nulls, item id `0`/negative, count `0`, oversize extra data); identity comparison for stacking.
+  - `StackLimits` (default max `64` + per-item overrides; no fabricated vanilla item table).
+  - Fixed PMMP-derived player containers: 36-slot inventory (hotbar `0..=8`), 4 armor slots, offhand (slot ignored), cursor (slot 0), 2x2 crafting input (UI slots `28..=31`); aliases `HOTBAR`/`INVENTORY`/`COMBINED_HOTBAR_AND_INVENTORY` all map to the editable inventory slots; other UI containers, dynamic containers, and invalid slots return typed errors.
+  - `Slot` tracks current stack + server stack network ID; every mutation allocates/rotates a positive stack ID; empty slots have ID `0`.
+  - `Inventory::{set_stack, slot, slots, wrappers, limits, execute_request, execute_packet}`.
+  - `execute_request`: validates negative-odd `ItemStackRequestId`, max `60` actions; executes on a staged copy of state so any error rolls back the entire request (no slot/stack ID/events leak); action semantics match PMMP `5.44.3` for Take/Place (identical transfer), Swap, Drop, Destroy; `stack_id == request_id` sentinel accepted only for slots modified earlier in the same request (deliberately stricter than PMMP, which skips validation for the request ID); output response groups/dedups touched slots by requested container ID and carries new stack IDs/counts; Drop/Destroy yield `InventoryEvent::{Dropped, Destroyed}`.
+  - `execute_packet`: max `80` requests (packet-level rejection), per-request failures become `ItemStackResponse { result: 1, ... }` without mutating state; successful responses collect events.
+  - Recipe/creative/mining/beacon/loom/grindstone/crafting-input/lab-table/deprecated actions return `UnsupportedAction { action_type }` and roll back the request.
+
+- **Workspace/docs:** `Cargo.toml` member, `Cargo.lock`, `tools/layers.json`, `docs/architecture/workspace.md`, `docs/research/system-taxonomy.md`.
 
 ## 2. Tests
 
-- `bol-world` feature unit tests: 40 total (7 `data3d`, 5 `chunk`, 1 new storage on-disk `full_chunk_column_roundtrips_and_deletes_on_disk`, plus existing actor/keys/subchunk/storage tests).
-- New `crates/bol-world/tests/chunk_records.rs`: 2 integration tests (always-on Data3D + signed-Y record-store roundtrip/bad-input/pre-write-validation; feature-gated `WorldDirectory` store/reopen/delete with modern actor coexistence).
-- Existing `tests/actor_storage.rs` 3 and `tests/level_dat.rs` 7 unchanged.
+- `bol-protocol`: 8 new inventory unit tests (exact bytes for stack/wrapper, request golden bytes, response OK/error bytes, all action/descriptor variants roundtrip, container dynamic roundtrip, inventory packet roundtrips, rejection of negative/non-canonical/oversize/trailing/unknown action/unknown descriptor).
+- `bol-game`: 12 unit tests (stack limits/overrides, wire conversion and non-canonical rejection, take/place within one request using request ID sentinel and new stack IDs, stale IDs, request ID reuse rejection, swap + non-stackable/limit rollback, drop/destroy atomic events, container alias/UI slot mapping + invalid/unsupported/dynamic containers, unsupported actions + invalid request IDs + empty request, packet per-request OK/error results and 80/60 limits, response grouping/dedup + protocol request/response roundtrip, direct `set_stack` bounds/rotation).
 
 ## 3. Gates
 
-- `cargo fmt --all -- --check`
-- `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`
-- `CARGO_BUILD_JOBS=2 cargo clippy -p bol-world --features leveldb-storage --all-targets -- -D warnings`
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (43 `test result: ok` entries, 0 failures)
-- `CARGO_BUILD_JOBS=2 cargo test -p bol-world --features leveldb-storage` (40 + 3 + 2 + 7 pass)
-- `python3 tools/check_layers.py` (15 crates OK)
-- `python3 tools/check_public_tree.py` (OK)
-- `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo run -q -p bol-client -- --frames 5` (exit 0, hardware GL radeonsi, 27 buckets, 18 drawn, 9 culled)
+- Targeted: `cargo fmt --all`, `cargo test -p bol-protocol --lib inventory::tests`, `cargo test -p bol-game`, `cargo clippy -p bol-protocol --all-targets -- -D warnings`, `cargo clippy -p bol-game --all-targets -- -D warnings` — all pass.
+- Full `bash tools/verify.sh` local result: **all 11 stages passed in 101s** (`/tmp/opencode/bol-verify-inventory.log`), with `DISPLAY=:0.0`, `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=1`; 232 workspace tests and 61 `bol-world --features leveldb-storage` tests passed, zero failed/ignored; both Clippy runs, dev builds, `git diff --check`, public-tree guard, 16-crate layer guard, `cargo fmt --check`, and five-frame hardware GL `bol-client` smoke (radeonsi, 27 buckets, 18 drawn/9 culled) passed.
+- GitHub Actions CI for this commit: pending push/check.
 
 ## 4. Deferred / known limits
 
-- Raw `Data3D` heightmap index order is exposed uninterpreted until a live save fixture verifies it.
-- Multi-key chunk writes, deletes, and actor add/remove now commit as native LevelDB `WriteBatch` transactions. Power-loss durability still requires `flush`, cross-store transactions with `level.dat` are not atomic, and actor orphan GC assumes the caller is the sole writer between its snapshot scan and delete batch.
-- Pre-1.18 legacy chunk (`0x76`/`Data2D`) upgrade/regeneration is rejected with typed errors, not migrated.
-- Orphan `actorprefix` GC now uses a bounded single-snapshot scan plus one atomic delete batch (`collect_orphan_actor_keys`/`gc_orphan_actor_records`); collision-reserving actor ID allocator and client runtime world loading remain deferred.
+- No live BDS/client packet capture; schema is pinned to `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` (`c4d62581`), executor semantics to `pmmp/PocketMine-MP@5.44.3`, plus local exact-byte/roundtrip tests.
+- No recipe/creative/item registries: crafting, creative create, mine block durability, beacon, loom, grindstone, lab table, and deprecated crafting actions are decoded/encoded but rejected by execution.
+- No exact vanilla item IDs, max-stack tables, item NBT/component semantics, custom names, or durability correction; stack limits are configurable with default 64 and response names/durability corrections are empty/zero.
+- No legacy `InventoryTransaction` (`0x1E`), `ContainerOpen`/`ContainerClose`, legacy window IDs, non-player containers, or dynamic container mapping; protocol non-null stack counts are restricted to `1..=255`.
+- `ItemStackRequest` action decoding accepts up to `256` actions for codec roundtrip; `bol-game` enforces PMMP's `60` action limit at execution. Packet handling validity/limits for live client sequences (including client item stack IDs) remain to be validated against a real client.
+- Prior storage work (`IMPL-034`, commit `ad7a6fe`) remains on this branch with local verification and CI success; this wave does not change storage behavior.
 
 ## 5. Evidence and docs
 
-- `EV-046`, `IMPL-033`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006` resolution notes, `PROGRESS.md`.
+- `EV-047`, `UNK-008` (partially resolved), `IMPL-035`, parity `SYS-11`, taxonomy `BOL.05.08`, workspace architecture, `PROGRESS.md`.
+- Pinned sources: `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` (`c4d62581cb62d29ec426914c6b4d7e0ff835da9c`), `pmmp/PocketMine-MP@5.44.3`.

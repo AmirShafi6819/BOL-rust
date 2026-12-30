@@ -1,0 +1,14 @@
+[package]
+name = "bol-game"
+description = "Bedrock Edition 1.21.50/1.21.51 server-authoritative gameplay state: inventory, item stacks, and ItemStackRequest execution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bol-protocol = { path = "../bol-protocol" }
+
+[lints]
+workspace = true

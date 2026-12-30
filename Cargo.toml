@@ -10,6 +10,7 @@ members = [
     "crates/bol-protocol",
     "crates/bol-auth",
     "crates/bol-physics",
+    "crates/bol-game",
     "crates/bol-session",
     "crates/bol-assets",
     "crates/bol-mesh",

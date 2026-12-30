@@ -264,6 +264,13 @@ name = "bol-core"
 version = "0.1.0"
 
 [[package]]
+name = "bol-game"
+version = "0.1.0"
+dependencies = [
+ "bol-protocol",
+]
+
+[[package]]
 name = "bol-mesh"
 version = "0.1.0"
 dependencies = [

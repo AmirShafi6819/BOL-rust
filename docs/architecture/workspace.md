@@ -19,15 +19,18 @@ registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 | 1 | `bol-auth` | `bol-core` |
 | 1 | `bol-physics` | `bol-core` |
 | 2 | `bol-world` | `bol-core`, `bol-codec`, `bol-nbt` |
+| 2 | `bol-game` | `bol-protocol` |
 | 2 | `bol-session` | `bol-core`, `bol-codec`, `bol-raknet`, `bol-protocol`, `bol-auth` |
 | 3 | `bol-mesh` | `bol-world` |
 | 3 | `bol-cli` | `bol-core`, `bol-raknet` |
 | 4 | `bol-render` | `bol-core`, `bol-mesh`, `bol-assets` |
 | 5 | `bol-client` | `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core` |
 
-Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
-(future platform layers). `bol-client` is the application layer above
-`bol-render` (persistent main-thread winit run loop + camera input, `IMPL-014`).
+Planned crates not yet in the registry: `bol-audio`, `bol-ui` (future platform
+layers). `bol-game` (layer 2) hosts server-authoritative gameplay state
+(inventory/item-stack execution so far, `IMPL-035`); `bol-client` is the
+application layer above `bol-render` (persistent main-thread winit run loop +
+camera input, `IMPL-014`).
 
 ## Headless vs Platform Separation
 

@@ -6,6 +6,7 @@ pub mod batch;
 pub mod compression;
 pub mod encryption;
 pub mod input;
+pub mod inventory;
 pub mod packets;
 pub mod post_login;
 
@@ -17,6 +18,16 @@ pub use encryption::{BedrockCipher, CHECKSUM_LEN, derive_session_key};
 pub use input::{
     INPUT_FLAGS_BIT_LEN, InputFlags65, PLAYER_AUTH_INPUT_ID, PlayerAuthInput, START_GAME_ID,
     StartGamePrefix, input_flag,
+};
+pub use inventory::{
+    ContainerUiId, FullContainerName, INVENTORY_CONTENT_ID, INVENTORY_SLOT_ID,
+    ITEM_STACK_REQUEST_ID, ITEM_STACK_RESPONSE_ERROR, ITEM_STACK_RESPONSE_ID,
+    ITEM_STACK_RESPONSE_OK, InventoryContent, InventorySlot, ItemDescriptor, ItemDescriptorType,
+    ItemStack, ItemStackRequest, ItemStackRequestAction, ItemStackRequestPacket,
+    ItemStackRequestSlotInfo, ItemStackResponse, ItemStackResponseContainerInfo,
+    ItemStackResponsePacket, ItemStackResponseSlotInfo, ItemStackWrapper, MAX_ACTIONS_PER_REQUEST,
+    MAX_DEPRECATED_RESULTS, MAX_FILTER_STRINGS, MAX_INVENTORY_STACKS, MAX_INVENTORY_STRING_BYTES,
+    MAX_ITEM_EXTRA_DATA_BYTES, MAX_ITEM_STACK_REQUESTS, RecipeIngredient,
 };
 pub use packets::{
     CLIENT_TO_SERVER_HANDSHAKE_ID, ClientToServerHandshake, DISCONNECT_ID, Disconnect, LOGIN_ID,
@@ -67,6 +78,10 @@ pub enum ProtocolError {
     },
     /// Invalid `Login` `ConnectionRequest` inner payload.
     InvalidLoginPayload(&'static str),
+    /// Invalid inventory or item-stack payload.
+    InvalidInventoryPayload(&'static str),
+    /// Unknown `ItemStackRequestAction` type ID.
+    UnknownItemStackRequestAction(u8),
 }
 
 impl From<CodecError> for ProtocolError {
@@ -91,6 +106,10 @@ impl fmt::Display for ProtocolError {
                 write!(f, "expected packet id 0x{expected:X}, got 0x{actual:X}")
             }
             Self::InvalidLoginPayload(msg) => write!(f, "invalid Login payload: {msg}"),
+            Self::InvalidInventoryPayload(msg) => write!(f, "invalid inventory payload: {msg}"),
+            Self::UnknownItemStackRequestAction(id) => {
+                write!(f, "unknown ItemStackRequest action type {id}")
+            }
         }
     }
 }
