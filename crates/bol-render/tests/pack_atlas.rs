@@ -437,6 +437,7 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
+        face_tint_overrides: bol_mesh::mesher::FaceTintOverrides::default(),
     };
     // Side face uses slot 11; its PNG's top rows are green and bottom rows
     // brown, and the rendered quad must be upright (green above brown).

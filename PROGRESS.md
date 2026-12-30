@@ -280,6 +280,14 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
 
+## 2026-12-29 — IMPL-037 implemented (per-face biome tint overrides + clean-room tint palettes)
+
+- Eighth concurrent race: PR #34 (another agent's IMPL-022, per-face grass tiles with a `face_texture_layers: [u16; 6]` design + upright side UV) merged into main mid-flight while this session's PR #35 (same IMPL-022 incl. tints) was open; #35 closed as superseded for its tile scope, branch reset to `main@4d8d2a6`. Open PRs re-checked: #36 (IMPL-023 pack manifest validation, claimed), #37 (Data3D port, claimed). Chose the remaining delta as IMPL-037: per-face tint overrides + tint palettes on top of #34's per-face tiles.
+- `bol-mesh`: `BlockRenderInfo` gains `face_tint_overrides: FaceTintOverrides` (`top`/`bottom`/`sides: Option<FaceTintSpec>` with `tint_rgb`/`tinted`) + `tint_for_face(face)`; the quad loop sets `FLAG_TINTED` per face and packs the face tint; 12-byte vertex layout unchanged; per-face tint test + block-level tint regression test; unit 11 -> 13.
+- `bol-client`: `demo_scene` documents the clean-room palette (`GRASS_TINT_RGB`/`LEAVES_TINT_RGB`/`WATER_TINT_RGB`); `resolve_block` tints the grass top only (top override; side band + dirt pre-colored) and leaves/water at block level; resolver tint test; unit 25 -> 26 (29 with integration). Shader needed no change (`sampled.rgb * in.tint` survived the IMPL-022 upright-V edit).
+- `bol-render`: new real-window `tests/per_face_tint.rs` (white pack `grass_top` x green tint renders green-dominant from above; red `grass_side` untinted from the horizon; one uploaded mesh, camera-only change); integration 9 -> 10 = 51. No bol-assets change this wave.
+- Docs synced: registry `IMPL-037` + `IMPL-006`, parity `SYS-08`/`SYS-09` (counts 51/29/13), evidence `EV-047`, UNK-012 counts, HANDOVER rewritten for Wave 21 (next: `IMPL-025` camera-radius world streaming with a bounded `std::thread` worker).
+- Gates: `check_layers.py` (15 crates) + `check_public_tree.py` OK; rustc parse (lib + `--test`) + <= 100-col pass on all touched files; fmt/clippy/workspace tests + real-window runs on CI/GPU hosts.
 ## 2026-12-30 — Wave 23 (IMPL-026) per-quad translucent sorting implemented (pre-gates)
 
 - Branch `feat/wave23-translucent-triangle-sort` from `main@4d8d2a6`; preserves all pre-existing work.

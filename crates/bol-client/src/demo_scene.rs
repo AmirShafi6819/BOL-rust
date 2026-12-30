@@ -21,7 +21,8 @@
 //! quads are involved.
 
 use bol_mesh::mesher::{
-    BlockRenderInfo, BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
+    BlockRenderInfo, BlockRenderLayer, FaceTintOverrides, FaceTintSpec, SubChunkMesh,
+    SubChunkNeighbors, mesh_subchunk,
 };
 use bol_render::atlas::{TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, tile_index_for_block};
 use bol_render::renderer::PlacedSubChunk;
@@ -129,6 +130,23 @@ pub fn build_demo_storage() -> PalettedStorage {
 /// `West`, and `East`. All other blocks use one tile on every face. Air,
 /// unknown runtime IDs, and persistent (NBT) entries are treated as
 /// [`BlockRenderInfo::AIR`].
+/// Clean-room biome tint palette (`IMPL-037`). Packs cannot express tints in
+/// `terrain_texture.json`, so these are documented clean-room choices (real
+/// biome-driven tinting needs bol-world biome data); the shader multiplies
+/// them into the sampled tile color via the existing per-vertex tint path.
+pub const GRASS_TINT_RGB: [u8; 3] = [124, 189, 107];
+
+/// Clean-room leaves biome tint (`IMPL-037`).
+pub const LEAVES_TINT_RGB: [u8; 3] = [96, 160, 84];
+
+/// Clean-room water biome tint (`IMPL-037`); matches the bol-mesh test water
+/// color.
+pub const WATER_TINT_RGB: [u8; 3] = [44, 110, 200];
+
+/// Resolves a demo palette entry to its render descriptor.
+///
+/// `IMPL-037`: grass blocks tint only their top face (see the per-face
+/// override below) while leaves and water tint every face.
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     let (block_id, layer) = match entry {
@@ -158,12 +176,33 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     } else {
         [tile_index_for_block(block_id); 6]
     };
+    // `IMPL-037` biome tints: only the grass TOP face carries the tint (the
+    // side band and dirt tiles are pre-colored); leaves and water tint every
+    // face through the block-level tint path.
+    let (tint_rgb, tinted) = match block_id {
+        "minecraft:oak_leaves" => (LEAVES_TINT_RGB, true),
+        "minecraft:water" => (WATER_TINT_RGB, true),
+        _ => ([255, 255, 255], false),
+    };
+    let face_tint_overrides = if block_id == "minecraft:grass_block" {
+        FaceTintOverrides {
+            top: Some(FaceTintSpec {
+                tint_rgb: GRASS_TINT_RGB,
+                tinted: true,
+            }),
+            bottom: None,
+            sides: None,
+        }
+    } else {
+        FaceTintOverrides::default()
+    };
     BlockRenderInfo {
         layer,
         face_texture_layers,
-        tint_rgb: [255, 255, 255],
-        tinted: false,
+        tint_rgb,
+        tinted,
         emissive_light: 0,
+        face_tint_overrides,
     }
 }
 
@@ -518,8 +557,8 @@ mod tests {
             BlockRenderInfo::uniform(
                 BlockRenderLayer::Cutout,
                 TILE_OAK_LEAVES,
-                [255, 255, 255],
-                false,
+                LEAVES_TINT_RGB,
+                true,
                 0
             )
         );
@@ -528,8 +567,8 @@ mod tests {
             BlockRenderInfo::uniform(
                 BlockRenderLayer::Translucent,
                 TILE_WATER,
-                [255, 255, 255],
-                false,
+                WATER_TINT_RGB,
+                true,
                 0
             )
         );
@@ -549,6 +588,14 @@ mod tests {
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
+                face_tint_overrides: FaceTintOverrides {
+                    top: Some(FaceTintSpec {
+                        tint_rgb: GRASS_TINT_RGB,
+                        tinted: true,
+                    }),
+                    bottom: None,
+                    sides: None,
+                },
             }
         );
         assert_eq!(grass.texture_layer_for_face(Face::Down), TILE_DIRT);
@@ -568,5 +615,29 @@ mod tests {
             resolve_block(&PaletteEntry::Persistent(Default::default())),
             BlockRenderInfo::AIR
         );
+    }
+
+    #[test]
+    fn resolver_applies_biome_tints_per_face() {
+        // `IMPL-037`: the grass block's top face carries the clean-room green
+        // tint while the pre-colored side band and dirt faces stay untinted;
+        // leaves and water tint every face at block level.
+        let grass = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_GRASS)));
+        let top = grass.tint_for_face(Face::Up);
+        assert_eq!(top.tint_rgb, GRASS_TINT_RGB);
+        assert!(top.tinted);
+        for face in [Face::Down, Face::North, Face::South, Face::West, Face::East] {
+            let tint = grass.tint_for_face(face);
+            assert_eq!(tint.tint_rgb, [255, 255, 255]);
+            assert!(!tint.tinted);
+        }
+        let leaves = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_OAK_LEAVES)));
+        assert_eq!(leaves.tint_for_face(Face::Up).tint_rgb, LEAVES_TINT_RGB);
+        assert!(leaves.tinted);
+        let water = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_WATER)));
+        assert_eq!(water.tint_for_face(Face::North).tint_rgb, WATER_TINT_RGB);
+        assert!(water.tinted);
+        let stone = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_STONE)));
+        assert!(!stone.tint_for_face(Face::Up).tinted);
     }
 }
