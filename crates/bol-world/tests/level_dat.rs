@@ -1,10 +1,13 @@
 //! Integration tests for the `level.dat` header/NBT codec, bounded file I/O,
 //! and atomic writes (`IMPL-028`).
 
+use bol_core::TargetVersion;
 use bol_nbt::{NbtError, Tag};
 use bol_world::level_dat::{
-    LEVEL_DAT_FILE_NAME, LEVEL_DAT_HEADER_LEN, LEVEL_DAT_VERSION_MODERN, LevelDat, LevelDatError,
-    LevelDatFileError, MAX_LEVEL_DAT_BYTES, MAX_LEVEL_DAT_FILE_BYTES,
+    GENERATOR_FLAT, GENERATOR_INFINITE, LEVEL_DAT_FILE_NAME, LEVEL_DAT_HEADER_LEN,
+    LEVEL_DAT_NETWORK_VERSION_MODERN, LEVEL_DAT_VERSION_MODERN, LevelDat, LevelDatError,
+    LevelDatFileError, MAX_LEVEL_DAT_BYTES, MAX_LEVEL_DAT_FILE_BYTES, WorldCreationOptions,
+    WorldGenerator, target_version_array,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -368,4 +371,171 @@ fn level_dat_file_io_roundtrip_and_bounds() {
     assert!(!missing_parent.exists());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_world_metadata_matches_pinned_pmpm_defaults_and_roundtrips() {
+    let mut defaults = WorldCreationOptions::new("Default World", 0);
+    assert_eq!(defaults.difficulty, 2);
+    assert_eq!(defaults.generator, WorldGenerator::Infinite);
+    assert_eq!(defaults.spawn, [256, 70, 256]);
+    assert_eq!(defaults.generator_options, "");
+    assert_eq!(defaults.target, TargetVersion::PRIMARY);
+    assert!(defaults.last_played > 0);
+    defaults.last_played = 0;
+    assert_eq!(GENERATOR_INFINITE, WorldGenerator::Infinite.legacy_id());
+    assert_eq!("normal", WorldGenerator::Infinite.name());
+    assert_eq!(GENERATOR_FLAT, WorldGenerator::Flat.legacy_id());
+    assert_eq!("flat", WorldGenerator::Flat.name());
+
+    let options = WorldCreationOptions::new("Lifecycle World", -42)
+        .with_difficulty(3)
+        .with_generator(WorldGenerator::Flat)
+        .with_generator_options("2;7,2x3,2;1")
+        .with_spawn([11, 72, -33])
+        .with_last_played(1_700_123_456)
+        .with_target(TargetVersion::V1_21_50);
+    let dat = LevelDat::new_world(&options);
+    assert_eq!(dat.format_version, LEVEL_DAT_VERSION_MODERN);
+    assert_eq!(dat.level_name(), Some("Lifecycle World"));
+    assert_eq!(dat.random_seed(), Some(-42));
+    assert_eq!(dat.difficulty(), Some(3));
+    assert_eq!(dat.generator(), Some(GENERATOR_FLAT));
+    assert_eq!(dat.generator_name(), Some("flat"));
+    assert_eq!(dat.generator_options(), Some("2;7,2x3,2;1"));
+    assert_eq!(dat.spawn_position(), Some([11, 72, -33]));
+    assert_eq!(dat.last_played(), Some(1_700_123_456));
+    assert_eq!(dat.storage_version(), Some(LEVEL_DAT_VERSION_MODERN));
+    assert_eq!(dat.network_version(), Some(766));
+    assert_eq!(dat.time(), Some(0));
+    assert_eq!(dat.game_type(), Some(0));
+    assert_eq!(dat.last_opened_with_version(), Some(vec![1, 21, 50, 0, 0]));
+
+    let expected_tags: [(&str, Tag); 28] = [
+        ("DayCycleStopTime", Tag::Int(-1)),
+        ("Difficulty", Tag::Int(3)),
+        ("ForceGameType", Tag::Byte(0)),
+        ("GameType", Tag::Int(0)),
+        ("Generator", Tag::Int(GENERATOR_FLAT)),
+        ("LastPlayed", Tag::Long(1_700_123_456)),
+        ("LevelName", Tag::String("Lifecycle World".into())),
+        ("NetworkVersion", Tag::Int(766)),
+        ("RandomSeed", Tag::Long(-42)),
+        ("SpawnX", Tag::Int(11)),
+        ("SpawnY", Tag::Int(72)),
+        ("SpawnZ", Tag::Int(-33)),
+        ("StorageVersion", Tag::Int(LEVEL_DAT_VERSION_MODERN)),
+        ("Time", Tag::Long(0)),
+        ("commandsEnabled", Tag::Byte(1)),
+        ("eduLevel", Tag::Byte(0)),
+        ("falldamage", Tag::Byte(1)),
+        ("firedamage", Tag::Byte(1)),
+        ("generatorName", Tag::String("flat".into())),
+        ("generatorOptions", Tag::String("2;7,2x3,2;1".into())),
+        ("hasBeenLoadedInCreative", Tag::Byte(1)),
+        ("immutableWorld", Tag::Byte(0)),
+        (
+            "lastOpenedWithVersion",
+            Tag::List(vec![
+                Tag::Int(1),
+                Tag::Int(21),
+                Tag::Int(50),
+                Tag::Int(0),
+                Tag::Int(0),
+            ]),
+        ),
+        ("lightningLevel", Tag::Float(0.0)),
+        ("lightningTime", Tag::Int(0)),
+        ("pvp", Tag::Byte(1)),
+        ("rainLevel", Tag::Float(0.0)),
+        ("rainTime", Tag::Int(0)),
+    ];
+    for (key, expected) in expected_tags {
+        assert_eq!(dat.data.get(key), Some(&expected), "tag {key}");
+    }
+    assert_eq!(dat.data.get("spawnMobs"), Some(&Tag::Byte(1)));
+    assert_eq!(dat.data.get("texturePacksRequired"), Some(&Tag::Byte(0)));
+    assert_eq!(dat.data.len(), 30);
+
+    let bytes = dat.encode().expect("encode new world");
+    assert_eq!(
+        &bytes[..4],
+        LEVEL_DAT_VERSION_MODERN.to_le_bytes().as_slice()
+    );
+    let decoded = LevelDat::decode(&bytes).expect("decode new world");
+    assert_eq!(decoded, dat);
+    decoded.validate_world_metadata().expect("valid new world");
+
+    let mut saved = dat.clone();
+    saved.data.insert("Time".to_owned(), Tag::Long(6000));
+    saved.mark_saved(TargetVersion::V1_21_51);
+    assert_eq!(saved.storage_version(), Some(LEVEL_DAT_VERSION_MODERN));
+    assert_eq!(
+        saved.network_version(),
+        Some(LEVEL_DAT_NETWORK_VERSION_MODERN)
+    );
+    assert_eq!(
+        saved.last_opened_with_version(),
+        Some(vec![1, 21, 51, 0, 0])
+    );
+    assert_eq!(saved.time(), Some(6000));
+    assert_eq!(
+        target_version_array(TargetVersion::V1_21_50),
+        [1, 21, 50, 0, 0]
+    );
+    assert_eq!(
+        target_version_array(TargetVersion::V1_21_51),
+        [1, 21, 51, 0, 0]
+    );
+}
+
+#[test]
+fn world_metadata_validation_requires_versions_and_rejects_future_ones() {
+    let mut dat =
+        LevelDat::new_world(&WorldCreationOptions::new("Validate", 1).with_last_played(0));
+
+    dat.data.remove("StorageVersion");
+    assert_eq!(
+        dat.validate_world_metadata(),
+        Err(LevelDatError::MissingRequiredTag("StorageVersion"))
+    );
+    dat.data.insert("StorageVersion".to_owned(), Tag::Long(10));
+    assert_eq!(
+        dat.validate_world_metadata(),
+        Err(LevelDatError::MissingRequiredTag("StorageVersion"))
+    );
+
+    dat.data.insert("StorageVersion".to_owned(), Tag::Int(11));
+    assert_eq!(
+        dat.validate_world_metadata(),
+        Err(LevelDatError::UnsupportedStorageVersion {
+            found: 11,
+            supported: LEVEL_DAT_VERSION_MODERN
+        })
+    );
+
+    dat.data.insert(
+        "StorageVersion".to_owned(),
+        Tag::Int(LEVEL_DAT_VERSION_MODERN),
+    );
+    dat.data.remove("NetworkVersion");
+    assert_eq!(
+        dat.validate_world_metadata(),
+        Err(LevelDatError::MissingRequiredTag("NetworkVersion"))
+    );
+
+    dat.data.insert("NetworkVersion".to_owned(), Tag::Int(767));
+    assert_eq!(
+        dat.validate_world_metadata(),
+        Err(LevelDatError::UnsupportedNetworkVersion {
+            found: 767,
+            supported: LEVEL_DAT_NETWORK_VERSION_MODERN
+        })
+    );
+
+    // Older storage/network versions are accepted for legacy worlds.
+    dat.data.insert("StorageVersion".to_owned(), Tag::Int(9));
+    dat.data.insert("NetworkVersion".to_owned(), Tag::Int(700));
+    assert_eq!(dat.validate_world_metadata(), Ok(()));
+    assert_eq!(LEVEL_DAT_NETWORK_VERSION_MODERN, 766);
 }

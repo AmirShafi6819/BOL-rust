@@ -9,7 +9,9 @@
 //! This keeps `bol-world` consistent with ADR-0002's no-async-runtime-coupling principle
 //! (no `tokio`, unlike the crate's `leveldb-tokio` host).
 
-use crate::level_dat::{LEVEL_DAT_FILE_NAME, LevelDat, LevelDatFileError};
+use crate::level_dat::{
+    LEVEL_DAT_FILE_NAME, LevelDat, LevelDatError, LevelDatFileError, WorldCreationOptions,
+};
 use leveldb::engine::{Engine, Input, OpId, Output, Request, Response, Time};
 use leveldb::{Error, ErrorKind, Options, ReadOptions, WriteOptions};
 use leveldb_files::{Files, Handles, MemFiles, StdFiles};
@@ -45,14 +47,20 @@ impl From<Error> for StorageError {
     }
 }
 
-/// Errors from opening or operating on a [`WorldDirectory`].
+/// Errors from opening, creating, saving, or deleting a [`WorldDirectory`].
 #[derive(Debug)]
 pub enum WorldDirectoryError {
     /// LevelDB storage failure.
     Storage(StorageError),
     /// `level.dat` file or codec failure.
     LevelDat(LevelDatFileError),
-    /// Filesystem failure while creating the world directory layout.
+    /// Inline `level.dat` world metadata failed validation.
+    Metadata(LevelDatError),
+    /// Target directory is non-empty, a file/symlink, or already contains a world.
+    AlreadyExists(PathBuf),
+    /// Target directory does not have the required `level.dat` + `db/` layout.
+    NotAWorld(PathBuf),
+    /// Filesystem failure while creating, saving, or deleting the world layout.
     Io(std::io::Error),
 }
 
@@ -61,6 +69,17 @@ impl std::fmt::Display for WorldDirectoryError {
         match self {
             Self::Storage(e) => write!(f, "world storage error: {e}"),
             Self::LevelDat(e) => write!(f, "world metadata error: {e}"),
+            Self::Metadata(e) => write!(f, "world metadata validation error: {e}"),
+            Self::AlreadyExists(path) => {
+                write!(
+                    f,
+                    "world target already exists or is not empty: {}",
+                    path.display()
+                )
+            }
+            Self::NotAWorld(path) => {
+                write!(f, "directory is not a Bedrock world: {}", path.display())
+            }
             Self::Io(e) => write!(f, "world directory I/O error: {e}"),
         }
     }
@@ -71,7 +90,9 @@ impl std::error::Error for WorldDirectoryError {
         match self {
             Self::Storage(e) => Some(e),
             Self::LevelDat(e) => Some(e),
+            Self::Metadata(e) => Some(e),
             Self::Io(e) => Some(e),
+            Self::AlreadyExists(_) | Self::NotAWorld(_) => None,
         }
     }
 }
@@ -85,6 +106,12 @@ impl From<StorageError> for WorldDirectoryError {
 impl From<LevelDatFileError> for WorldDirectoryError {
     fn from(value: LevelDatFileError) -> Self {
         Self::LevelDat(value)
+    }
+}
+
+impl From<LevelDatError> for WorldDirectoryError {
+    fn from(value: LevelDatError) -> Self {
+        Self::Metadata(value)
     }
 }
 
@@ -264,6 +291,107 @@ impl WorldDirectory {
         }
         let store = WorldStore::open_on_disk(&db_dir, create_if_missing)?;
         Ok(Self { root, store })
+    }
+
+    /// Creates a fresh Bedrock world directory: `db/` (LevelDB) plus generated
+    /// `level.dat` metadata via [`LevelDat::new_world`].
+    ///
+    /// The target must be absent, an empty directory, or a directory with none
+    /// of `level.dat` / `db`; otherwise [`WorldDirectoryError::AlreadyExists`]
+    /// is returned without modifying existing data. Partial directories created
+    /// here are rolled back if opening or writing metadata fails.
+    pub fn create(
+        root: impl AsRef<Path>,
+        options: &WorldCreationOptions,
+    ) -> Result<Self, WorldDirectoryError> {
+        let root = root.as_ref().to_path_buf();
+        let db_dir = root.join(WORLD_DB_DIR_NAME);
+        let mut created_root = false;
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir()
+                    || root.join(LEVEL_DAT_FILE_NAME).exists()
+                    || db_dir.exists()
+                {
+                    return Err(WorldDirectoryError::AlreadyExists(root));
+                }
+                if std::fs::read_dir(&root)?.next().is_some() {
+                    return Err(WorldDirectoryError::AlreadyExists(root));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&root)?;
+                created_root = true;
+            }
+            Err(err) => return Err(WorldDirectoryError::Io(err)),
+        }
+
+        std::fs::create_dir(&db_dir)?;
+        let rollback = || {
+            let _ = std::fs::remove_dir_all(&db_dir);
+            if created_root {
+                let _ = std::fs::remove_dir(&root);
+            }
+        };
+
+        let store = match WorldStore::open_on_disk(&db_dir, true) {
+            Ok(store) => store,
+            Err(err) => {
+                rollback();
+                return Err(err.into());
+            }
+        };
+        let metadata = LevelDat::new_world(options);
+        if let Err(err) = metadata.write_to_file(root.join(LEVEL_DAT_FILE_NAME)) {
+            let _ = store.close(false);
+            rollback();
+            return Err(err.into());
+        }
+        Ok(Self { root, store })
+    }
+
+    /// Opens an existing valid Bedrock world directory, decoding and validating
+    /// `level.dat` before locking/opening the `db/` LevelDB store.
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self, WorldDirectoryError> {
+        let root = root.as_ref().to_path_buf();
+        if !is_valid_world_dir(&root) {
+            return Err(WorldDirectoryError::NotAWorld(root));
+        }
+        let metadata = LevelDat::read_from_file(root.join(LEVEL_DAT_FILE_NAME))?;
+        metadata.validate_world_metadata()?;
+        let store = WorldStore::open_on_disk(root.join(WORLD_DB_DIR_NAME), false)?;
+        Ok(Self { root, store })
+    }
+
+    /// Flushes the LevelDB memtable, then atomically rewrites `root/level.dat`
+    /// after validating required inline metadata.
+    pub fn save(&mut self, dat: &LevelDat) -> Result<(), WorldDirectoryError> {
+        dat.validate_world_metadata()?;
+        self.store.flush()?;
+        self.write_level_dat(dat)?;
+        Ok(())
+    }
+
+    /// Deletes a world directory only when it has a real `level.dat` file and
+    /// `db/` directory (no symlink markers/root). Returns `Ok(false)` if the
+    /// path does not exist and [`WorldDirectoryError::NotAWorld`] if it exists
+    /// but is not a world layout, leaving non-world data untouched.
+    pub fn delete(root: impl AsRef<Path>) -> Result<bool, WorldDirectoryError> {
+        let root = root.as_ref();
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(WorldDirectoryError::NotAWorld(root.to_path_buf())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(WorldDirectoryError::Io(err)),
+        }
+        let level = std::fs::symlink_metadata(root.join(LEVEL_DAT_FILE_NAME));
+        let db = std::fs::symlink_metadata(root.join(WORLD_DB_DIR_NAME));
+        match (level, db) {
+            (Ok(level), Ok(db)) if level.file_type().is_file() && db.file_type().is_dir() => {}
+            _ => return Err(WorldDirectoryError::NotAWorld(root.to_path_buf())),
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(true)
     }
 
     /// Returns the world root directory path.
@@ -593,6 +721,242 @@ mod tests {
             Some(b"data3d".to_vec())
         );
         final_open.close(true).expect("close final open");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lifecycle_create_open_save_delete_roundtrips_world() {
+        use crate::level_dat::{WorldCreationOptions, WorldGenerator};
+        use bol_core::TargetVersion;
+        use bol_nbt::Tag;
+
+        let root = temp_world_root("lifecycle");
+        let options = WorldCreationOptions::new("BOL Lifecycle World", 42)
+            .with_difficulty(3)
+            .with_generator(WorldGenerator::Flat)
+            .with_generator_options("2;7,2x3,2;1")
+            .with_spawn([11, 72, -33])
+            .with_last_played(1_700_000_000)
+            .with_target(TargetVersion::V1_21_51);
+
+        let mut world = WorldDirectory::create(&root, &options).expect("create world");
+        assert_eq!(world.root(), root.as_path());
+        assert!(is_valid_world_dir(&root));
+        assert!(root.join(LEVEL_DAT_FILE_NAME).is_file());
+        assert!(root.join(WORLD_DB_DIR_NAME).is_dir());
+
+        let dat = world.read_level_dat().expect("read created metadata");
+        assert_eq!(dat.level_name(), Some("BOL Lifecycle World"));
+        assert_eq!(dat.difficulty(), Some(3));
+        assert_eq!(dat.generator(), Some(crate::level_dat::GENERATOR_FLAT));
+        assert_eq!(dat.generator_name(), Some("flat"));
+        assert_eq!(dat.generator_options(), Some("2;7,2x3,2;1"));
+        assert_eq!(dat.random_seed(), Some(42));
+        assert_eq!(dat.spawn_position(), Some([11, 72, -33]));
+        assert_eq!(dat.last_played(), Some(1_700_000_000));
+        assert_eq!(
+            dat.storage_version(),
+            Some(crate::level_dat::LEVEL_DAT_VERSION_MODERN)
+        );
+        assert_eq!(dat.network_version(), Some(766));
+        assert_eq!(dat.last_opened_with_version(), Some(vec![1, 21, 51, 0, 0]));
+        dat.validate_world_metadata()
+            .expect("valid created metadata");
+
+        let key = crate::keys::encode_actor_key(bol_core::ActorUniqueId(7));
+        world
+            .store_mut()
+            .put(&key, b"life-record")
+            .expect("put record into created world");
+        world.close(true).expect("close created world");
+
+        let mut reopened = WorldDirectory::open_existing(&root).expect("reopen created world");
+        let metadata = reopened.read_level_dat().expect("read reopened metadata");
+        assert_eq!(metadata, dat);
+        assert_eq!(
+            reopened.store_mut().get(&key).expect("get reopened record"),
+            Some(b"life-record".to_vec())
+        );
+
+        let mut updated = metadata.clone();
+        updated.data.insert("Time".to_owned(), Tag::Long(12345));
+        updated.data.insert(
+            "LevelName".to_owned(),
+            Tag::String("Renamed Lifecycle".to_owned()),
+        );
+        updated.mark_saved(TargetVersion::V1_21_50);
+        reopened.save(&updated).expect("save updated world");
+        assert_eq!(
+            reopened.read_level_dat().expect("read saved metadata"),
+            updated
+        );
+
+        // Saving invalid metadata must fail without touching the saved file.
+        let mut invalid = updated.clone();
+        invalid.data.remove("NetworkVersion");
+        assert!(matches!(
+            reopened.save(&invalid),
+            Err(WorldDirectoryError::Metadata(
+                LevelDatError::MissingRequiredTag("NetworkVersion")
+            ))
+        ));
+        assert_eq!(reopened.read_level_dat().expect("metadata intact"), updated);
+        reopened
+            .store_mut()
+            .put(&key, b"updated-life-record")
+            .expect("put updated record");
+        reopened.close(true).expect("close reopened world");
+
+        let mut final_open = WorldDirectory::open_existing(&root).expect("final reopen");
+        let final_metadata = final_open.read_level_dat().expect("read final metadata");
+        assert_eq!(final_metadata.level_name(), Some("Renamed Lifecycle"));
+        assert_eq!(final_metadata.time(), Some(12345));
+        assert_eq!(
+            final_metadata.last_opened_with_version(),
+            Some(vec![1, 21, 50, 0, 0])
+        );
+        assert_eq!(
+            final_open
+                .store_mut()
+                .get(&key)
+                .expect("get updated record"),
+            Some(b"updated-life-record".to_vec())
+        );
+        final_open.close(true).expect("close final world");
+
+        assert!(WorldDirectory::delete(&root).expect("delete world"));
+        assert!(!root.exists());
+        assert!(!is_valid_world_dir(&root));
+        assert!(!WorldDirectory::delete(&root).expect("delete missing world"));
+    }
+
+    #[test]
+    fn lifecycle_create_rejects_non_empty_or_non_directory_targets() {
+        use crate::level_dat::WorldCreationOptions;
+
+        let options = WorldCreationOptions::new("Rejected", 1).with_last_played(0);
+        let root = temp_world_root("lifecycle-reject");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), b"keep").unwrap();
+        assert!(matches!(
+            WorldDirectory::create(&root, &options),
+            Err(WorldDirectoryError::AlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"keep");
+        assert!(!root.join(WORLD_DB_DIR_NAME).exists());
+        assert!(!root.join(LEVEL_DAT_FILE_NAME).exists());
+
+        let file_target = root.join("file-target");
+        std::fs::write(&file_target, b"not a directory").unwrap();
+        assert!(matches!(
+            WorldDirectory::create(&file_target, &options),
+            Err(WorldDirectoryError::AlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read(&file_target).unwrap(), b"not a directory");
+        assert!(matches!(
+            WorldDirectory::create(file_target.join("child"), &options),
+            Err(WorldDirectoryError::Io(_))
+        ));
+
+        // An existing empty directory is allowed; once created it cannot be recreated.
+        let empty = temp_world_root("lifecycle-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let world = WorldDirectory::create(&empty, &options).expect("create in empty dir");
+        assert!(is_valid_world_dir(&empty));
+        world.close(false).expect("close world in empty dir");
+        assert!(matches!(
+            WorldDirectory::create(&empty, &options),
+            Err(WorldDirectoryError::AlreadyExists(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn lifecycle_open_existing_checks_layout_metadata_and_delete_safety() {
+        use crate::level_dat::WorldCreationOptions;
+        use bol_nbt::Tag;
+
+        let root = temp_world_root("lifecycle-bad");
+        assert!(matches!(
+            WorldDirectory::open_existing(&root),
+            Err(WorldDirectoryError::NotAWorld(_))
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(LEVEL_DAT_FILE_NAME), b"not nbt").unwrap();
+        assert!(matches!(
+            WorldDirectory::open_existing(&root),
+            Err(WorldDirectoryError::NotAWorld(_))
+        ));
+        assert!(matches!(
+            WorldDirectory::delete(&root),
+            Err(WorldDirectoryError::NotAWorld(_))
+        ));
+        assert_eq!(
+            std::fs::read(root.join(LEVEL_DAT_FILE_NAME)).unwrap(),
+            b"not nbt"
+        );
+
+        std::fs::create_dir_all(root.join(WORLD_DB_DIR_NAME)).unwrap();
+        assert!(matches!(
+            WorldDirectory::open_existing(&root),
+            Err(WorldDirectoryError::LevelDat(LevelDatFileError::Codec(
+                LevelDatError::TruncatedHeader
+            )))
+        ));
+
+        let options = WorldCreationOptions::new("Bad Metadata", 5).with_last_played(0);
+        let mut missing_storage = LevelDat::new_world(&options);
+        missing_storage.data.remove("StorageVersion");
+        missing_storage
+            .write_to_file(root.join(LEVEL_DAT_FILE_NAME))
+            .unwrap();
+        assert!(matches!(
+            WorldDirectory::open_existing(&root),
+            Err(WorldDirectoryError::Metadata(
+                LevelDatError::MissingRequiredTag("StorageVersion")
+            ))
+        ));
+
+        let mut future_network = LevelDat::new_world(&options);
+        future_network
+            .data
+            .insert("NetworkVersion".to_owned(), Tag::Int(767));
+        future_network
+            .write_to_file(root.join(LEVEL_DAT_FILE_NAME))
+            .unwrap();
+        assert!(matches!(
+            WorldDirectory::open_existing(&root),
+            Err(WorldDirectoryError::Metadata(
+                LevelDatError::UnsupportedNetworkVersion {
+                    found: 767,
+                    supported: 766
+                }
+            ))
+        ));
+
+        // Symlinked root and symlinked level.dat marker are rejected without deleting data.
+        let link_root = temp_world_root("lifecycle-link");
+        std::os::unix::fs::symlink(&root, &link_root).unwrap();
+        assert!(matches!(
+            WorldDirectory::delete(&link_root),
+            Err(WorldDirectoryError::NotAWorld(_))
+        ));
+        assert!(root.exists());
+        std::fs::remove_file(&link_root).unwrap();
+
+        let real_metadata = root.join("real-level.dat");
+        let valid = LevelDat::new_world(&options);
+        valid.write_to_file(&real_metadata).unwrap();
+        std::fs::remove_file(root.join(LEVEL_DAT_FILE_NAME)).unwrap();
+        std::os::unix::fs::symlink(&real_metadata, root.join(LEVEL_DAT_FILE_NAME)).unwrap();
+        assert!(matches!(
+            WorldDirectory::delete(&root),
+            Err(WorldDirectoryError::NotAWorld(_))
+        ));
+        assert!(real_metadata.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

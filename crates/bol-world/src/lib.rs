@@ -3,7 +3,7 @@
 //! - SubChunk v8/v9 multi-layer paletted storage (`u32 LE` no-overflow packing, YZX order)
 //! - `Data3D` heightmap (`256 x i16 LE`) header parsing
 //! - `level.dat` 8-byte header + Little-Endian NBT world metadata (bounded file I/O)
-//! - On-disk `WorldDirectory` (`level.dat` + `db/`) with `WorldStore` (feature `leveldb-storage`)
+//! - On-disk `WorldDirectory` (`level.dat` + `db/`) with `WorldStore`, creation defaults, and save/delete lifecycle (feature `leveldb-storage`)
 
 pub mod keys;
 pub mod level_dat;
@@ -16,8 +16,10 @@ pub use keys::{
     encode_chunk_key, encode_digp_key,
 };
 pub use level_dat::{
-    LEVEL_DAT_FILE_NAME, LEVEL_DAT_HEADER_LEN, LEVEL_DAT_VERSION_MODERN, LevelDat, LevelDatError,
-    LevelDatFileError, MAX_LEVEL_DAT_BYTES, MAX_LEVEL_DAT_FILE_BYTES,
+    GENERATOR_FLAT, GENERATOR_INFINITE, GENERATOR_LIMITED, LEVEL_DAT_FILE_NAME,
+    LEVEL_DAT_HEADER_LEN, LEVEL_DAT_NETWORK_VERSION_MODERN, LEVEL_DAT_VERSION_MODERN, LevelDat,
+    LevelDatError, LevelDatFileError, MAX_LEVEL_DAT_BYTES, MAX_LEVEL_DAT_FILE_BYTES,
+    WorldCreationOptions, WorldGenerator, target_version_array,
 };
 #[cfg(feature = "leveldb-storage")]
 pub use storage::{

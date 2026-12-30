@@ -15,6 +15,7 @@
 //! - bytes `8..8+nbt_length`: uncompressed Little-Endian NBT root `TAG_Compound`.
 
 use bol_codec::{ByteReader, ByteWriter, CodecError};
+use bol_core::{PROTOCOL_VERSION_766, TargetVersion};
 use bol_nbt::{DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_named_root};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,6 +38,149 @@ pub const MAX_LEVEL_DAT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum accepted `level.dat` file size (`8`-byte header + [`MAX_LEVEL_DAT_BYTES`]).
 pub const MAX_LEVEL_DAT_FILE_BYTES: usize = LEVEL_DAT_HEADER_LEN + MAX_LEVEL_DAT_BYTES;
+
+/// Highest inline `NetworkVersion` supported by this client (`protocol 766`).
+pub const LEVEL_DAT_NETWORK_VERSION_MODERN: i32 = PROTOCOL_VERSION_766;
+
+/// Legacy Bedrock `Generator` tag value for limited worlds (`GENERATOR_LIMITED`).
+pub const GENERATOR_LIMITED: i32 = 0;
+
+/// Legacy Bedrock `Generator` tag value for infinite worlds (`GENERATOR_INFINITE`).
+pub const GENERATOR_INFINITE: i32 = 1;
+
+/// Legacy Bedrock `Generator` tag value for flat worlds (`GENERATOR_FLAT`).
+pub const GENERATOR_FLAT: i32 = 2;
+
+/// Supported Bedrock world generators for [`WorldCreationOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorldGenerator {
+    /// Standard infinite terrain generator (`Generator = 1`, `generatorName = "normal"`).
+    Infinite,
+    /// Superflat generator (`Generator = 2`, `generatorName = "flat"`).
+    Flat,
+}
+
+impl WorldGenerator {
+    /// Returns the legacy integer stored in the `Generator` tag.
+    #[must_use]
+    pub const fn legacy_id(self) -> i32 {
+        match self {
+            Self::Infinite => GENERATOR_INFINITE,
+            Self::Flat => GENERATOR_FLAT,
+        }
+    }
+
+    /// Returns the generator name stored in the `generatorName` tag.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Infinite => "normal",
+            Self::Flat => "flat",
+        }
+    }
+}
+
+/// Options controlling [`LevelDat::new_world`] metadata generation.
+///
+/// Defaults mirror pinned `pmmp/PocketMine-MP@5.44.3` `WorldCreationOptions` /
+/// `BedrockWorldData::generate`: difficulty `2`, infinite generator, spawn
+/// `(256, 70, 256)`, and `lastOpenedWithVersion` for the selected target version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldCreationOptions {
+    /// World display name stored in `LevelName`.
+    pub level_name: String,
+    /// 64-bit world seed stored in `RandomSeed`.
+    pub seed: i64,
+    /// Difficulty (`0` peaceful .. `3` hard); default `2` (normal).
+    pub difficulty: i32,
+    /// Generator kind; default [`WorldGenerator::Infinite`].
+    pub generator: WorldGenerator,
+    /// Generator preset string stored in `generatorOptions` (empty by default).
+    pub generator_options: String,
+    /// Spawn coordinates stored in `SpawnX` / `SpawnY` / `SpawnZ`.
+    pub spawn: [i32; 3],
+    /// Unix timestamp stored in `LastPlayed`.
+    pub last_played: i64,
+    /// Target Bedrock version for `lastOpenedWithVersion`.
+    pub target: TargetVersion,
+}
+
+impl WorldCreationOptions {
+    /// Creates options for a world named `level_name` with the given `seed`
+    /// and default PMMP-compatible values.
+    #[must_use]
+    pub fn new(level_name: impl Into<String>, seed: i64) -> Self {
+        Self {
+            level_name: level_name.into(),
+            seed,
+            difficulty: 2,
+            generator: WorldGenerator::Infinite,
+            generator_options: String::new(),
+            spawn: [256, 70, 256],
+            last_played: unix_timestamp_now(),
+            target: TargetVersion::PRIMARY,
+        }
+    }
+
+    /// Sets the difficulty.
+    #[must_use]
+    pub fn with_difficulty(mut self, difficulty: i32) -> Self {
+        self.difficulty = difficulty;
+        self
+    }
+
+    /// Sets the generator kind.
+    #[must_use]
+    pub fn with_generator(mut self, generator: WorldGenerator) -> Self {
+        self.generator = generator;
+        self
+    }
+
+    /// Sets the generator options preset string.
+    #[must_use]
+    pub fn with_generator_options(mut self, generator_options: impl Into<String>) -> Self {
+        self.generator_options = generator_options.into();
+        self
+    }
+
+    /// Sets the spawn coordinates.
+    #[must_use]
+    pub fn with_spawn(mut self, spawn: [i32; 3]) -> Self {
+        self.spawn = spawn;
+        self
+    }
+
+    /// Sets the `LastPlayed` timestamp (Unix seconds).
+    #[must_use]
+    pub fn with_last_played(mut self, last_played: i64) -> Self {
+        self.last_played = last_played;
+        self
+    }
+
+    /// Sets the target Bedrock version for `lastOpenedWithVersion`.
+    #[must_use]
+    pub fn with_target(mut self, target: TargetVersion) -> Self {
+        self.target = target;
+        self
+    }
+}
+
+/// Returns the `lastOpenedWithVersion` list for a target Bedrock version.
+#[must_use]
+pub const fn target_version_array(target: TargetVersion) -> [i32; 5] {
+    match target {
+        TargetVersion::V1_21_51 => [1, 21, 51, 0, 0],
+        TargetVersion::V1_21_50 => [1, 21, 50, 0, 0],
+    }
+}
+
+fn unix_timestamp_now() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
 
 /// Errors produced when decoding or encoding `level.dat` bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +209,22 @@ pub enum LevelDatError {
     },
     /// Unexpected trailing bytes after the root NBT compound inside the declared payload length.
     TrailingBytes(usize),
+    /// Required inline world metadata tag is missing or has the wrong NBT type.
+    MissingRequiredTag(&'static str),
+    /// Inline `StorageVersion` is newer than this implementation supports.
+    UnsupportedStorageVersion {
+        /// Value found in `level.dat`.
+        found: i32,
+        /// Highest supported storage version.
+        supported: i32,
+    },
+    /// Inline `NetworkVersion` is newer than this target supports.
+    UnsupportedNetworkVersion {
+        /// Value found in `level.dat`.
+        found: i32,
+        /// Highest supported network version.
+        supported: i32,
+    },
 }
 
 impl From<CodecError> for LevelDatError {
@@ -99,6 +259,15 @@ impl fmt::Display for LevelDatError {
                 )
             }
             Self::TrailingBytes(n) => write!(f, "level.dat has {n} trailing bytes"),
+            Self::MissingRequiredTag(tag) => write!(f, "level.dat is missing {tag} tag"),
+            Self::UnsupportedStorageVersion { found, supported } => write!(
+                f,
+                "level.dat storage version {found} is newer than supported {supported}"
+            ),
+            Self::UnsupportedNetworkVersion { found, supported } => write!(
+                f,
+                "level.dat network version {found} is newer than supported {supported}"
+            ),
         }
     }
 }
@@ -259,6 +428,122 @@ impl LevelDat {
         let bytes = self.encode()?;
         write_file_atomic(path.as_ref(), &bytes)?;
         Ok(())
+    }
+
+    /// Builds a new modern-world metadata root matching pinned PMMP
+    /// `BedrockWorldData::generate` fields and defaults.
+    #[must_use]
+    pub fn new_world(options: &WorldCreationOptions) -> Self {
+        let mut data = BTreeMap::new();
+        data.insert("DayCycleStopTime".to_owned(), Tag::Int(-1));
+        data.insert("Difficulty".to_owned(), Tag::Int(options.difficulty));
+        data.insert("ForceGameType".to_owned(), Tag::Byte(0));
+        data.insert("GameType".to_owned(), Tag::Int(0));
+        data.insert(
+            "Generator".to_owned(),
+            Tag::Int(options.generator.legacy_id()),
+        );
+        data.insert("LastPlayed".to_owned(), Tag::Long(options.last_played));
+        data.insert(
+            "LevelName".to_owned(),
+            Tag::String(options.level_name.clone()),
+        );
+        data.insert(
+            "NetworkVersion".to_owned(),
+            Tag::Int(LEVEL_DAT_NETWORK_VERSION_MODERN),
+        );
+        data.insert("RandomSeed".to_owned(), Tag::Long(options.seed));
+        data.insert("SpawnX".to_owned(), Tag::Int(options.spawn[0]));
+        data.insert("SpawnY".to_owned(), Tag::Int(options.spawn[1]));
+        data.insert("SpawnZ".to_owned(), Tag::Int(options.spawn[2]));
+        data.insert(
+            "StorageVersion".to_owned(),
+            Tag::Int(LEVEL_DAT_VERSION_MODERN),
+        );
+        data.insert("Time".to_owned(), Tag::Long(0));
+        data.insert("commandsEnabled".to_owned(), Tag::Byte(1));
+        data.insert("eduLevel".to_owned(), Tag::Byte(0));
+        data.insert("falldamage".to_owned(), Tag::Byte(1));
+        data.insert("firedamage".to_owned(), Tag::Byte(1));
+        data.insert(
+            "generatorName".to_owned(),
+            Tag::String(options.generator.name().to_owned()),
+        );
+        data.insert(
+            "generatorOptions".to_owned(),
+            Tag::String(options.generator_options.clone()),
+        );
+        data.insert("hasBeenLoadedInCreative".to_owned(), Tag::Byte(1));
+        data.insert("immutableWorld".to_owned(), Tag::Byte(0));
+        data.insert(
+            "lastOpenedWithVersion".to_owned(),
+            Tag::List(
+                target_version_array(options.target)
+                    .into_iter()
+                    .map(Tag::Int)
+                    .collect(),
+            ),
+        );
+        data.insert("lightningLevel".to_owned(), Tag::Float(0.0));
+        data.insert("lightningTime".to_owned(), Tag::Int(0));
+        data.insert("pvp".to_owned(), Tag::Byte(1));
+        data.insert("rainLevel".to_owned(), Tag::Float(0.0));
+        data.insert("rainTime".to_owned(), Tag::Int(0));
+        data.insert("spawnMobs".to_owned(), Tag::Byte(1));
+        data.insert("texturePacksRequired".to_owned(), Tag::Byte(0));
+        Self {
+            format_version: LEVEL_DAT_VERSION_MODERN,
+            data,
+        }
+    }
+
+    /// Validates the inline tags required by Bedrock/PMMP world loading.
+    ///
+    /// Requires `StorageVersion` and `NetworkVersion` integers and rejects values
+    /// greater than [`LEVEL_DAT_VERSION_MODERN`] / [`LEVEL_DAT_NETWORK_VERSION_MODERN`].
+    /// Older versions are accepted so legacy worlds remain loadable.
+    pub fn validate_world_metadata(&self) -> Result<(), LevelDatError> {
+        let storage = self
+            .storage_version()
+            .ok_or(LevelDatError::MissingRequiredTag("StorageVersion"))?;
+        if storage > LEVEL_DAT_VERSION_MODERN {
+            return Err(LevelDatError::UnsupportedStorageVersion {
+                found: storage,
+                supported: LEVEL_DAT_VERSION_MODERN,
+            });
+        }
+        let network = self
+            .network_version()
+            .ok_or(LevelDatError::MissingRequiredTag("NetworkVersion"))?;
+        if network > LEVEL_DAT_NETWORK_VERSION_MODERN {
+            return Err(LevelDatError::UnsupportedNetworkVersion {
+                found: network,
+                supported: LEVEL_DAT_NETWORK_VERSION_MODERN,
+            });
+        }
+        Ok(())
+    }
+
+    /// Refreshes save-time version tags (`StorageVersion`, `NetworkVersion`,
+    /// `lastOpenedWithVersion`) as pinned PMMP `BedrockWorldData::save` does.
+    pub fn mark_saved(&mut self, target: TargetVersion) {
+        self.data.insert(
+            "NetworkVersion".to_owned(),
+            Tag::Int(LEVEL_DAT_NETWORK_VERSION_MODERN),
+        );
+        self.data.insert(
+            "StorageVersion".to_owned(),
+            Tag::Int(LEVEL_DAT_VERSION_MODERN),
+        );
+        self.data.insert(
+            "lastOpenedWithVersion".to_owned(),
+            Tag::List(
+                target_version_array(target)
+                    .into_iter()
+                    .map(Tag::Int)
+                    .collect(),
+            ),
+        );
     }
 
     /// Returns the world display name (`"LevelName"`), if present.
