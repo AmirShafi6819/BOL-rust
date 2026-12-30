@@ -14,9 +14,13 @@ use std::process;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bol_auth::SessionKeyPair;
-use bol_core::TargetVersion;
 use bol_raknet::{ClientSession, SessionEvent, bind_for_target, ping_server, resolve_server};
-use bol_session::{GameClientSession, GameSessionPhase};
+use bol_session::{
+    GameClientSession, GameSessionPhase, SUBCHUNK_REQUEST_MODE_LIMITED,
+    SUBCHUNK_REQUEST_MODE_LIMITLESS,
+};
+use bol_core::{ChunkPos, DimensionId, TargetVersion};
+use bol_world::chunk::chunk_from_network_payload;
 
 /// How long the RakNet handshake may take before the run fails.
 const HANDSHAKE_DEADLINE_SECS: u64 = 60;
@@ -53,6 +57,11 @@ pub struct ConnectSummary {
     pub datagrams_sent: u64,
     /// UDP datagrams received.
     pub datagrams_received: u64,
+    /// `LevelChunk` packets received after spawn.
+    pub chunks_received: u32,
+    /// Chunks decoded into full [`ChunkColumn`]s (payloads with blob-cache
+    /// sentinels or malformed data are counted but not decoded).
+    pub columns_decoded: u32,
     /// Wall-clock duration of the whole run.
     pub elapsed: Duration,
 }
@@ -138,6 +147,10 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
     let mut buf = vec![0u8; MAX_DATAGRAM_BYTES];
     let mut sent = 0u64;
     let mut received = 0u64;
+    let mut chunks_received = 0u32;
+    let mut columns_decoded = 0u32;
+    let mut chunks_decode_failed = 0u32;
+    let mut spawn_reported = false;
     let mut transitions: Vec<String> = Vec::new();
     let mut last_phase: Option<GameSessionPhase> = None;
     let mut reached = GameSessionPhase::AwaitingStart;
@@ -206,6 +219,70 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
                                     .queue_game_payload(reply, now_ms, &mut out)
                                     .map_err(|e| format!("cannot queue reply: {e}"))?;
                             }
+                            // Authoritative spawn pose (M2: camera seed).
+                            if let Some(position) = session.player_position() {
+                                if !spawn_reported {
+                                    println!("connect: StartGame spawn position {position:?}");
+                                    spawn_reported = true;
+                                }
+                            }
+                            // Streamed chunks (`IMPL-035`): decode payloads
+                            // into full columns; failures are loud but not
+                            // fatal (a real server may include shapes this
+                            // build does not handle yet).
+                            for chunk in session.take_chunks() {
+                                chunks_received += 1;
+                                let dimension = match chunk.dimension {
+                                    0 => DimensionId::Overworld,
+                                    1 => DimensionId::Nether,
+                                    2 => DimensionId::End,
+                                    other => {
+                                        chunks_decode_failed += 1;
+                                        println!(
+                                            "connect: chunk ({}, {}) unknown dimension {other}",
+                                            chunk.position[0], chunk.position[1]
+                                        );
+                                        continue;
+                                    }
+                                };
+                                let streamable = !chunk.cache_enabled
+                                    && chunk.sub_chunk_count
+                                        != SUBCHUNK_REQUEST_MODE_LIMITLESS
+                                    && chunk.sub_chunk_count != SUBCHUNK_REQUEST_MODE_LIMITED;
+                                if !streamable {
+                                    println!(
+                                        "connect: chunk ({}, {}) deferred (cache/sentinel)",
+                                        chunk.position[0], chunk.position[1]
+                                    );
+                                    continue;
+                                }
+                                match chunk_from_network_payload(
+                                    chunk.sub_chunk_count as usize,
+                                    ChunkPos::new(chunk.position[0], chunk.position[1]),
+                                    dimension,
+                                    &chunk.raw_payload,
+                                ) {
+                                    Ok(column) => {
+                                        columns_decoded += 1;
+                                        if columns_decoded <= 5 || columns_decoded % 50 == 0 {
+                                            println!(
+                                                "connect: chunk ({}, {}): {} subchunk(s), {} block entity(ies)",
+                                                chunk.position[0],
+                                                chunk.position[1],
+                                                column.subchunks.len(),
+                                                column.block_entities.len()
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        chunks_decode_failed += 1;
+                                        println!(
+                                            "connect: chunk ({}, {}) decode failed: {e}",
+                                            chunk.position[0], chunk.position[1]
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             failure = Some(format!("login session error: {e}"));
@@ -265,7 +342,8 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
     let elapsed = started.elapsed();
     println!(
         "connect: done in {:.1}s, reached {reached:?}, {} transition(s), \
-         {sent} datagram(s) sent, {received} received",
+         {sent} datagram(s) sent, {received} received, {chunks_received} chunk(s) \
+         ({columns_decoded} decoded, {chunks_decode_failed} failed)",
         elapsed.as_secs_f64(),
         transitions.len()
     );
@@ -282,6 +360,8 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
         motd: Some(motd_line),
         datagrams_sent: sent,
         datagrams_received: received,
+        chunks_received,
+        columns_decoded,
         elapsed,
     })
 }

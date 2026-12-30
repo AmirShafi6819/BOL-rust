@@ -149,6 +149,14 @@ pub enum ChunkError {
     BlockEntityNotCompound(u8),
     /// NBT decode failure.
     Nbt(NbtError),
+    /// A network `LevelChunk` payload ended mid-record (fewer subchunk
+    /// record bytes than the declared count needs).
+    NetworkPayloadTruncated {
+        /// Bytes the next record needed.
+        needed: usize,
+        /// Bytes actually left in the payload.
+        remaining: usize,
+    },
 }
 
 impl fmt::Display for ChunkError {
@@ -197,6 +205,12 @@ impl fmt::Display for ChunkError {
                 write!(f, "block entity root tag id {tag} is not a compound")
             }
             Self::Nbt(e) => write!(f, "NBT error: {e}"),
+            Self::NetworkPayloadTruncated { needed, remaining } => {
+                write!(
+                    f,
+                    "network chunk payload ended mid-record: needed {needed} bytes, {remaining} left"
+                )
+            }
         }
     }
 }
@@ -443,6 +457,86 @@ fn encode_block_entities(entities: &[BTreeMap<String, Tag>]) -> Result<Vec<u8>, 
 /// Loads a chunk column from `store`.
 ///
 /// Returns `Ok(None)` only when no version record exists. A legacy `0x76`
+/// Minimum section Y per dimension (Overworld `-4`, Nether `0`, End `0`),
+/// the bottom-up start of the network `LevelChunk` subchunk order.
+const fn min_section_y(dimension: DimensionId) -> i8 {
+    match dimension {
+        DimensionId::Overworld => MIN_SUBCHUNK_Y,
+        DimensionId::Nether | DimensionId::End => 0,
+    }
+}
+
+/// Decodes Network LE NBT compounds (block entities) until `bytes` is
+/// exhausted; mirrors the on-disk decoder but with Bedrock network string
+/// length prefixes. Every root must be a compound.
+fn decode_block_entities_network(bytes: &[u8]) -> Result<Vec<BTreeMap<String, Tag>>, ChunkError> {
+    if bytes.len() > MAX_BLOCK_ENTITIES_BYTES {
+        return Err(ChunkError::BlockEntitiesTooLarge {
+            len: bytes.len(),
+            limit: MAX_BLOCK_ENTITIES_BYTES,
+        });
+    }
+    let mut reader = ByteReader::new(bytes);
+    let mut entities = Vec::new();
+    while !reader.is_empty() {
+        let (_, tag) = read_named_root(
+            &mut reader,
+            NbtEncoding::NetworkLittleEndian,
+            DEFAULT_MAX_DEPTH,
+        )?;
+        match tag {
+            Tag::Compound(map) => entities.push(map),
+            other => return Err(ChunkError::BlockEntityNotCompound(other.id())),
+        }
+    }
+    Ok(entities)
+}
+
+/// Assembles a [`ChunkColumn`] from a network `LevelChunk` payload
+/// (protocol `766`, blob cache disabled): `sub_chunk_count` SubChunk
+/// records (version byte + v8/v9 data), one tag-less `Data3D`, then
+/// trailing Network LE NBT block entities.
+///
+/// Subchunk placement: v9 records carry their own signed section Y; v8
+/// records are placed bottom-up from the dimension's minimum section Y in
+/// payload order. The column is version [`CHUNK_VERSION_1_21_40`] (the
+/// network always sends modern chunks).
+///
+/// # Errors
+///
+/// Typed [`ChunkError`]s for truncated/malformed subchunk records, a
+/// `Data3D` that does not decode, v9 embedded-Y mismatches, out-of-range
+/// section placement, and malformed or non-compound block entities.
+pub fn chunk_from_network_payload(
+    sub_chunk_count: usize,
+    pos: ChunkPos,
+    dimension: DimensionId,
+    payload: &[u8],
+) -> Result<ChunkColumn, ChunkError> {
+    let mut reader = ByteReader::new(payload);
+    let mut column = ChunkColumn::new(CHUNK_VERSION_1_21_40, pos, dimension)?;
+    for index in 0..sub_chunk_count {
+        // Decode one record from the reader's remaining bytes; derive the
+        // consumed length by re-encoding (the codecs are exact inverses)
+        // rather than duplicating SubChunk::decode's framing logic.
+        let (decoded, consumed) = SubChunk::decode_prefix(reader.rest())?;
+        reader
+            .advance(consumed)
+            .map_err(|_| ChunkError::NetworkPayloadTruncated {
+                needed: consumed,
+                remaining: reader.remaining(),
+            })?;
+        let section_y = decoded.subchunk_y.unwrap_or_else(|| {
+            min_section_y(dimension).saturating_add(i8::try_from(index).unwrap_or(i8::MAX))
+        });
+        column.set_subchunk(section_y, decoded)?;
+    }
+    let (data3d, rest) = Data3D::decode_prefix(reader.rest())?;
+    column.data3d = Some(data3d);
+    column.block_entities = decode_block_entities_network(rest)?;
+    Ok(column)
+}
+
 /// version record or `0x2D` `Data2D`-only chunk returns a typed legacy error.
 /// Malformed records are never silently skipped.
 pub fn load_chunk(
@@ -723,6 +817,104 @@ mod tests {
                 indices,
             }],
         }
+    }
+
+    fn network_payload_roundtrip_case(v9: bool) {
+        let mut column = ChunkColumn::new(
+            CHUNK_VERSION_1_21_40,
+            ChunkPos::new(3, -7),
+            DimensionId::Overworld,
+        )
+        .unwrap();
+        let sc = persistent_subchunk(
+            if v9 { 9 } else { 8 },
+            if v9 { 0 } else { -4 },
+            vec![persistent_block("minecraft:stone")],
+        );
+        let second_y = if v9 { 1 } else { -3 };
+        let second = persistent_subchunk(
+            if v9 { 9 } else { 8 },
+            second_y,
+            vec![persistent_block("minecraft:dirt"), persistent_block("minecraft:sand")],
+        );
+        column.set_subchunk(if v9 { 0 } else { -4 }, sc.clone()).unwrap();
+        column.set_subchunk(second_y, second.clone()).unwrap();
+        let data3d = sample_data3d();
+        column.data3d = Some(data3d.clone());
+        let block = persistent_block("minecraft:chest");
+        column.block_entities = vec![block.clone()];
+        // Serialize the network payload: subchunk records + tag-less Data3D
+        // + Network LE NBT compounds.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&sc.encode().unwrap());
+        payload.extend_from_slice(&second.encode().unwrap());
+        payload.extend_from_slice(&data3d.encode().unwrap());
+        let mut writer = ByteWriter::new();
+        write_named_root(
+            &mut writer,
+            "",
+            &Tag::Compound(block.clone()),
+            NbtEncoding::NetworkLittleEndian,
+        );
+        payload.extend_from_slice(&writer.into_bytes());
+
+        let parsed = chunk_from_network_payload(
+            2,
+            ChunkPos::new(3, -7),
+            DimensionId::Overworld,
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(parsed.pos, ChunkPos::new(3, -7));
+        assert_eq!(parsed.dimension, DimensionId::Overworld);
+        assert_eq!(parsed.subchunks.len(), 2);
+        assert_eq!(parsed.subchunks[&(if v9 { 0 } else { -4 })], sc);
+        assert_eq!(parsed.subchunks[&second_y], second);
+        assert_eq!(parsed.data3d.as_ref().unwrap(), &data3d);
+        assert_eq!(parsed.block_entities.len(), 1);
+        assert_eq!(
+            parsed.block_entities[0].get("name").unwrap(),
+            &Tag::String("minecraft:chest".into())
+        );
+    }
+
+    #[test]
+    fn network_payload_roundtrips_v9_and_v8() {
+        network_payload_roundtrip_case(true);
+        network_payload_roundtrip_case(false);
+    }
+
+    #[test]
+    fn network_payload_without_block_entities_has_no_leftovers() {
+        let sc = persistent_subchunk(9, -4, vec![persistent_block("minecraft:stone")]);
+        let data3d = sample_data3d();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&sc.encode().unwrap());
+        payload.extend_from_slice(&data3d.encode().unwrap());
+        let parsed =
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &payload)
+                .unwrap();
+        assert_eq!(parsed.subchunks.len(), 1);
+        assert!(parsed.block_entities.is_empty());
+    }
+
+    #[test]
+    fn network_payload_rejects_truncated_and_foreign_block_entities() {
+        let sc = persistent_subchunk(9, -4, vec![persistent_block("minecraft:stone")]);
+        let data3d = sample_data3d();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&sc.encode().unwrap());
+        payload.extend_from_slice(&data3d.encode().unwrap());
+        // Trailing garbage that is not a compound: typed error, never ignored.
+        let mut bad = payload.clone();
+        bad.push(0x7F);
+        assert!(chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &bad)
+            .is_err());
+        // Declared record count exceeding the payload truncates a record.
+        assert!(
+            chunk_from_network_payload(2, ChunkPos::new(0, 0), DimensionId::Overworld, &payload)
+                .is_err()
+        );
     }
 
     fn sample_data3d() -> Data3D {

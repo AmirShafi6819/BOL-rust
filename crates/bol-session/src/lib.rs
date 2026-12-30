@@ -18,14 +18,19 @@ use bol_codec::{ByteReader, PacketHeader};
 use bol_core::TargetVersion;
 use bol_protocol::{
     BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, DISCONNECT_ID, Disconnect, Login, NETWORK_SETTINGS_ID,
-    NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError, RESOURCE_PACK_STACK_ID,
+    ClientToServerHandshake, DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login,
+    NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError,
+    RESOURCE_PACK_STACK_ID,
     RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackClientResponse,
     ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
     SetLocalPlayerAsInitialized, StartGamePrefix,
 };
+pub use bol_protocol::{
+    LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS,
+};
 use std::fmt;
+use std::mem;
 use uuid::Uuid;
 
 /// Result alias for session driver operations.
@@ -49,6 +54,9 @@ pub enum SessionError {
         /// Display message (empty if hidden).
         message: String,
     },
+    /// The pending chunk queue exceeded [`MAX_PENDING_CHUNKS`]; the
+    /// caller is expected to drain with [`Self::take_chunks`] every frame.
+    ChunkQueueOverflow,
 }
 
 impl From<ProtocolError> for SessionError {
@@ -72,6 +80,9 @@ impl fmt::Display for SessionError {
             Self::LoginFailed(status) => write!(f, "login failed with PlayStatus::{status:?}"),
             Self::ServerDisconnected { reason, message } => {
                 write!(f, "server disconnected (reason={reason}): {message}")
+            }
+            Self::ChunkQueueOverflow => {
+                f.write_str("pending chunk queue overflowed; drain take_chunks more often")
             }
         }
     }
@@ -98,6 +109,11 @@ pub enum GameSessionPhase {
     Disconnected,
 }
 
+/// Upper bound on buffered `LevelChunk` packets awaiting the caller's
+/// [`GameClientSession::take_chunks`] drain (bounded memory; a real BDS
+/// sends a few hundred chunks per spawn at radius 8-16).
+pub const MAX_PENDING_CHUNKS: usize = 4096;
+
 /// Sans-I/O protocol-`766` client game session driver.
 pub struct GameClientSession {
     version: TargetVersion,
@@ -111,6 +127,11 @@ pub struct GameClientSession {
     desired_chunk_radius: i32,
     max_chunk_radius: u8,
     local_runtime_id: u64,
+    /// Buffered `LevelChunk` packets (Spawning/Playing), drained by the
+    /// caller through [`GameClientSession::take_chunks`] (`IMPL-035`).
+    chunks: Vec<LevelChunk>,
+    /// Authoritative spawn pose from the last `StartGame` prefix.
+    player_position: Option<[f32; 3]>,
 }
 
 impl fmt::Debug for GameClientSession {
@@ -143,6 +164,8 @@ impl GameClientSession {
             desired_chunk_radius: desired_chunk_radius.clamp(0, 16),
             max_chunk_radius: 16,
             local_runtime_id: 1,
+            chunks: Vec::new(),
+            player_position: None,
         }
     }
 
@@ -150,6 +173,25 @@ impl GameClientSession {
     #[must_use]
     pub const fn phase(&self) -> GameSessionPhase {
         self.phase
+    }
+
+    /// Drains every buffered `LevelChunk` packet (`IMPL-035`); call once
+    /// per frame — real servers stream a few hundred chunks at spawn.
+    pub fn take_chunks(&mut self) -> Vec<LevelChunk> {
+        mem::take(&mut self.chunks)
+    }
+
+    /// Number of `LevelChunk` packets currently buffered.
+    #[must_use]
+    pub fn pending_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// The authoritative spawn pose from the last `StartGame` prefix
+    /// (`[x, y, z]`), `None` before `StartGame`.
+    #[must_use]
+    pub const fn player_position(&self) -> Option<[f32; 3]> {
+        self.player_position
     }
 
     /// Returns the encoded initial `RequestNetworkSettings` batch (`0xFE...`, no comp byte).
@@ -321,6 +363,19 @@ impl GameClientSession {
                 START_GAME_ID if self.phase == GameSessionPhase::Spawning => {
                     let sg = StartGamePrefix::decode(&pkt)?;
                     self.local_runtime_id = sg.entity_runtime_id;
+                    self.player_position = Some(sg.player_position);
+                }
+                LEVEL_CHUNK_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    let chunk = LevelChunk::decode(&pkt)?;
+                    if self.chunks.len() >= MAX_PENDING_CHUNKS {
+                        return Err(SessionError::ChunkQueueOverflow);
+                    }
+                    self.chunks.push(chunk);
                 }
                 _ => {}
             }
@@ -499,6 +554,28 @@ mod tests {
                 .entity_runtime_id,
             777
         );
+
+        // 8. StartGame position captured for the renderer/camera.
+        assert_eq!(client.player_position(), Some([0.0, 64.0, 0.0]));
+
+        // 9. Chunks stream in Playing phase and are buffered for the caller.
+        let chunk = LevelChunk {
+            position: [5, -3],
+            dimension: 0,
+            sub_chunk_count: 1,
+            highest_sub_chunk: None,
+            cache_enabled: false,
+            blob_hashes: Vec::new(),
+            raw_payload: vec![0xAB, 0xCD],
+        };
+        let s7 = server_batch.encode_batch(&[&chunk.encode()]).unwrap();
+        client.handle_game_payload(&s7, 1_700_000_005).unwrap();
+        assert_eq!(client.pending_chunks(), 1);
+        let drained = client.take_chunks();
+        assert_eq!(client.pending_chunks(), 0);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].position, [5, -3]);
+        assert_eq!(drained[0].raw_payload, vec![0xAB, 0xCD]);
     }
 
     #[test]

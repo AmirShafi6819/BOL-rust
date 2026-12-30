@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-30
 **Branch / PR:** `arena/ada16544-bol-rust` (this push opens the PR onto `main` = `79d0855`)
-**Scope:** Mission M1 step one: make the network stack **reachable in the client binary** — headless `--server` connect mode over real UDP (RakNet v11 handshake + protocol-`766` login, offline-first identity), per ADR-0008. No windowed-path changes; no new external dependencies.
+**Scope:** Mission M1 (`IMPL-034`: headless `--server` connect mode, ADR-0008) **and M2 step one** (`IMPL-035`: server chunk streaming through the client — session capture + `ChunkColumn` assembly + connect-mode decode, `EV-049`). No windowed-path changes; no new external dependencies.
 
 ## 1. What was implemented
 
@@ -24,7 +24,7 @@
 
 ## 3. Exact next tasks (in order)
 
-1. Confirm the PR CI is green; fix forward if clippy/fmt/tests complain (likely suspects: clippy pedantics on `connect.rs`, wgpu-independent test compile).
-2. Ask the owner for (a) permission to copy from the reference repos (repo is public -> mission copy rule gate), (b) a BDS endpoint for the live M1 verification run.
-3. M2: stream real server chunks into the renderer — `StartGame` payload -> `ChunkStreamer`-style keyed into `bol-world` `ChunkColumn`/`SubChunk` decode -> render upload path; keep the windowed loop and the connect loop unifiable (one `ClientApp` that owns the session).
-4. Then M3 movement with `PlayerAuthInput` (protocol `input.rs` already byte-verified) + server corrections.
+1. PR #53 carries M1 (`IMPL-034`) + M2 step one (`IMPL-035`, this wave): wait for green CI on the latest commit; fix forward if needed.
+2. Ask the owner for (a) permission to copy from the reference repos (repo is public -> mission copy rule gate), (b) a BDS endpoint for the live M1/M2 verification run.
+3. M2 step two: attach decoded columns to the renderer — unify the connect loop and the windowed `ClientApp` (session-driven chunk source feeding the existing upload/culling path), block-state palette translation (server runtime palette ids -> render tiles) on top of the wave-30 `ChunkColumn`.
+4. Then M3 movement with `PlayerAuthInput` + server corrections.

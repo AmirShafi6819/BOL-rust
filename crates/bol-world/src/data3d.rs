@@ -323,6 +323,42 @@ impl Data3D {
         Self::decode_with_section_count(bytes, BIOME_SECTION_COUNT)
     }
 
+    /// Decodes exactly one `Data3D` (heightmap + 24 sections) from the
+    /// start of `bytes` and returns it with the unconsumed remainder.
+    ///
+    /// The network `LevelChunk` payload (protocol `766`) embeds the
+    /// biome/heightmap section **without a leading tag** and continues with
+    /// Network LE NBT block entities, so the record length must be derived
+    /// from the encoding itself instead of demanding an exact slice.
+    pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), Data3DError> {
+        if bytes.len() < HEIGHTMAP_BYTES {
+            return Err(Data3DError::TruncatedHeightmap);
+        }
+        let mut r = ByteReader::new(bytes);
+        let mut heightmap = [0i16; 256];
+        for height in &mut heightmap {
+            *height = r.read_i16_le()?;
+        }
+        let mut sections = Vec::with_capacity(BIOME_SECTION_COUNT);
+        for section in 0..BIOME_SECTION_COUNT {
+            if r.rest().is_empty() {
+                return Err(Data3DError::WrongSectionCount {
+                    expected: BIOME_SECTION_COUNT,
+                    actual: section,
+                });
+            }
+            let decoded = BiomeSection::decode(&mut r, sections.last(), section)?;
+            sections.push(decoded);
+        }
+        Ok((
+            Self {
+                heightmap,
+                sections,
+            },
+            r.rest(),
+        ))
+    }
+
     /// Decodes a `Data3D` record expecting `section_count` sections.
     pub fn decode_with_section_count(
         bytes: &[u8],

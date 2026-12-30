@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-30 — M2 step one: server chunks reach the client (`IMPL-035`, on PR #53)
+
+- `bol-session` captures `LevelChunk` packets (bounded queue 4096, `take_chunks`/`pending_chunks`) + the `StartGame` spawn pose; re-exports `LevelChunk` + request sentinels (client layer edges unchanged).
+- `bol-world`: `chunk_from_network_payload` assembles full `ChunkColumn`s from network payloads (SubChunk records via new `SubChunk::decode_prefix`, tag-less `Data3D` via new `Data3D::decode_prefix`, Network LE NBT block entities); `ByteReader::advance`; `ChunkError::NetworkPayloadTruncated`.
+- `bol-client --server` drains + decodes streamed chunks, reports per-chunk counts, final summary `N chunk(s) (M decoded, K failed)`; decode failures loud, not fatal.
+- **Local execution: 27/27 bol-world tests pass** on the std-only rustc chain (codec -> nbt -> world; pypi rustc 1.101 + gold linker). Session/connect verified by CI + local stub type-check.
+- LevelChunk wire layout itself still awaits live-BDS confirmation (UNK-005 family). Next: M2 step two — attach columns to the renderer (unify connect + windowed loops).
+
+
 ## 2026-12-30 — Workspace recovery + M1 client network integration (`IMPL-034`, ADR-0008)
 
 - **Recovery:** new sandbox; the pre-mission, never-pushed simulation increments (old IMPL-025..037 demo-scene gameplay work) were recovered into a patch snapshot (`/tmp/arena-workspace/pre-mission-sim{,-full}.patch`, session-local) and superseded by the mission pivot; the pushed branch had already absorbed all merged waves (PRs #36-#52 merged into main at 10:15-10:16Z; PR queue empty; main = `79d0855`). Session memory numbering vs wave numbering differ; the wave sessions' docs are authoritative.
