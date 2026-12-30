@@ -367,3 +367,9 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: `IMPL-033`, `EV-046`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006`, `HANDOVER.md`.
 
 - PR #52 opened against `main` (unmerged, stacked on PR #51); docs synced and committed.
+
+## Local verification and data integrity
+
+- [VERIFIED] Wave 30 checks passed at `ff29dd0` ([PR #52](https://github.com/AmirShafi6819/BOL-rust/pull/52)). Started a separate branch for direct pushes. No PR requested.
+- In progress: resource-limited sequential verification. Next: check bounded serialization, then run the full local gates once. No current blocker.
+- [VERIFIED] Added `tools/verify.sh` and README usage on `test/low-memory-verification`. Identified unchecked list types in `bol-nbt::write_tag_payload` and different reader/writer limits. Next: checked serialization and regression tests. Full verification pending.

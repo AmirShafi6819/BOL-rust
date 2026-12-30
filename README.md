@@ -34,7 +34,14 @@
 
 ## Building & Checking
 
-> Workspace crates will be added as initial specifications stabilize. See `docs/engineering/dev-environment.md` for current host hardware and tool constraints.
+For a full local check, run `bash tools/verify.sh` from a graphical Linux session.
+It runs the repository guards, formatting, Clippy, tests and development builds
+for the workspace and optional storage backend, then a five-frame smoke test.
+Stages run sequentially and stop at the first error. The defaults are two Cargo
+jobs and one test thread. Use `CARGO_BUILD_JOBS=1 bash tools/verify.sh` to
+reduce build concurrency further. The script keeps Cargo's existing build cache.
+
+For individual workspace checks:
 
 ```bash
 cargo fmt --all -- --check
