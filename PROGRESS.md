@@ -342,3 +342,18 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry `IMPL-031`, evidence `EV-044`, parity `SYS-05`, taxonomy `BOL.07.02`, `UNK-006` note, `HANDOVER.md`.
 
 - PR #50 opened against `main` (unmerged, stacked on PR #49); docs synced and committed.
+
+## 2026-12-30 — Wave 29 (IMPL-032) legacy chunk actor records + unified actor load
+
+- Branch `feat/wave29-legacy-actor-list` from `feat/wave28-actor-storage@67c5478` (stacked on PR #50).
+- Scope: legacy inline chunk `0x32` entity list codec (concatenated uncompressed LE NBT compounds), `MAX_LEGACY_ENTITY_BYTES` cap, `WorldStore` load/save/delete legacy actors, extend `ChunkActors` with `legacy` and unified `load_chunk_actors` merging modern `digp` + legacy `0x32`, full tests and docs `IMPL-032`/`EV-045`.
+
+## 2026-12-30 — IMPL-032 implementation complete (pre-commit)
+
+- `actors.rs`: `MAX_LEGACY_ENTITY_BYTES`, `ActorError::LegacyEntitiesTooLarge`, `decode_legacy_actors`/`encode_legacy_actors` (concatenated uncompressed LE NBT compounds, 16 MiB cap, compound-root/truncation rejection); `stamp_new_actor` canonical String/RawString embedded key.
+- `storage.rs`: `ChunkActors.legacy`; `load_legacy_chunk_actors`/`save_legacy_chunk_actors`; unified `load_chunk_actors` includes modern digest entries + legacy records; exports in lib.
+- Tests: `bol-world` feature unit 26 (new legacy codec + storage merge tests), `actor_storage` integration 3, `level_dat` 7.
+- Gates passed: fmt, workspace clippy, feature clippy, workspace tests (42 ok results, 0 failures), bol-world feature tests (26+3+7), check_layers 15 crates, check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: `IMPL-032`, `EV-045`, parity `SYS-05`, taxonomy `BOL.07.02`, `HANDOVER.md`.
+
+- PR #51 opened against `main` (unmerged, stacked on PR #50); docs synced and committed.

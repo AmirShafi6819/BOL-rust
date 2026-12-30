@@ -1,6 +1,6 @@
 //! Bedrock Edition (`1.21.50` / `1.21.51`) world format codecs:
 //! - LevelDB chunk & actor (`digp`/`actorprefix`) key layouts
-//! - Modern actor storage (`digp` digests + `actorprefix` NBT records, `IMPL-031`)
+//! - Modern actor storage (`digp` digests + `actorprefix` NBT records, `IMPL-031`) and legacy inline `0x32` entity lists (`IMPL-032`)
 //! - SubChunk v8/v9 multi-layer paletted storage (`u32 LE` no-overflow packing, YZX order)
 //! - `Data3D` heightmap (`256 x i16 LE`) header parsing
 //! - `level.dat` 8-byte header + Little-Endian NBT world metadata (bounded file I/O)
@@ -16,10 +16,10 @@ pub mod subchunk;
 pub use actors::{
     ACTOR_DIGEST_PREFIX, ACTOR_DIGEST_VERSION_TAG, ACTOR_PREFIX, ACTOR_STORAGE_KEY_LEN,
     ActorDigest, ActorError, ActorRecord, ActorStorageKey, MAX_ACTOR_DIGEST_BYTES,
-    MAX_ACTOR_DIGEST_ENTRIES, MAX_ACTOR_RECORD_BYTES, actor_storage_key_for_record,
-    decode_actor_digest, decode_actor_digest_version, decode_actor_storage_key,
-    derive_actor_storage_key, encode_actor_digest, encode_actor_digest_version,
-    encode_actor_storage_key,
+    MAX_ACTOR_DIGEST_ENTRIES, MAX_ACTOR_RECORD_BYTES, MAX_LEGACY_ENTITY_BYTES,
+    actor_storage_key_for_record, decode_actor_digest, decode_actor_digest_version,
+    decode_actor_storage_key, decode_legacy_actors, derive_actor_storage_key, encode_actor_digest,
+    encode_actor_digest_version, encode_actor_storage_key, encode_legacy_actors,
 };
 pub use keys::{
     ChunkKeyTag, LevelDbKey, decode_actor_key, decode_chunk_key, encode_actor_key,

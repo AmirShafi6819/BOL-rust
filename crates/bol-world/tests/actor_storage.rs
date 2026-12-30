@@ -6,9 +6,9 @@
 use bol_nbt::Tag;
 use bol_world::{
     ACTOR_DIGEST_VERSION_TAG, ACTOR_PREFIX, ActorDigest, ActorError, ActorRecord, ActorStorageKey,
-    decode_actor_digest, decode_actor_digest_version, decode_actor_storage_key,
-    derive_actor_storage_key, encode_actor_digest, encode_actor_digest_version,
-    encode_actor_storage_key,
+    MAX_LEGACY_ENTITY_BYTES, decode_actor_digest, decode_actor_digest_version,
+    decode_actor_storage_key, decode_legacy_actors, derive_actor_storage_key, encode_actor_digest,
+    encode_actor_digest_version, encode_actor_storage_key, encode_legacy_actors,
 };
 
 fn key(suffix: u64) -> ActorStorageKey {
@@ -91,6 +91,34 @@ fn modern_actor_storage_codec_roundtrips_and_rejects_malformed_data() {
     ));
 }
 
+#[test]
+fn legacy_inline_actor_list_roundtrips_and_rejects_malformed_payloads() {
+    let mut cow = ActorRecord::new();
+    cow.insert("UniqueID", Tag::Long(1));
+    cow.insert("Identifier", Tag::String("minecraft:cow".to_owned()));
+    let mut sheep = ActorRecord::new();
+    sheep.insert("UniqueID", Tag::Long(2));
+    sheep.insert("Identifier", Tag::String("minecraft:sheep".to_owned()));
+    let encoded = encode_legacy_actors(&[cow.clone(), sheep.clone()]).expect("encode legacy");
+    assert_eq!(
+        decode_legacy_actors(&encoded).expect("decode legacy"),
+        vec![cow, sheep]
+    );
+    let mut truncated = encoded;
+    truncated.truncate(truncated.len() / 2);
+    assert!(matches!(
+        decode_legacy_actors(&truncated),
+        Err(ActorError::Nbt(_))
+    ));
+    assert_eq!(
+        decode_legacy_actors(&vec![0u8; MAX_LEGACY_ENTITY_BYTES + 1]),
+        Err(ActorError::LegacyEntitiesTooLarge {
+            len: MAX_LEGACY_ENTITY_BYTES + 1,
+            limit: MAX_LEGACY_ENTITY_BYTES,
+        })
+    );
+}
+
 #[cfg(feature = "leveldb-storage")]
 #[test]
 fn world_directory_persists_modern_actor_storage_across_reopen() {
@@ -158,6 +186,13 @@ fn world_directory_persists_modern_actor_storage_across_reopen() {
             .add_actor(overworld.0, overworld.1, zombie_key, &skeleton),
         Err(ActorStoreError::AlreadyInChunk { key, .. }) if key == zombie_key
     ));
+    let mut legacy_bat = ActorRecord::new();
+    legacy_bat.insert("UniqueID", Tag::Long(900));
+    legacy_bat.insert("Identifier", Tag::String("minecraft:bat".to_owned()));
+    world
+        .store_mut()
+        .save_legacy_chunk_actors(overworld.0, overworld.1, &[legacy_bat.clone()])
+        .expect("save legacy bat");
     world.close(true).expect("close world");
 
     let mut reopened = WorldDirectory::open_existing(&root).expect("reopen world");
@@ -180,6 +215,14 @@ fn world_directory_persists_modern_actor_storage_across_reopen() {
         ]
     );
     assert!(loaded.missing.is_empty());
+    assert_eq!(loaded.legacy, vec![legacy_bat.clone()]);
+    assert_eq!(
+        reopened
+            .store_mut()
+            .load_legacy_chunk_actors(overworld.0, overworld.1)
+            .expect("load legacy bat"),
+        vec![legacy_bat]
+    );
     let nether_loaded = reopened
         .store_mut()
         .load_chunk_actors(nether.0, nether.1)
