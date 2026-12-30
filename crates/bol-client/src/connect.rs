@@ -125,8 +125,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
     );
     println!("connect: server {target} MOTD: {motd_line}");
 
-    let socket =
-        bind_for_target(target).map_err(|e| format!("cannot bind for {target}: {e}"))?;
+    let socket = bind_for_target(target).map_err(|e| format!("cannot bind for {target}: {e}"))?;
     socket
         .set_read_timeout(Some(Duration::from_millis(POLL_MILLIS)))
         .map_err(|e| format!("cannot set socket timeout: {e}"))?;
