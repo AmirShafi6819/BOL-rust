@@ -1,7 +1,7 @@
 # HANDOVER — Wave 24: `Data3D` Biomes + Signed-Y Chunk Column Assembly + Storage Bridge (`IMPL-027`)
 
 **Date:** 2026-12-30
-**Branch / PR:** `feat/wave24-world-data3d-chunk-assembly` (from `main@4d8d2a6`; PR TBD, unmerged)
+**Branch / PR:** `feat/wave24-world-data3d-chunk-assembly` (from `main@4d8d2a6`; PR #45, unmerged)
 **Scope:** `bol-world` now has a complete modern chunk-column data path: the `Data3D` (`0x2B`) heightmap + 3D paletted biome codec, `ChunkColumn` assembly keyed by **signed section Y** (`-4..=19`), strict load/store/delete over raw records (`0x2C`/`0x2B`/`0x2F`), and a `ChunkRecordStore` trait implemented by `WorldStore` (`leveldb-storage`) for real on-disk persistence. A `bol-client` integration test loads a stored signed-Y column and meshes its decoded `PalettedStorage` through `bol_mesh::mesh_subchunk`. This fixes the older v4 branch's slot-indexed subchunk bug (`Vec` slots `0..24` instead of signed world section Y).
 
 ## 1. What was implemented
