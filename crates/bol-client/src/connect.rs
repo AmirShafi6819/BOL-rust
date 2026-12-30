@@ -132,9 +132,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
 
     let mut raknet = ClientSession::new(target, guid, 0);
     let mut out: Vec<SessionEvent> = Vec::new();
-    raknet
-        .start(0, &mut out)
-        .map_err(|e| format!("RakNet start failed: {e}"))?;
+    raknet.start(0, &mut out);
 
     let mut game: Option<GameClientSession> = None;
     let mut buf = vec![0u8; MAX_DATAGRAM_BYTES];
