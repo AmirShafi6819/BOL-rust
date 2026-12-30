@@ -1,0 +1,596 @@
+//! End-to-end loopback UDP integration test for [`bol_session::ClientConnection`].
+//!
+//! Runs a minimal fake Bedrock server in a background thread implementing the
+//! RakNet offline/connected handshake, ACK/ping replies, and the protocol-766
+//! login -> encryption -> resource-pack -> StartGame -> spawn flow. No
+//! proprietary assets or external servers are used.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bol_auth::{SessionKeyPair, sign_es384_jwt, verify_es384_jwt};
+use bol_codec::{ByteReader, ByteWriter, CompressionAlgorithm, PacketHeader};
+use bol_protocol::{
+    BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, ChunkRadiusUpdated,
+    ClientToServerHandshake, LOGIN_ID, Login, NetworkSettings, PlayStatus, REQUEST_CHUNK_RADIUS_ID,
+    REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
+    RequestNetworkSettings, ResourcePackClientResponse, ResourcePackResponseStatus,
+    ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
+    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGamePrefix, TexturePackInfo,
+};
+use bol_raknet::connected::unspecified_v4;
+use bol_raknet::{
+    AckPacket, ConnectedPacket, DATAGRAM_HEADER_SEND, Frame, FrameSet, OfflinePacket, Reliability,
+    SeqRange, SplitReassembler, SystemAddress,
+};
+use bol_session::{
+    ClientConnection, ConnectionConfig, ConnectionEvent, GameSessionEvent, GameSessionPhase,
+};
+use serde::Serialize;
+
+const SERVER_GUID: u64 = 0x1122_3344_5566_7788;
+
+#[derive(Serialize)]
+struct SaltClaims {
+    salt: String,
+}
+
+#[derive(Debug, Default)]
+struct ServerReport {
+    request_network_settings_protocol: Option<i32>,
+    login_protocol: Option<i32>,
+    client_handshake_seen: bool,
+    have_all_packs_seen: bool,
+    completed_seen: bool,
+    request_chunk_radius: Option<(i32, u8)>,
+    initialized_entity_runtime_id: Option<u64>,
+    pings_handled: usize,
+    disconnect_notification_seen: bool,
+}
+
+struct FakeServer {
+    batch: BatchCodec,
+    keypair: SessionKeyPair,
+    salt: [u8; 16],
+    seq_num: u32,
+    reliable_idx: u32,
+    order_idx: u32,
+    reassembler: SplitReassembler,
+    report: ServerReport,
+}
+
+impl FakeServer {
+    fn new() -> Self {
+        Self {
+            batch: BatchCodec::new(),
+            keypair: SessionKeyPair::generate().expect("server P-384 key"),
+            salt: [0x5A; 16],
+            seq_num: 0,
+            reliable_idx: 0,
+            order_idx: 0,
+            reassembler: SplitReassembler::new(Default::default()),
+            report: ServerReport::default(),
+        }
+    }
+
+    fn handle_offline(
+        &self,
+        socket: &UdpSocket,
+        source: SocketAddr,
+        datagram: &[u8],
+    ) -> Result<(), String> {
+        let reply = match OfflinePacket::decode(datagram).map_err(|e| e.to_string())? {
+            OfflinePacket::OpenConnectionRequest1 {
+                protocol_version, ..
+            } => {
+                if protocol_version != 11 {
+                    return Err(format!(
+                        "unexpected RakNet protocol version {protocol_version}"
+                    ));
+                }
+                OfflinePacket::OpenConnectionReply1 {
+                    server_guid: SERVER_GUID,
+                    use_security: false,
+                    mtu: 1400,
+                }
+            }
+            OfflinePacket::OpenConnectionRequest2 { mtu, .. } => {
+                OfflinePacket::OpenConnectionReply2 {
+                    server_guid: SERVER_GUID,
+                    client_address: SystemAddress(source),
+                    mtu: mtu.min(1400),
+                    encryption_enabled: false,
+                }
+            }
+            other => return Err(format!("unexpected offline packet {other:?}")),
+        };
+        socket
+            .send_to(&reply.encode(), source)
+            .map(|_| ())
+            .map_err(|e| format!("offline reply send failed: {e}"))
+    }
+
+    fn send_ack(&self, socket: &UdpSocket, peer: SocketAddr, seq: u32) -> Result<(), String> {
+        let ack = AckPacket {
+            is_ack: true,
+            ranges: vec![SeqRange::single(seq)],
+        };
+        let mut w = ByteWriter::new();
+        ack.encode(&mut w).map_err(|e| e.to_string())?;
+        socket
+            .send_to(w.as_bytes(), peer)
+            .map(|_| ())
+            .map_err(|e| format!("ACK send failed: {e}"))
+    }
+
+    fn send_frame(
+        &mut self,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        reliability: Reliability,
+        body: Vec<u8>,
+    ) -> Result<(), String> {
+        let frame = if reliability.is_reliable() {
+            let frame = Frame {
+                reliability,
+                reliable_index: Some(self.reliable_idx),
+                sequence_index: None,
+                order_index: reliability.is_ordered().then_some(self.order_idx),
+                order_channel: reliability.is_ordered().then_some(0),
+                split: None,
+                body,
+            };
+            self.reliable_idx = (self.reliable_idx + 1) & 0x00FF_FFFF;
+            if reliability.is_ordered() {
+                self.order_idx = (self.order_idx + 1) & 0x00FF_FFFF;
+            }
+            frame
+        } else {
+            Frame {
+                reliability,
+                reliable_index: None,
+                sequence_index: None,
+                order_index: None,
+                order_channel: None,
+                split: None,
+                body,
+            }
+        };
+        let fs = FrameSet {
+            header: DATAGRAM_HEADER_SEND,
+            seq_num: self.seq_num,
+            frames: vec![frame],
+        };
+        self.seq_num = (self.seq_num + 1) & 0x00FF_FFFF;
+        let mut w = ByteWriter::new();
+        fs.encode(&mut w).map_err(|e| e.to_string())?;
+        socket
+            .send_to(w.as_bytes(), peer)
+            .map(|_| ())
+            .map_err(|e| format!("frame send failed: {e}"))
+    }
+
+    fn send_reliable(
+        &mut self,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        body: Vec<u8>,
+    ) -> Result<(), String> {
+        self.send_frame(socket, peer, Reliability::ReliableOrdered, body)
+    }
+
+    fn handle_game_payload(
+        &mut self,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let packets = self
+            .batch
+            .decode_batch(payload)
+            .map_err(|e| format!("server batch decode failed: {e}"))?;
+        for packet in packets {
+            let mut r = ByteReader::new(&packet);
+            let header = PacketHeader::decode(&mut r).map_err(|e| e.to_string())?;
+            match header.packet_id {
+                REQUEST_NETWORK_SETTINGS_ID => {
+                    let req = RequestNetworkSettings::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.request_network_settings_protocol = Some(req.client_protocol);
+                    let ns = NetworkSettings {
+                        compression_threshold: 1,
+                        compression_algorithm: 0,
+                        client_throttle: false,
+                        client_throttle_threshold: 0,
+                        client_throttle_scalar: 0.0,
+                    }
+                    .encode();
+                    let batch = self.batch.encode_batch(&[&ns]).map_err(|e| e.to_string())?;
+                    self.batch
+                        .enable_compression(CompressionAlgorithm::Deflate, 1)
+                        .map_err(|e| e.to_string())?;
+                    self.send_reliable(socket, peer, batch)?;
+                }
+                LOGIN_ID => {
+                    let login = Login::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.login_protocol = Some(login.client_protocol);
+                    let (client_header, _) = verify_es384_jwt(&login.client_data_jwt, None)
+                        .map_err(|e| format!("clientData JWT verify failed: {e}"))?;
+                    let handshake_jwt = sign_es384_jwt(
+                        &self.keypair,
+                        &SaltClaims {
+                            salt: STANDARD.encode(self.salt),
+                        },
+                    )
+                    .map_err(|e| format!("handshake JWT sign failed: {e}"))?;
+                    let handshake = ServerToClientHandshake { jwt: handshake_jwt }.encode();
+                    let batch = self
+                        .batch
+                        .encode_batch(&[&handshake])
+                        .map_err(|e| e.to_string())?;
+                    let shared = self
+                        .keypair
+                        .ecdh_shared_secret(&client_header.x5u)
+                        .map_err(|e| format!("server ECDH failed: {e}"))?;
+                    self.batch
+                        .enable_encryption(BedrockCipher::from_ecdh(&self.salt, &shared))
+                        .map_err(|e| e.to_string())?;
+                    self.send_reliable(socket, peer, batch)?;
+                }
+                CLIENT_TO_SERVER_HANDSHAKE_ID => {
+                    ClientToServerHandshake::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.client_handshake_seen = true;
+                    let status = PlayStatus::LoginSuccess.encode();
+                    let packs = ResourcePacksInfo {
+                        texture_pack_required: false,
+                        has_addons: false,
+                        has_scripts: false,
+                        world_template_uuid: [0; 16],
+                        world_template_version: String::new(),
+                        texture_packs: vec![TexturePackInfo {
+                            uuid: [9; 16],
+                            version: "1.0.0".into(),
+                            size: 123,
+                            content_key: String::new(),
+                            sub_pack_name: String::new(),
+                            content_identity: String::new(),
+                            has_scripts: false,
+                            addon_pack: false,
+                            rtx_enabled: false,
+                            download_url: String::new(),
+                        }],
+                    }
+                    .encode()
+                    .map_err(|e| e.to_string())?;
+                    let batch = self
+                        .batch
+                        .encode_batch(&[&status, &packs])
+                        .map_err(|e| e.to_string())?;
+                    self.send_reliable(socket, peer, batch)?;
+                }
+                RESOURCE_PACK_CLIENT_RESPONSE_ID => {
+                    let response =
+                        ResourcePackClientResponse::decode(&packet).map_err(|e| e.to_string())?;
+                    match response.response {
+                        ResourcePackResponseStatus::HaveAllPacks => {
+                            self.report.have_all_packs_seen = true;
+                            let stack = ResourcePackStack {
+                                texture_pack_required: false,
+                                behaviour_packs: vec![],
+                                texture_packs: vec![],
+                                base_game_version: "1.21.51".into(),
+                                experiments: vec![],
+                                experiments_previously_toggled: false,
+                                include_editor_packs: false,
+                            }
+                            .encode();
+                            let batch = self
+                                .batch
+                                .encode_batch(&[&stack])
+                                .map_err(|e| e.to_string())?;
+                            self.send_reliable(socket, peer, batch)?;
+                        }
+                        ResourcePackResponseStatus::Completed => {
+                            self.report.completed_seen = true;
+                            let start_game = StartGamePrefix {
+                                entity_unique_id: -77,
+                                entity_runtime_id: 777,
+                                player_game_mode: 0,
+                                player_position: [0.0, 64.0, 0.0],
+                                pitch: 0.0,
+                                yaw: 0.0,
+                            }
+                            .encode();
+                            let radius = ChunkRadiusUpdated { chunk_radius: 8 }.encode();
+                            let spawn = PlayStatus::PlayerSpawn.encode();
+                            let batch = self
+                                .batch
+                                .encode_batch(&[&start_game, &radius, &spawn])
+                                .map_err(|e| e.to_string())?;
+                            self.send_reliable(socket, peer, batch)?;
+                        }
+                        other => {
+                            return Err(format!("unexpected resource-pack response {other:?}"));
+                        }
+                    }
+                }
+                REQUEST_CHUNK_RADIUS_ID => {
+                    let req = RequestChunkRadius::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.request_chunk_radius =
+                        Some((req.chunk_radius, req.max_chunk_radius));
+                }
+                SET_LOCAL_PLAYER_AS_INITIALIZED_ID => {
+                    let init =
+                        SetLocalPlayerAsInitialized::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.initialized_entity_runtime_id = Some(init.entity_runtime_id);
+                }
+                other => {
+                    return Err(format!("unexpected client packet 0x{other:02X}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_datagram(
+        &mut self,
+        socket: &UdpSocket,
+        source: SocketAddr,
+        datagram: &[u8],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(&first) = datagram.first() else {
+            return Ok(());
+        };
+        if (first & 0x80) == 0 {
+            return self.handle_offline(socket, source, datagram);
+        }
+        match first {
+            0xC0 | 0xA0 => Ok(()),
+            0x80..=0x8F => {
+                let fs = FrameSet::decode(datagram).map_err(|e| e.to_string())?;
+                self.send_ack(socket, source, fs.seq_num)?;
+                for frame in fs.frames {
+                    let payload = if let Some(split) = frame.split {
+                        match self
+                            .reassembler
+                            .push_at(split, frame.body, now_ms)
+                            .map_err(|e| e.to_string())?
+                        {
+                            Some(full) => full,
+                            None => continue,
+                        }
+                    } else {
+                        frame.body
+                    };
+                    if payload.first() == Some(&0xFE) {
+                        self.handle_game_payload(socket, source, &payload)?;
+                    } else {
+                        match ConnectedPacket::decode(&payload).map_err(|e| e.to_string())? {
+                            ConnectedPacket::ConnectionRequest { request_time, .. } => {
+                                let accepted = ConnectedPacket::ConnectionRequestAccepted {
+                                    client_address: SystemAddress(source),
+                                    system_index: 0,
+                                    internal_addresses: vec![unspecified_v4(); 20],
+                                    ping_time: request_time,
+                                    pong_time: now_ms as i64,
+                                }
+                                .encode();
+                                self.send_reliable(socket, source, accepted)?;
+                            }
+                            ConnectedPacket::NewIncomingConnection { .. } => {}
+                            ConnectedPacket::ConnectedPing { ping_time } => {
+                                self.report.pings_handled += 1;
+                                let pong = ConnectedPacket::ConnectedPong {
+                                    ping_time,
+                                    pong_time: now_ms as i64,
+                                }
+                                .encode();
+                                self.send_frame(socket, source, Reliability::Unreliable, pong)?;
+                            }
+                            ConnectedPacket::DisconnectionNotification => {
+                                self.report.disconnect_notification_seen = true;
+                            }
+                            other => {
+                                return Err(format!("unexpected connected packet {other:?}"));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            other => Err(format!("unexpected datagram id 0x{other:02X}")),
+        }
+    }
+}
+
+fn run_fake_server(socket: UdpSocket) -> Result<ServerReport, String> {
+    let started = Instant::now();
+    let mut server = FakeServer::new();
+    let mut buffer = [0u8; 65_535];
+    loop {
+        if server.report.disconnect_notification_seen {
+            return Ok(server.report);
+        }
+        if started.elapsed() > Duration::from_secs(6) {
+            return Err(format!("fake server timed out: {:?}", server.report));
+        }
+        match socket.recv_from(&mut buffer) {
+            Ok((length, source)) => {
+                let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                server.handle_datagram(&socket, source, &buffer[..length], now_ms)?;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("fake server recv failed: {error}")),
+        }
+    }
+}
+
+#[test]
+fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind fake server");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("set read timeout");
+    let server_addr = socket.local_addr().expect("server address");
+    let server = std::thread::spawn(move || run_fake_server(socket));
+
+    let config = ConnectionConfig::offline(server_addr.to_string(), "BolTester")
+        .with_desired_chunk_radius(8);
+    let mut connection = ClientConnection::connect_to(config, server_addr).expect("connect");
+
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reached_playing = false;
+    while Instant::now() < deadline && !reached_playing {
+        let batch = connection
+            .poll(Duration::from_millis(20))
+            .expect("poll during handshake");
+        for event in batch {
+            if matches!(event, ConnectionEvent::GamePhase(GameSessionPhase::Playing)) {
+                reached_playing = true;
+            }
+            events.push(event);
+        }
+    }
+    assert!(
+        reached_playing,
+        "did not reach Playing; events: {events:#?}"
+    );
+
+    let phases: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ConnectionEvent::GamePhase(phase) => Some(*phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            GameSessionPhase::AwaitingNetworkSettings,
+            GameSessionPhase::LoggingIn,
+            GameSessionPhase::NegotiatingPacks,
+            GameSessionPhase::Spawning,
+            GameSessionPhase::Playing,
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ConnectionEvent::TransportConnected { mtu: 1400 }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ConnectionEvent::Game(GameSessionEvent::NetworkSettings {
+            compression_threshold: 1
+        })
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ConnectionEvent::Game(GameSessionEvent::EncryptionEnabled)
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ConnectionEvent::Game(GameSessionEvent::LoginSuccess)))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ConnectionEvent::Game(GameSessionEvent::ResourcePacksInfo {
+            texture_pack_required: false,
+            pack_count: 1
+        })
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ConnectionEvent::Game(GameSessionEvent::ResourcePackStack { pack_count: 0 })
+    )));
+    let expected_prefix = StartGamePrefix {
+        entity_unique_id: -77,
+        entity_runtime_id: 777,
+        player_game_mode: 0,
+        player_position: [0.0, 64.0, 0.0],
+        pitch: 0.0,
+        yaw: 0.0,
+    };
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ConnectionEvent::Game(GameSessionEvent::StartGame(prefix)) if *prefix == expected_prefix
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ConnectionEvent::Game(GameSessionEvent::PlayerSpawn)))
+    );
+
+    // Stay connected across at least one ConnectedPing/Pong interval.
+    let alive_until = Instant::now() + Duration::from_millis(750);
+    while Instant::now() < alive_until {
+        let batch = connection
+            .poll(Duration::from_millis(20))
+            .expect("poll while playing");
+        for event in batch {
+            assert!(
+                !matches!(event, ConnectionEvent::Disconnected { .. }),
+                "unexpected disconnect while playing: {event:?}"
+            );
+        }
+    }
+    assert_eq!(connection.game_phase(), GameSessionPhase::Playing);
+    assert_eq!(
+        connection.raknet_state(),
+        bol_raknet::SessionState::Connected
+    );
+    assert!(!connection.is_disconnected());
+
+    connection.disconnect();
+    assert!(connection.is_disconnected());
+    assert_eq!(
+        connection.raknet_state(),
+        bol_raknet::SessionState::Disconnected
+    );
+    assert!(
+        connection
+            .poll(Duration::ZERO)
+            .expect("poll after disconnect")
+            .is_empty()
+    );
+
+    let report = server
+        .join()
+        .expect("fake server thread panicked")
+        .expect("fake server failed");
+    assert_eq!(report.request_network_settings_protocol, Some(766));
+    assert_eq!(report.login_protocol, Some(766));
+    assert!(report.client_handshake_seen);
+    assert!(report.have_all_packs_seen);
+    assert!(report.completed_seen);
+    assert_eq!(report.request_chunk_radius, Some((8, 16)));
+    assert_eq!(report.initialized_entity_runtime_id, Some(777));
+    assert!(report.pings_handled >= 1);
+    assert!(report.disconnect_notification_seen);
+}
+
+#[test]
+fn connect_to_rejects_empty_offline_username() {
+    let server = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let server_addr = server.local_addr().expect("addr");
+    let config = ConnectionConfig::offline(server_addr.to_string(), "   ");
+    let error = ClientConnection::connect_to(config, server_addr).expect_err("must reject");
+    assert!(matches!(
+        error,
+        bol_session::ConnectionError::InvalidState(_)
+    ));
+}

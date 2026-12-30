@@ -1,30 +1,25 @@
-# HANDOVER — Wave 31: Client Network Integration (`IMPL-034`)
+# HANDOVER — M1-001 integrated; M2-001 chunk streaming on PR #53
 
 **Date:** 2026-12-30
-**Branch / PR:** `arena/ada16544-bol-rust` (this push opens the PR onto `main` = `79d0855`)
-**Scope:** Mission M1 (`IMPL-034`: headless `--server` connect mode, ADR-0008) **and M2 step one** (`IMPL-035`: server chunk streaming through the client — session capture + `ChunkColumn` assembly + connect-mode decode, `EV-049`). No windowed-path changes; no new external dependencies.
+**Branch / PR:** `arena/ada16544-bol-rust` (PR #53, onto `main` = `f780680`)
+**Scope:** PR #53 now carries the M2-001 chunk-streaming increment (session capture + `ChunkColumn` assembly + driver passthrough) rebased on the merged M1-001 connection driver (#55) and the docs reconciliation (#56). The earlier standalone client connect mode was superseded by M1-001's `ClientConnection` and removed from the branch during the merge (M1-004 stays `DISCOVERED` for a client-facing flow on top of the driver).
 
-## 1. What was implemented
+## 1. What is on this branch (vs main)
 
-- **`crates/bol-client/src/connect.rs` (new):** `ConnectConfig`/`ConnectSummary`/`run_connect` — resolve + MOTD ping (fatal on silence), bind-for-target UDP, `ClientSession` handshake (MTU ladder), `GameClientSession` login (offline chain JWT), transcript of every phase transition, hold `Playing` for `--connect-seconds`, clean disconnect, typed failure strings. Unit tests: GUID derivation, ordered phase recording.
-- **`crates/bol-client/src/main.rs`:** `--server` routes to connect mode before any winit/wgpu setup; exit 0 only when `Playing` was reached.
-- **`crates/bol-client/src/app.rs`:** `AppConfig` gains `server`/`username` (`BOLPlayer` default)/`connect_seconds` (10 default, min 1); parse arms + parse test incl. missing/empty/non-numeric rejection; USAGE gains the server block.
-- **`crates/bol-client/Cargo.toml`:** path deps `bol-raknet`, `bol-session`, `bol-auth`.
-- **`tools/layers.json`:** `bol-client` allowed deps extended with the three network crates (downward-only edges) per **`docs/architecture/adr/0008-client-network-integration.md`** (new).
-- **Docs:** registry `IMPL-034`, evidence `EV-048` (incl. the repo-is-public finding and the live-BDS block), parity `SYS-01`/`SYS-02`/`SYS-03` -> Implemented (client-reachable), `PROGRESS.md` session section.
+- **`crates/bol-session`**: `LEVEL_CHUNK_ID` capture in `Spawning`/`Playing` (bounded `MAX_PENDING_CHUNKS = 4096`, `SessionError::ChunkQueueOverflow`), `take_chunks`/`pending_chunks` on `GameClientSession` AND `ClientConnection` passthrough, `LevelChunk` + `SUBCHUNK_REQUEST_MODE_*` re-exports (no direct client->protocol edge), loopback test extended with chunk capture/drain asserts.
+- **`crates/bol-world`**: `chunk_from_network_payload` (SubChunk records via `SubChunk::decode_prefix`, tag-less `Data3D` via `Data3D::decode_prefix`, Network LE NBT block entities), `ByteReader::advance`, `ChunkError::NetworkPayloadTruncated`; 3 new network-payload tests.
+- **Docs**: registry `M2-001` (TESTING), `EV-049`, parity `SYS-06` updated (network assembly + still-unverified heightmap order), PROGRESS session section.
 
 ## 2. Verification status
 
-- **PR #53 (arena/ada16544-bol-rust -> main) is fully green**: fmt, clippy `-D warnings`, `cargo build`, and the full `cargo test --workspace` suite all pass. Merge is the owner's call (no self-merge).
-- Debugging trail for the record: CI bring-up failures were (in order) rustfmt arg-split diffs, `ClientSession::start` returning unit (not `Result`), a missing `bol-core` dependency in `bol-client/Cargo.toml`, `clippy::drain_collect` (`mem::take` instead of `drain(..).collect()`), and E0283 on `parse_args([])` in the test (empty array cannot infer the item type — use `Vec::<&str>::new()`). CI log retrieval is egress-blocked; temporary annotation-dump steps were used and removed — re-add the same pattern to `.github/workflows/ci.yml` when a CI failure needs reading (see git history).
-
-- Local gates: `check_layers` (15 crates) + `check_public_tree` pass; column limit respected.
-- **Local cargo is impossible in this sandbox** (workspace-wide dependency resolution requires crates.io; egress deny = SSL EOF; `rustc-bin` pypi wheel provides rustc/cargo but no registry access). CI on GitHub is the gate authority: `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` must be green on this push.
-- **Live-BDS end-to-end: BLOCKED on a user-hosted server** (sandbox cannot download BDS). Exact command once available: `cargo run -q -p bol-client -- --server <host>:19132 --user <name>` expecting exit 0 and a transcript ending `phase -> Playing`.
+- **Local execution: 27/27 `bol-world` tests pass** (std-only rustc 1.101 chain; sandbox has no crates.io egress, so CI remains the full-workspace gate).
+- CI on PR #53 must be green for the merge commit; debugging trail for log-blind CI is in git history (annotation-dump pattern).
+- Live-BDS verification (M1-006 + M2 acceptance) remains BLOCKED pending a user-hosted server.
 
 ## 3. Exact next tasks (in order)
 
-1. PR #53 carries M1 (`IMPL-034`) + M2 step one (`IMPL-035`, this wave): wait for green CI on the latest commit; fix forward if needed.
-2. Ask the owner for (a) permission to copy from the reference repos (repo is public -> mission copy rule gate), (b) a BDS endpoint for the live M1/M2 verification run.
-3. M2 step two: attach decoded columns to the renderer — unify the connect loop and the windowed `ClientApp` (session-driven chunk source feeding the existing upload/culling path), block-state palette translation (server runtime palette ids -> render tiles) on top of the wave-30 `ChunkColumn`.
-4. Then M3 movement with `PlayerAuthInput` + server corrections.
+1. Land PR #53 (merge commit CI green). Note: another session merged PRs #54/#55/#56 while this branch worked — keep rebasing/merging main before every push.
+2. M2 step two: attach decoded columns to the renderer — drain `ClientConnection::take_chunks` in a unified client loop and feed the wave-25 `ChunkStreamer`/upload path; block-palette translation to render tiles.
+3. M1-002 (full `StartGame` codec) and M1-003 (pack data/chunk packets) are the next protocol gaps blocking real spawn flows.
+4. M1-004 client flow (`--server`) should be re-introduced ON TOP of `ClientConnection` (thin binary wrapper), not the old standalone loop.
+5. Live-BDS acceptance (M1-006) needs the owner's server; Microsoft auth (M1-005) needs the owner's account interaction (stop and ask).

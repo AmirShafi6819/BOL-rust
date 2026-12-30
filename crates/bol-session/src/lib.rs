@@ -6,8 +6,14 @@
 //!  -> Login -> ServerToClientHandshake (ECDH P-384 + AES-256-CTR on)
 //!  -> ClientToServerHandshake -> PlayStatus(LoginSuccess)
 //!  -> ResourcePacksInfo -> HaveAllPacks -> ResourcePackStack -> Completed
-//!  -> RequestChunkRadius -> ChunkRadiusUpdated -> PlayStatus(PlayerSpawn)
-//!  -> SetLocalPlayerAsInitialized -> Playing`.
+//!  -> StartGame -> RequestChunkRadius -> ChunkRadiusUpdated
+//!  -> PlayStatus(PlayerSpawn) -> SetLocalPlayerAsInitialized -> Playing`.
+//!
+//! [`connection`] provides the live UDP driver over `std::net::UdpSocket`.
+
+pub mod connection;
+
+pub use connection::{ClientConnection, ConnectionConfig, ConnectionError, ConnectionEvent};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -20,18 +26,20 @@ use bol_protocol::{
     BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
     ClientToServerHandshake, DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login,
     NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError,
-    RESOURCE_PACK_STACK_ID,
-    RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings, ResourcePackClientResponse,
-    ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
+    RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
+    ResourcePackClientResponse, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized, StartGamePrefix,
-};
-pub use bol_protocol::{
-    LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS,
+    SetLocalPlayerAsInitialized, StartGamePrefix, SUBCHUNK_REQUEST_MODE_LIMITED,
+    SUBCHUNK_REQUEST_MODE_LIMITLESS,
 };
 use std::fmt;
 use std::mem;
 use uuid::Uuid;
+
+/// Re-exports for consumers that must not depend on `bol-protocol` directly
+/// (client layer edges per ADR-0008): streamed chunk packets and their
+/// subchunk-count sentinels.
+pub use bol_protocol::{LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS};
 
 /// Result alias for session driver operations.
 pub type Result<T> = std::result::Result<T, SessionError>;
@@ -54,8 +62,9 @@ pub enum SessionError {
         /// Display message (empty if hidden).
         message: String,
     },
-    /// The pending chunk queue exceeded [`MAX_PENDING_CHUNKS`]; the
-    /// caller is expected to drain with [`Self::take_chunks`] every frame.
+    /// The pending chunk queue exceeded [`MAX_PENDING_CHUNKS`]; the caller
+    /// is expected to drain with [`GameClientSession::take_chunks`] (or the
+    /// [`crate::ClientConnection`] equivalent) every poll.
     ChunkQueueOverflow,
 }
 
@@ -90,6 +99,45 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// High-level protocol events emitted while processing incoming batches.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GameSessionEvent {
+    /// Server sent `NetworkSettings` and compression is now enabled.
+    NetworkSettings {
+        /// Negotiated compression threshold.
+        compression_threshold: u16,
+    },
+    /// ECDH handshake completed and AES-256-CTR encryption is active.
+    EncryptionEnabled,
+    /// Server accepted login via `PlayStatus::LoginSuccess`.
+    LoginSuccess,
+    /// Server announced resource packs (`0x06`).
+    ResourcePacksInfo {
+        /// Whether the server requires its resource packs.
+        texture_pack_required: bool,
+        /// Number of texture pack entries advertised.
+        pack_count: usize,
+    },
+    /// Server sent the active resource/behavior pack stack (`0x07`).
+    ResourcePackStack {
+        /// Number of texture and behavior pack entries in the stack.
+        pack_count: usize,
+    },
+    /// Server sent `StartGame` (`0x0B`) leading identity/spawn fields.
+    StartGame(StartGamePrefix),
+    /// Server sent `PlayStatus::PlayerSpawn`; the client is now playing.
+    PlayerSpawn,
+}
+
+/// Outgoing batches and protocol events produced by one incoming game payload.
+#[derive(Debug, Default, PartialEq)]
+pub struct GameSessionOutcome {
+    /// Outgoing `0xFE...` game payloads to queue onto RakNet in order.
+    pub outgoing: Vec<Vec<u8>>,
+    /// Protocol events observed while processing the payload.
+    pub events: Vec<GameSessionEvent>,
+}
+
 /// Current Bedrock game-protocol state machine phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameSessionPhase {
@@ -119,6 +167,7 @@ pub struct GameClientSession {
     version: TargetVersion,
     username: String,
     server_address: String,
+    device_id: Uuid,
     keypair: SessionKeyPair,
     batch: BatchCodec,
     phase: GameSessionPhase,
@@ -128,10 +177,8 @@ pub struct GameClientSession {
     max_chunk_radius: u8,
     local_runtime_id: u64,
     /// Buffered `LevelChunk` packets (Spawning/Playing), drained by the
-    /// caller through [`GameClientSession::take_chunks`] (`IMPL-035`).
+    /// caller through [`GameClientSession::take_chunks`] (`M2-001`).
     chunks: Vec<LevelChunk>,
-    /// Authoritative spawn pose from the last `StartGame` prefix.
-    player_position: Option<[f32; 3]>,
 }
 
 impl fmt::Debug for GameClientSession {
@@ -156,6 +203,7 @@ impl GameClientSession {
             version,
             username,
             server_address,
+            device_id: Uuid::new_v4(),
             keypair,
             batch: BatchCodec::new(),
             phase: GameSessionPhase::AwaitingStart,
@@ -165,8 +213,14 @@ impl GameClientSession {
             max_chunk_radius: 16,
             local_runtime_id: 1,
             chunks: Vec::new(),
-            player_position: None,
         }
+    }
+
+    /// Overrides the device UUID sent in the offline login `clientData` JWT.
+    #[must_use]
+    pub const fn with_device_id(mut self, device_id: Uuid) -> Self {
+        self.device_id = device_id;
+        self
     }
 
     /// Returns the current lifecycle phase.
@@ -175,8 +229,8 @@ impl GameClientSession {
         self.phase
     }
 
-    /// Drains every buffered `LevelChunk` packet (`IMPL-035`); call once
-    /// per frame — real servers stream a few hundred chunks at spawn.
+    /// Drains every buffered `LevelChunk` packet (`M2-001`); call once per
+    /// poll — real servers stream a few hundred chunks at spawn.
     pub fn take_chunks(&mut self) -> Vec<LevelChunk> {
         mem::take(&mut self.chunks)
     }
@@ -185,13 +239,6 @@ impl GameClientSession {
     #[must_use]
     pub fn pending_chunks(&self) -> usize {
         self.chunks.len()
-    }
-
-    /// The authoritative spawn pose from the last `StartGame` prefix
-    /// (`[x, y, z]`), `None` before `StartGame`.
-    #[must_use]
-    pub const fn player_position(&self) -> Option<[f32; 3]> {
-        self.player_position
     }
 
     /// Returns the encoded initial `RequestNetworkSettings` batch (`0xFE...`, no comp byte).
@@ -209,6 +256,12 @@ impl GameClientSession {
         Ok(self.batch.encode_batch(&[&rns])?)
     }
 
+    /// Encodes one or more serialized protocol packets into a game batch using
+    /// the current compression/encryption state.
+    pub fn encode_packets(&mut self, packets: &[&[u8]]) -> Result<Vec<u8>> {
+        Ok(self.batch.encode_batch(packets)?)
+    }
+
     /// Processes one incoming RakNet game payload (`0xFE...`) and returns zero or more
     /// outgoing game payloads to queue back onto RakNet.
     pub fn handle_game_payload(
@@ -216,6 +269,18 @@ impl GameClientSession {
         payload: &[u8],
         now_unix_secs: i64,
     ) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .handle_game_payload_events(payload, now_unix_secs)?
+            .outgoing)
+    }
+
+    /// Processes one incoming game payload and returns both outgoing batches and
+    /// decoded lifecycle events.
+    pub fn handle_game_payload_events(
+        &mut self,
+        payload: &[u8],
+        now_unix_secs: i64,
+    ) -> Result<GameSessionOutcome> {
         if self.phase == GameSessionPhase::Disconnected {
             return Err(SessionError::Protocol(
                 ProtocolError::InvalidStateTransition("session disconnected"),
@@ -223,6 +288,7 @@ impl GameClientSession {
         }
         let packets = self.batch.decode_batch(payload)?;
         let mut outgoing = Vec::new();
+        let mut events = Vec::new();
         let mut iter = packets.into_iter();
         while let Some(pkt) = iter.next() {
             let mut r = ByteReader::new(&pkt);
@@ -256,7 +322,7 @@ impl GameClientSession {
                             version: self.version,
                             server_address: &self.server_address,
                             language_code: "en_US",
-                            device_id: Uuid::new_v4(),
+                            device_id: self.device_id,
                             client_random_id: now_unix_secs,
                         },
                         now_unix_secs,
@@ -270,6 +336,9 @@ impl GameClientSession {
                     self.batch
                         .enable_compression(alg, ns.compression_threshold)?;
                     self.phase = GameSessionPhase::LoggingIn;
+                    events.push(GameSessionEvent::NetworkSettings {
+                        compression_threshold: ns.compression_threshold,
+                    });
                     outgoing.push(self.batch.encode_batch(&[&login])?);
                 }
                 SERVER_TO_CLIENT_HANDSHAKE_ID if self.phase == GameSessionPhase::LoggingIn => {
@@ -298,6 +367,7 @@ impl GameClientSession {
                     self.batch
                         .enable_encryption(BedrockCipher::from_ecdh(&salt, &shared))?;
                     self.encryption_enabled = true;
+                    events.push(GameSessionEvent::EncryptionEnabled);
 
                     let ack = ClientToServerHandshake.encode();
                     outgoing.push(self.batch.encode_batch(&[&ack])?);
@@ -307,6 +377,7 @@ impl GameClientSession {
                         if self.phase == GameSessionPhase::LoggingIn && self.encryption_enabled =>
                     {
                         self.phase = GameSessionPhase::NegotiatingPacks;
+                        events.push(GameSessionEvent::LoginSuccess);
                     }
                     PlayStatus::PlayerSpawn if self.phase == GameSessionPhase::Spawning => {
                         let init = SetLocalPlayerAsInitialized {
@@ -314,6 +385,7 @@ impl GameClientSession {
                         }
                         .encode();
                         self.phase = GameSessionPhase::Playing;
+                        events.push(GameSessionEvent::PlayerSpawn);
                         outgoing.push(self.batch.encode_batch(&[&init])?);
                     }
                     PlayStatus::LoginSuccess | PlayStatus::PlayerSpawn => {}
@@ -326,7 +398,11 @@ impl GameClientSession {
                     if self.phase == GameSessionPhase::NegotiatingPacks
                         && !self.packs_info_seen =>
                 {
-                    let _info = ResourcePacksInfo::decode(&pkt)?;
+                    let info = ResourcePacksInfo::decode(&pkt)?;
+                    events.push(GameSessionEvent::ResourcePacksInfo {
+                        texture_pack_required: info.texture_pack_required,
+                        pack_count: info.texture_packs.len(),
+                    });
                     self.packs_info_seen = true;
                     let resp = ResourcePackClientResponse {
                         response: ResourcePackResponseStatus::HaveAllPacks,
@@ -338,19 +414,17 @@ impl GameClientSession {
                 RESOURCE_PACK_STACK_ID
                     if self.phase == GameSessionPhase::NegotiatingPacks && self.packs_info_seen =>
                 {
-                    let _stack = ResourcePackStack::decode(&pkt)?;
+                    let stack = ResourcePackStack::decode(&pkt)?;
+                    events.push(GameSessionEvent::ResourcePackStack {
+                        pack_count: stack.texture_packs.len() + stack.behaviour_packs.len(),
+                    });
                     let resp = ResourcePackClientResponse {
                         response: ResourcePackResponseStatus::Completed,
                         packs_to_download: vec![],
                     }
                     .encode()?;
-                    let rcr = RequestChunkRadius {
-                        chunk_radius: self.desired_chunk_radius,
-                        max_chunk_radius: self.max_chunk_radius,
-                    }
-                    .encode();
                     self.phase = GameSessionPhase::Spawning;
-                    outgoing.push(self.batch.encode_batch(&[&resp, &rcr])?);
+                    outgoing.push(self.batch.encode_batch(&[&resp])?);
                 }
                 CHUNK_RADIUS_UPDATED_ID
                     if matches!(
@@ -363,7 +437,13 @@ impl GameClientSession {
                 START_GAME_ID if self.phase == GameSessionPhase::Spawning => {
                     let sg = StartGamePrefix::decode(&pkt)?;
                     self.local_runtime_id = sg.entity_runtime_id;
-                    self.player_position = Some(sg.player_position);
+                    let rcr = RequestChunkRadius {
+                        chunk_radius: self.desired_chunk_radius,
+                        max_chunk_radius: self.max_chunk_radius,
+                    }
+                    .encode();
+                    events.push(GameSessionEvent::StartGame(sg));
+                    outgoing.push(self.batch.encode_batch(&[&rcr])?);
                 }
                 LEVEL_CHUNK_ID
                     if matches!(
@@ -380,7 +460,7 @@ impl GameClientSession {
                 _ => {}
             }
         }
-        Ok(outgoing)
+        Ok(GameSessionOutcome { outgoing, events })
     }
 }
 
@@ -499,7 +579,7 @@ mod tests {
             ResourcePackResponseStatus::HaveAllPacks
         );
 
-        // 6. ResourcePackStack -> Completed + RequestChunkRadius(8, 16)
+        // 6. ResourcePackStack -> Completed
         let s4 = server_batch
             .encode_batch(&[&ResourcePackStack {
                 texture_pack_required: false,
@@ -520,15 +600,8 @@ mod tests {
                 .response,
             ResourcePackResponseStatus::Completed
         );
-        assert_eq!(
-            RequestChunkRadius::decode(&s_rx5[1]).unwrap(),
-            RequestChunkRadius {
-                chunk_radius: 8,
-                max_chunk_radius: 16
-            }
-        );
 
-        // 7. StartGame prefix (dynamic runtime ID 777) + ChunkRadiusUpdated + PlayerSpawn
+        // 7. StartGame prefix (dynamic runtime ID 777) -> RequestChunkRadius(8, 16)
         let sg = StartGamePrefix {
             entity_unique_id: -77,
             entity_runtime_id: 777,
@@ -538,27 +611,36 @@ mod tests {
             yaw: 0.0,
         }
         .encode();
-        let s5 = server_batch
+        let s5 = server_batch.encode_batch(&[&sg]).unwrap();
+        let c_out6 = client.handle_game_payload(&s5, 1_700_000_004).unwrap();
+        let s_rx6 = server_batch.decode_batch(&c_out6[0]).unwrap();
+        assert_eq!(
+            RequestChunkRadius::decode(&s_rx6[0]).unwrap(),
+            RequestChunkRadius {
+                chunk_radius: 8,
+                max_chunk_radius: 16
+            }
+        );
+
+        // 8. ChunkRadiusUpdated + PlayerSpawn -> SetLocalPlayerAsInitialized(777)
+        let s6 = server_batch
             .encode_batch(&[
-                &sg,
                 &ChunkRadiusUpdated { chunk_radius: 8 }.encode(),
                 &PlayStatus::PlayerSpawn.encode(),
             ])
             .unwrap();
-        let c_out6 = client.handle_game_payload(&s5, 1_700_000_004).unwrap();
+        let c_out7 = client.handle_game_payload(&s6, 1_700_000_005).unwrap();
         assert_eq!(client.phase(), GameSessionPhase::Playing);
-        let s_rx6 = server_batch.decode_batch(&c_out6[0]).unwrap();
+        let s_rx7 = server_batch.decode_batch(&c_out7[0]).unwrap();
         assert_eq!(
-            SetLocalPlayerAsInitialized::decode(&s_rx6[0])
+            SetLocalPlayerAsInitialized::decode(&s_rx7[0])
                 .unwrap()
                 .entity_runtime_id,
             777
         );
 
-        // 8. StartGame position captured for the renderer/camera.
-        assert_eq!(client.player_position(), Some([0.0, 64.0, 0.0]));
-
-        // 9. Chunks stream in Playing phase and are buffered for the caller.
+        // 9. Chunks stream in Playing phase and are buffered for the caller
+        // (`M2-001`): bounded queue drained via take_chunks.
         let chunk = LevelChunk {
             position: [5, -3],
             dimension: 0,
@@ -569,7 +651,8 @@ mod tests {
             raw_payload: vec![0xAB, 0xCD],
         };
         let s7 = server_batch.encode_batch(&[&chunk.encode()]).unwrap();
-        client.handle_game_payload(&s7, 1_700_000_005).unwrap();
+        let outcome = client.handle_game_payload_events(&s7, 1_700_000_006).unwrap();
+        assert!(outcome.events.is_empty(), "chunks carry no session event");
         assert_eq!(client.pending_chunks(), 1);
         let drained = client.take_chunks();
         assert_eq!(client.pending_chunks(), 0);

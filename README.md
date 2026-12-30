@@ -2,18 +2,24 @@
 
 **BOL-rust** is an independent, native Linux reimplementation of the **Minecraft Bedrock Edition** client, written primarily in Rust.
 
-> **Repository Status:** Private engineering foundation (Phase 0–1 active).
-> No proprietary Minecraft binaries, assets, or captured account data are stored in this repository.
+> **Repository Status:** Public clean-room engineering project. Foundation crates and rendering/world components are integrated; **Milestone 1 (official Bedrock Dedicated Server connection)** is in progress (`M1-001` live UDP client driver merged; full `StartGame` codec, resource-pack negotiation/download, desktop server connection, and Microsoft authentication remain).
+> No proprietary Minecraft binaries, assets, or captured account data are stored in this repository. All game textures, models, sounds, strings, and UI art are loaded at runtime from the user's own files.
 
 ## Project Targets
 
 | Parameter | Value |
 | :--- | :--- |
-| Primary Reference Version | Minecraft Bedrock Edition `1.21.51` |
-| Compatibility Target | Minecraft Bedrock Edition `1.21.50` |
+| Primary Reference Version | Minecraft Bedrock Edition `1.21.51` (protocol `766`) |
+| Compatibility Target | Minecraft Bedrock Edition `1.21.50` (protocol `766`) |
 | Platform | Linux (native, x86_64) |
 | Language | Rust (`1.101.0` toolchain verified) |
-| Repository Visibility | **Private** |
+| Repository Visibility | **Public** |
+
+## Current Workspace
+
+15 crates: `bol-core`, `bol-codec`, `bol-nbt`, `bol-raknet`, `bol-protocol`, `bol-auth`, `bol-session`, `bol-world`, `bol-physics`, `bol-assets`, `bol-mesh`, `bol-render`, `bol-text`, `bol-cli`, `bol-client`.
+
+Implemented and tested: RakNet v11 Sans-I/O transport + live UDP driver, protocol-766 framing/compression/encryption and login/pack/spawn flow subset, offline login + P-384 JWT/ECDH helpers, LevelDB-backed world metadata/chunks/actors, CPU physics primitives, resource-pack stack/atlas/manifest parsing, mesher + `wgpu` GL/Vulkan renderer with real-window tests, demo client streaming scene.
 
 ## Non-Goals
 
@@ -31,15 +37,22 @@
 - [Performance](docs/performance/) — Benchmark methodology, profiles, bottlenecks, optimization records.
 - [Engineering](docs/engineering/) — Development standards, testing strategy, security model, dependency decisions.
 - [Project Management](docs/project/) — Roadmap, task registry, agent registry, risk register, recovery runbook.
+- [Handover](HANDOVER.md) — Current verified state, blockers, and exact next task.
 
 ## Building & Checking
 
-> Workspace crates will be added as initial specifications stabilize. See `docs/engineering/dev-environment.md` for current host hardware and tool constraints.
+See `docs/engineering/dev-environment.md` for host hardware/tool constraints. Use low concurrency (`CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=1`) on the 4-core / ~4.8 GiB development host.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+CARGO_BUILD_JOBS=2 cargo test --workspace
+```
+
+Full local verification (11 stages, serial; requires `DISPLAY` or `WAYLAND_DISPLAY` for the real-window tests and client smoke run):
+
+```bash
+DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh
 ```
 
 ## Legal Notice
