@@ -6,11 +6,11 @@
 
 ## Phase 1 — Research & Recursive Discovery (`COMPLETE FOUNDATION; LIVING`)
 - Wave 1 research on Bedrock `1.21.51`/`1.21.50` protocol `766`, RakNet v11, auth flows, world/LevelDB, rendering/assets/UI.
-- Living taxonomy, evidence ledger (`EV-001`..`EV-048`), open-unknowns backlog, version delta matrix maintained under `docs/research/` and `docs/compatibility/`.
+- Living taxonomy, evidence ledger (`EV-001`..`EV-050`), open-unknowns backlog, version delta matrix maintained under `docs/research/` and `docs/compatibility/`.
 - Remaining unknowns stay explicitly flagged (e.g. `UNK-002` palette diff, `UNK-007`..`UNK-011`) and are resolved only with pinned references or live captures.
 
 ## Phase 2 — Architecture & ADRs (`COMPLETE FOUNDATION`)
-- ADR-0001 Rust workspace/layering; ADR-0002 Sans-I/O RakNet; ADR-0003 protocol-766 version isolation; ADR-0004 `wgpu` GL-first/Vulkan; ADR-0005 legacy JWT + offline separation; ADR-0006 LevelDB raw-deflate + NBT; ADR-0007 clean-room assets/UI.
+- ADR-0001 Rust workspace/layering; ADR-0002 Sans-I/O RakNet; ADR-0003 protocol-766 version isolation; ADR-0004 `wgpu` GL-first/Vulkan; ADR-0005 legacy JWT + offline separation; ADR-0006 LevelDB raw-deflate + NBT; ADR-0007 clean-room assets/UI; ADR-0008 `bol-protocol` packet-codec dependency on `bol-nbt` (layer promotion `bol-protocol` L2 / `bol-session` L3).
 - New architecture changes require a written ADR before rewriting core architecture.
 
 ## Phase 3 — Engineering Foundation (`COMPLETE FOUNDATION`)
@@ -23,7 +23,7 @@ Each milestone must be reachable in the real client, automated-tested, and verif
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec next; `M1-003` packs; `M1-004` client server flow; `M1-005` Microsoft auth; `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
+| **M1** | Official Bedrock Dedicated Server connect/login/encryption/resource packs/full `StartGame`/persistent connection (offline first, then legitimate Microsoft sign-in) | **IN PROGRESS** — `M1-001` live UDP driver merged (PR #55); `M1-002` full `StartGame` codec implemented on `feat/m1-002-start-game` (PR pending); `M1-003` packs next; `M1-004` client server flow; `M1-005` Microsoft auth; `M1-006` official BDS acceptance **BLOCKED** (no BDS/endpoint on host) |
 | **M2** | Stream/render real server chunks, all block states, models, biome colors, lighting, fluids, sky | NOT STARTED |
 | **M3** | Movement/collision/swimming/climbing/camera/server corrections | NOT STARTED |
 | **M4** | Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/server forms | NOT STARTED |

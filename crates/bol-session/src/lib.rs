@@ -29,7 +29,7 @@ use bol_protocol::{
     RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
     ResourcePackClientResponse, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized, StartGamePrefix,
+    SetLocalPlayerAsInitialized, StartGame,
 };
 use std::fmt;
 use std::mem;
@@ -122,8 +122,8 @@ pub enum GameSessionEvent {
         /// Number of texture and behavior pack entries in the stack.
         pack_count: usize,
     },
-    /// Server sent `StartGame` (`0x0B`) leading identity/spawn fields.
-    StartGame(StartGamePrefix),
+    /// Server sent a full decoded `StartGame` (`0x0B`) packet.
+    StartGame(Box<StartGame>),
     /// Server sent `PlayStatus::PlayerSpawn`; the client is now playing.
     PlayerSpawn,
 }
@@ -434,14 +434,14 @@ impl GameClientSession {
                     let _ = ChunkRadiusUpdated::decode(&pkt)?;
                 }
                 START_GAME_ID if self.phase == GameSessionPhase::Spawning => {
-                    let sg = StartGamePrefix::decode(&pkt)?;
+                    let sg = StartGame::decode(&pkt)?;
                     self.local_runtime_id = sg.entity_runtime_id;
                     let rcr = RequestChunkRadius {
                         chunk_radius: self.desired_chunk_radius,
                         max_chunk_radius: self.max_chunk_radius,
                     }
                     .encode();
-                    events.push(GameSessionEvent::StartGame(sg));
+                    events.push(GameSessionEvent::StartGame(Box::new(sg)));
                     outgoing.push(self.batch.encode_batch(&[&rcr])?);
                 }
                 LEVEL_CHUNK_ID
@@ -600,19 +600,26 @@ mod tests {
             ResourcePackResponseStatus::Completed
         );
 
-        // 7. StartGame prefix (dynamic runtime ID 777) -> RequestChunkRadius(8, 16)
-        let sg = StartGamePrefix {
+        // 7. Full StartGame (dynamic runtime ID 777) -> RequestChunkRadius(8, 16)
+        let expected_sg = StartGame {
             entity_unique_id: -77,
             entity_runtime_id: 777,
             player_game_mode: 0,
             player_position: [0.0, 64.0, 0.0],
             pitch: 0.0,
             yaw: 0.0,
-        }
-        .encode();
+            ..Default::default()
+        };
+        let sg = expected_sg.encode().unwrap();
         let s5 = server_batch.encode_batch(&[&sg]).unwrap();
-        let c_out6 = client.handle_game_payload(&s5, 1_700_000_004).unwrap();
-        let s_rx6 = server_batch.decode_batch(&c_out6[0]).unwrap();
+        let c_out6 = client
+            .handle_game_payload_events(&s5, 1_700_000_004)
+            .unwrap();
+        assert_eq!(
+            c_out6.events,
+            vec![GameSessionEvent::StartGame(Box::new(expected_sg))]
+        );
+        let s_rx6 = server_batch.decode_batch(&c_out6.outgoing[0]).unwrap();
         assert_eq!(
             RequestChunkRadius::decode(&s_rx6[0]).unwrap(),
             RequestChunkRadius {

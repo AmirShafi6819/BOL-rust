@@ -11,6 +11,7 @@ pub mod gameplay_ui;
 pub mod input;
 pub mod packets;
 pub mod post_login;
+pub mod start_game;
 pub mod world_events;
 
 pub use actor::{
@@ -47,6 +48,13 @@ pub use post_login::{
     ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID, SUBCHUNK_REQUEST_MODE_LIMITED,
     SUBCHUNK_REQUEST_MODE_LIMITLESS, SetLocalPlayerAsInitialized, StackResourcePack,
     TexturePackInfo,
+};
+pub use start_game::{
+    BlockPaletteEntry, EducationUriResource, Experiment, Experiments, GameRule, GameRuleValue,
+    ItemTypeEntry, LevelSettings, NetworkPermissions, PlayerMovementSettings, SpawnSettings,
+    StartGame, chat_restriction_level, editor_world_type, education_edition_offer, game_mode,
+    game_rule_type, generator_type, player_permissions, server_auth_movement_mode,
+    spawn_biome_type,
 };
 pub use world_events::{
     LEVEL_EVENT_ID, LevelEvent, PLAY_SOUND_ID, PlaySound, SET_TIME_ID, SPAWN_PARTICLE_EFFECT_ID,
