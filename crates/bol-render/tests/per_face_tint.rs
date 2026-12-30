@@ -219,7 +219,8 @@ fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
 /// The white top tile multiplied by the green tint: green dominates red,
 /// red dominates blue, and the pixel is neither white (untinted) nor red.
 fn is_tinted_grass_green(px: [u8; 4]) -> bool {
-    px[1] > px[0] + 20 && px[0] > px[2] + 10 && px[1] > 90 && px[3] == 255
+    let [r, g, b, a] = px.map(u16::from);
+    g > r + 20 && r > b + 10 && g > 90 && a == 255
 }
 
 fn is_pure_red(px: [u8; 4]) -> bool {
