@@ -1,19 +1,33 @@
 //! Minecraft Bedrock Edition `1.21.50` / `1.21.51` (protocol `766`) framing,
 //! raw DEFLATE (RFC 1951) compression, `AES-256-CTR` + SHA-256 transport
-//! encryption, and verified handshake/login/disconnect packets (`VER-001`).
+//! encryption, and verified handshake, login, post-login, input, world-event,
+//! actor, and gameplay/UI packet codecs.
 
+pub mod actor;
 pub mod batch;
 pub mod compression;
 pub mod encryption;
+pub mod gameplay_ui;
 pub mod input;
 pub mod packets;
 pub mod post_login;
+pub mod world_events;
 
+pub use actor::{
+    ANIMATE_ID, Animate, MOVE_ACTOR_ABSOLUTE_ID, MoveActorAbsolute, REMOVE_ACTOR_ID, RemoveActor,
+    SET_ACTOR_MOTION_ID, SetActorMotion, animate_action, move_actor_flag,
+};
 pub use batch::BatchCodec;
 pub use compression::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, compress_raw_deflate, decompress_raw_deflate,
 };
 pub use encryption::{BedrockCipher, CHECKSUM_LEN, derive_session_key};
+pub use gameplay_ui::{
+    CONTAINER_CLOSE_ID, CONTAINER_OPEN_ID, ContainerClose, ContainerOpen, MODAL_FORM_REQUEST_ID,
+    MODAL_FORM_RESPONSE_ID, MOVE_PLAYER_ID, ModalFormRequest, ModalFormResponse, MovePlayer,
+    MovePlayerMode, PLAYER_ACTION_ID, PlayerAction, SET_TITLE_ID, SetTitle, TEXT_ID,
+    TOAST_REQUEST_ID, TextPacket, TextType, ToastRequest, player_action,
+};
 pub use input::{
     INPUT_FLAGS_BIT_LEN, InputFlags65, PLAYER_AUTH_INPUT_ID, PlayerAuthInput, START_GAME_ID,
     StartGamePrefix, input_flag,
@@ -33,6 +47,11 @@ pub use post_login::{
     ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID, SUBCHUNK_REQUEST_MODE_LIMITED,
     SUBCHUNK_REQUEST_MODE_LIMITLESS, SetLocalPlayerAsInitialized, StackResourcePack,
     TexturePackInfo,
+};
+pub use world_events::{
+    LEVEL_EVENT_ID, LevelEvent, PLAY_SOUND_ID, PlaySound, SET_TIME_ID, SPAWN_PARTICLE_EFFECT_ID,
+    STOP_SOUND_ID, SetTime, SpawnParticleEffect, StopSound, UBlockPos, UPDATE_BLOCK_ID,
+    UpdateBlock, update_block_flag,
 };
 
 use bol_codec::CodecError;
@@ -58,6 +77,12 @@ pub enum ProtocolError {
     ChecksumMismatch,
     /// Unknown `PlayStatus` enum value.
     UnknownPlayStatus(i32),
+    /// Unknown `Text` packet type byte.
+    UnknownTextType(u8),
+    /// Unknown `MovePlayer` mode byte.
+    UnknownMoveMode(u8),
+    /// Invalid or oversized packet payload.
+    InvalidPacketPayload(&'static str),
     /// Unexpected packet ID for the requested decoder.
     UnexpectedPacketId {
         /// Expected packet ID.
@@ -87,6 +112,9 @@ impl fmt::Display for ProtocolError {
             Self::InvalidEncryptedFrame => f.write_str("invalid or truncated encrypted batch"),
             Self::ChecksumMismatch => f.write_str("encrypted batch SHA-256 checksum mismatch"),
             Self::UnknownPlayStatus(v) => write!(f, "unknown PlayStatus value {v}"),
+            Self::UnknownTextType(v) => write!(f, "unknown TextType value {v}"),
+            Self::UnknownMoveMode(v) => write!(f, "unknown MovePlayerMode value {v}"),
+            Self::InvalidPacketPayload(msg) => write!(f, "invalid packet payload: {msg}"),
             Self::UnexpectedPacketId { expected, actual } => {
                 write!(f, "expected packet id 0x{expected:X}, got 0x{actual:X}")
             }
