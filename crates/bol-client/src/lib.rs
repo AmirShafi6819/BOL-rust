@@ -21,14 +21,8 @@
 //!   neighbor-meshes the window through a caller-supplied loader, skips
 //!   rebuilds while the center chunk is unchanged, and replaces the window
 //!   when the camera crosses a subchunk boundary.
-//! - [`connect`] — headless `--server ADDR` connection mode (mission M1):
-//!   real UDP RakNet v11 handshake plus the protocol-`766` login state
-//!   machine (offline-first identity), logging every phase transition and
-//!   staying connected for the requested duration before a clean
-//!   disconnect.
 
 pub mod app;
 pub mod camera_controller;
-pub mod connect;
 pub mod demo_scene;
 pub mod streaming;

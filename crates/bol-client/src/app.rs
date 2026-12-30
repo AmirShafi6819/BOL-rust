@@ -69,13 +69,6 @@ pub const USAGE: &str = "usage: bol-client [--frames N] [--width W] [--height H]
       -h, --help       show this help\n\n\
     Pack layers are resolved in command-line order (first = highest priority);\n\
     without pack flags the clean-room fallback atlas is used.\n\n\
-    Server connection (headless, no window):\n\
-      --server ADDR    connect to a Bedrock server (host:port), run the\n\
-                       full RakNet + login handshake, stay connected, exit\n\
-      --user NAME      offline-mode username for --server (default BOLPlayer)\n\
-      --connect-seconds N\n\
-                       seconds to stay connected after spawn (default 10)\n\
-\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// One user-supplied resource-pack layer source from the command line.
@@ -123,13 +116,6 @@ pub struct AppConfig {
     /// flag on the command line) has highest priority. Empty means the
     /// clean-room fallback atlas.
     pub pack_sources: Vec<PackSource>,
-    /// When set, run the headless `--server` connect mode (mission M1)
-    /// against this `host:port` instead of opening a window.
-    pub server: Option<String>,
-    /// Offline-mode username for the `--server` connect mode.
-    pub username: String,
-    /// Seconds to stay connected after reaching `Playing` in connect mode.
-    pub connect_seconds: u64,
 }
 
 impl Default for AppConfig {
@@ -140,9 +126,6 @@ impl Default for AppConfig {
             height: DEFAULT_WINDOW_HEIGHT,
             capture_last_frame: false,
             pack_sources: Vec::new(),
-            server: None,
-            username: "BOLPlayer".to_string(),
-            connect_seconds: 10,
         }
     }
 }
@@ -227,38 +210,6 @@ impl AppConfig {
                     config
                         .pack_sources
                         .push(PackSource::Archive(PathBuf::from(value.as_ref())));
-                }
-                "--server" => {
-                    let value = iter
-                        .next()
-                        .ok_or_else(|| "--server requires host:port\n{USAGE}".to_string())?;
-                    if value.as_ref().is_empty() {
-                        return Err(format!("--server requires a non-empty host:port\n{USAGE}"));
-                    }
-                    config.server = Some(value.as_ref().to_string());
-                }
-                "--user" => {
-                    let value = iter
-                        .next()
-                        .ok_or_else(|| "--user requires a name\n{USAGE}".to_string())?;
-                    if value.as_ref().is_empty() {
-                        return Err(format!("--user requires a non-empty name\n{USAGE}"));
-                    }
-                    config.username = value.as_ref().to_string();
-                }
-                "--connect-seconds" => {
-                    let value = iter.next().ok_or_else(|| {
-                        "--connect-seconds requires a second count\n{USAGE}".to_string()
-                    })?;
-                    config.connect_seconds = value.as_ref().parse().map_err(|_| {
-                        format!(
-                            "invalid --connect-seconds value '{}'\n{USAGE}",
-                            value.as_ref()
-                        )
-                    })?;
-                    if config.connect_seconds == 0 {
-                        return Err(format!("--connect-seconds must be at least 1\n{USAGE}"));
-                    }
                 }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
@@ -884,34 +835,5 @@ mod tests {
         assert!(AppConfig::parse_args(["--height"]).is_err());
         assert!(AppConfig::parse_args(["--height", "0"]).is_err());
         assert!(AppConfig::parse_args(["--height", "-4"]).is_err());
-    }
-
-    #[test]
-    fn parse_args_accepts_server_connect_flags() {
-        let config = AppConfig::parse_args([
-            "--server",
-            "127.0.0.1:19132",
-            "--user",
-            "Tester",
-            "--connect-seconds",
-            "3",
-        ])
-        .expect("valid connect flags");
-        assert_eq!(config.server.as_deref(), Some("127.0.0.1:19132"));
-        assert_eq!(config.username, "Tester");
-        assert_eq!(config.connect_seconds, 3);
-        // Defaults hold without the flags.
-        let config = AppConfig::parse_args(Vec::<&str>::new()).expect("no flags");
-        assert_eq!(config.server, None);
-        assert_eq!(config.username, "BOLPlayer");
-        assert_eq!(config.connect_seconds, 10);
-        // Missing/empty/non-numeric values are rejected with the usage text.
-        assert!(AppConfig::parse_args(["--server"]).is_err());
-        assert!(AppConfig::parse_args(["--server", ""]).is_err());
-        assert!(AppConfig::parse_args(["--user"]).is_err());
-        assert!(AppConfig::parse_args(["--user", ""]).is_err());
-        assert!(AppConfig::parse_args(["--connect-seconds"]).is_err());
-        assert!(AppConfig::parse_args(["--connect-seconds", "0"]).is_err());
-        assert!(AppConfig::parse_args(["--connect-seconds", "x"]).is_err());
     }
 }
