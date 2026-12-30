@@ -19,7 +19,7 @@ pub enum BlockRenderLayer {
     Translucent,
 }
 
-/// Biome tint resolved for one block face (`IMPL-024`): the RGB tint and
+/// Biome tint resolved for one block face (`IMPL-037`): the RGB tint and
 /// whether it applies to a quad on that face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaceTintSpec {
@@ -30,7 +30,7 @@ pub struct FaceTintSpec {
 }
 
 /// Optional per-face tint overrides on top of [`BlockRenderInfo`]'s block-level
-/// tint (`IMPL-024`). A face without an override uses the block-level
+/// tint (`IMPL-037`). A face without an override uses the block-level
 /// `tint_rgb`/`tinted`; `sides` covers all four horizontal faces. Blocks whose
 /// tint belongs on only some faces (e.g. `grass_block`: tinted top, pre-colored
 /// side band and dirt below) use this so the mesher can set `FLAG_TINTED` and
@@ -61,7 +61,7 @@ pub struct BlockRenderInfo {
     pub tinted: bool,
     /// Local emitted block light (`0..=15`).
     pub emissive_light: u8,
-    /// Per-face tint overrides (`IMPL-024`); faces without an override fall
+    /// Per-face tint overrides (`IMPL-037`); faces without an override fall
     /// back to the block-level `tint_rgb`/`tinted` values.
     pub face_tint_overrides: FaceTintOverrides,
 }
@@ -110,7 +110,7 @@ impl BlockRenderInfo {
         self.face_texture_layers[face as usize]
     }
 
-    /// Resolves the biome tint for one face (`IMPL-024`): the face's tint
+    /// Resolves the biome tint for one face (`IMPL-037`): the face's tint
     /// override when present, otherwise the block-level tint.
     #[must_use]
     pub fn tint_for_face(&self, face: Face) -> FaceTintSpec {
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn face_tint_overrides_apply_per_face() {
-        // `IMPL-024`: a grass-like block with a tinted top override and a
+        // `IMPL-037`: a grass-like block with a tinted top override and a
         // block-level untinted default emits a tinted +Y quad (green tint,
         // FLAG_TINTED set) and untinted side/bottom quads (white, no flag),
         // all resolved from one palette entry.
@@ -651,8 +651,8 @@ mod tests {
 
     #[test]
     fn block_level_tint_still_applies_to_all_faces() {
-        // `IMPL-024`: without overrides the block-level tint (e.g. the water
-        // resolver) tints every emitted face, matching the pre-IMPL-024 path.
+        // `IMPL-037`: without overrides the block-level tint (e.g. the water
+        // resolver) tints every emitted face, matching the pre-IMPL-037 path.
         let mut idx = vec![0u16; SUBCHUNK_VOLUME];
         idx[yzx_index(2, 2, 2)] = 1;
         let storage = PalettedStorage {

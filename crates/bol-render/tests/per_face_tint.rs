@@ -1,10 +1,10 @@
-//! Real-window biome tint integration test (`IMPL-024`).
+//! Real-window biome tint integration test (`IMPL-037`).
 //!
 //! Builds a synthetic user resource pack (clean-room generated PNG bytes, no
 //! bundled proprietary assets) whose `grass_top` tile is pure white and whose
 //! `grass_side` tile is pure red, composes the atlas with
 //! `bol_assets::build_pack_atlas_from_dir`, then renders one grass-like block
-//! mesh whose vertices carry the `IMPL-024` per-face tint mapping (tinted
+//! mesh whose vertices carry the `IMPL-037` per-face tint mapping (tinted
 //! grass top tile via `FLAG_TINTED` + green tint, untinted grass-side band
 //! tile on the side face). A camera looking straight down must sample the
 //! white top tile multiplied by the green biome tint (so the screen pixel is
@@ -178,7 +178,7 @@ fn face_quad_vertices(
         .collect()
 }
 
-/// One grass-like block carrying the `IMPL-024` per-face tint mapping: tinted
+/// One grass-like block carrying the `IMPL-037` per-face tint mapping: tinted
 /// grass top, untinted red grass-side band tile on the south face, plain dirt
 /// below (the dirt bottom face is not rendered by these scenarios; the
 /// top-down camera sees only the top face and the horizon camera sees only
@@ -284,7 +284,9 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
         .upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba)
         .map_err(|e| format!("atlas upload failed: {e}"))?;
     assert_eq!(renderer.terrain_atlas_dimensions(), (64, 64));
-    renderer.upload_subchunk_mesh_at([0.0, 0.0, 0.0], &grass_block_mesh());
+    renderer
+        .upload_subchunk_mesh_at([0.0, 0.0, 0.0], &grass_block_mesh())
+        .map_err(|e| format!("mesh upload failed: {e}"))?;
 
     // Straight down: the +Y face samples the white tile x green biome tint.
     let mut camera = *renderer.camera();

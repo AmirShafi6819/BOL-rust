@@ -280,11 +280,159 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
 
-## 2026-12-29 — IMPL-024 implemented (per-face biome tint overrides + clean-room tint palettes)
+## 2026-12-29 — IMPL-037 implemented (per-face biome tint overrides + clean-room tint palettes)
 
-- Eighth concurrent race: PR #34 (another agent's IMPL-022, per-face grass tiles with a `face_texture_layers: [u16; 6]` design + upright side UV) merged into main mid-flight while this session's PR #35 (same IMPL-022 incl. tints) was open; #35 closed as superseded for its tile scope, branch reset to `main@4d8d2a6`. Open PRs re-checked: #36 (IMPL-023 pack manifest validation, claimed), #37 (Data3D port, claimed). Chose the remaining delta as IMPL-024: per-face tint overrides + tint palettes on top of #34's per-face tiles.
+- Eighth concurrent race: PR #34 (another agent's IMPL-022, per-face grass tiles with a `face_texture_layers: [u16; 6]` design + upright side UV) merged into main mid-flight while this session's PR #35 (same IMPL-022 incl. tints) was open; #35 closed as superseded for its tile scope, branch reset to `main@4d8d2a6`. Open PRs re-checked: #36 (IMPL-023 pack manifest validation, claimed), #37 (Data3D port, claimed). Chose the remaining delta as IMPL-037: per-face tint overrides + tint palettes on top of #34's per-face tiles.
 - `bol-mesh`: `BlockRenderInfo` gains `face_tint_overrides: FaceTintOverrides` (`top`/`bottom`/`sides: Option<FaceTintSpec>` with `tint_rgb`/`tinted`) + `tint_for_face(face)`; the quad loop sets `FLAG_TINTED` per face and packs the face tint; 12-byte vertex layout unchanged; per-face tint test + block-level tint regression test; unit 11 -> 13.
 - `bol-client`: `demo_scene` documents the clean-room palette (`GRASS_TINT_RGB`/`LEAVES_TINT_RGB`/`WATER_TINT_RGB`); `resolve_block` tints the grass top only (top override; side band + dirt pre-colored) and leaves/water at block level; resolver tint test; unit 25 -> 26 (29 with integration). Shader needed no change (`sampled.rgb * in.tint` survived the IMPL-022 upright-V edit).
 - `bol-render`: new real-window `tests/per_face_tint.rs` (white pack `grass_top` x green tint renders green-dominant from above; red `grass_side` untinted from the horizon; one uploaded mesh, camera-only change); integration 9 -> 10 = 51. No bol-assets change this wave.
-- Docs synced: registry `IMPL-024` + `IMPL-006`, parity `SYS-08`/`SYS-09` (counts 51/29/13), evidence `EV-035`, UNK-012 counts, HANDOVER rewritten for Wave 21 (next: `IMPL-025` camera-radius world streaming with a bounded `std::thread` worker).
+- Docs synced: registry `IMPL-037` + `IMPL-006`, parity `SYS-08`/`SYS-09` (counts 51/29/13), evidence `EV-047`, UNK-012 counts, HANDOVER rewritten for Wave 21 (next: `IMPL-025` camera-radius world streaming with a bounded `std::thread` worker).
 - Gates: `check_layers.py` (15 crates) + `check_public_tree.py` OK; rustc parse (lib + `--test`) + <= 100-col pass on all touched files; fmt/clippy/workspace tests + real-window runs on CI/GPU hosts.
+## 2026-12-30 — Wave 23 (IMPL-026) per-quad translucent sorting implemented (pre-gates)
+
+- Branch `feat/wave23-translucent-triangle-sort` from `main@4d8d2a6`; preserves all pre-existing work.
+- `bol-render::translucent` (new public module): `QUAD_INDEX_COUNT = 6`, `TranslucentSortError::{IndexCountNotMultipleOfSix, IndexOutOfBounds}`, `validate_translucent_indices`, `sort_translucent_indices(vertices, indices, origin, view_position)` groups each quad's six indices, computes the world-space centroid (`origin + unique local vertex positions`), sorts farthest-first by squared camera distance with original-quad-index deterministic tie-break, and preserves each quad's six indices verbatim (diagonal flip/winding intact). Rejects non-multiple-of-six and out-of-bounds indices (including indices with no vertices). 4 unit tests cover camera-side flip, deterministic ties/coincident centroids, validation errors (incl. empty vertices/indices), and error messages.
+- `bol-render::mesh_upload`: `TranslucentGpuMesh` stores CPU vertex/index copies and a `Uint32` index buffer with `INDEX | COPY_DST`; `upload_translucent_mesh_buffer` validates before creating buffers and returns `Ok(None)` only for empty indices.
+- `bol-render::renderer`: `PlacedGeometry::{Static, Translucent}`; opaque/cutout/`upload_chunk_meshes` static path unchanged; translucent buckets retain CPU data, and `render_impl` re-sorts visible translucent buckets per frame by camera position and writes only their dynamic index buffers before draw. `RendererError::InvalidTranslucentMesh` added; `upload_subchunk_mesh(es)/_at/_placed` validate translucent indices before mutating state, preserve the previous scene on error, and return `Result<usize, RendererError>`. `translucent_draw_order` bucket semantics unchanged.
+- `bol-client::app`: handles upload error via `ClientError::Renderer` instead of ignoring.
+- Tests extended: real-window `tests/translucent_sort.rs` scenarios 3-4 prove two overlapping quads inside the SAME subchunk bucket flip green/red-dominant pixel composite when the camera moves without re-upload; `tests/material_passes.rs` verifies malformed translucent uploads return `InvalidTranslucentMesh` and leave previous geometry bound/renderable. All existing upload callers updated to handle `Result`.
+- Targeted checks so far: `cargo fmt --all -- --check` PASS; `cargo check --workspace --all-targets` clean; `cargo test -p bol-render --lib` 45/45 PASS; hardware GL `DISPLAY=:0.0 cargo test -p bol-render --test translucent_sort` PASS; `DISPLAY=:0.0 cargo test -p bol-render --test material_passes` PASS.
+- Full gates PASS: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (bol-render 45 lib + 9 integration = 54; bol-client 25 lib + 3 integration = 28; bol-assets 29; bol-mesh 11; bol-world 5; all green 0 failures); `python3 tools/check_layers.py` (15 crates); `python3 tools/check_public_tree.py`; hardware GL `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5` exit 0 (radeonsi GL, 27 buckets, frame 1 drew 18/27, 9 culled).
+- Docs synced: task-registry `IMPL-026` (`READY_FOR_REVIEW`) + `IMPL-006` remaining/implemented; parity `SYS-08` (`bol-render` 54 + per-quad sorting notes); evidence `EV-039` (chosen next after main's EV-034 to avoid open-branch EV-035..038 collisions); `UNK-012` counts/notes; `HANDOVER.md` rewritten for Wave 23 with next task `IMPL-027` (Data3D + full chunk-column assembly with signed subchunk Y keying).
+- Committed `c3d12bb` on `feat/wave23-translucent-triangle-sort`, pushed, opened unmerged PR #44 (`https://github.com/AmirShafi6819/BOL-rust/pull/44`); CI fully green (`build` + 2 `check` jobs pass). Also confirmed PR #37 CI fully green (`build` + 2 `check` jobs pass) at `234715f`.
+- Next: docs follow-up commit recording PR #44/CI status, then start next system `IMPL-027` (Data3D + full chunk-column assembly with signed subchunk Y keying) on a fresh branch from `main`; do not merge PR #44.
+## 2026-12-30 — Wave 22 start: IMPL-025 dynamic subchunk-window streaming (branch `feat/wave22-chunk-streaming`)
+
+- Branch created from `main@4d8d2a6` (PR #42 left open/unmerged on `feat/wave21-cutout-mipmaps`).
+- Next task chosen from `IMPL-006` remaining gap: client still renders a fixed `3x1x3` demo grid with no dynamic chunk loading.
+- Plan: new `bol-client::streaming` (`ChunkPos`, `ChunkStreamer`, `StreamUpdate`) streams a configurable horizontal window around the camera's floor-divided subchunk center, loads chunks through a caller-provided loader, neighbor-meshes only loaded window chunks (loaded-neighbor culling, no unloaded-border culling), skips re-meshing while the center is unchanged, and replaces the renderer's placed mesh set when the window shifts. Client uses radius `1` centered on initial camera `(8, 13.5, 24)` -> center chunk `(0, 1)` so initial `3x1x3` scene/logs stay identical. Real-window test extension proves streamed mesh replacement on GPU. Docs: `IMPL-025`, parity, `EV-037`, UNK-012 counts, HANDOVER/PROGRESS; PR left unmerged.
+
+## 2026-12-30 — Wave 22 implementation complete: IMPL-025 dynamic horizontal subchunk streaming
+
+- New `crates/bol-client/src/streaming.rs`: `ChunkPos` (floor-divided X/Z + world origin), `StreamUpdate`, `ChunkStreamer` (`(2r+1)^2` window around camera center, same-center fast path skips loader/remesh, loader returns `Option<PalettedStorage>`, loaded-coord added/removed stats, loaded-neighbor-only neighbor meshing, deterministic row-major `PlacedSubChunk` scene + non-empty bucket count). 4 unit tests added (`bol-client` lib 25 -> 29, total 32 with 3 integration).
+- `bol-client::app` now seeds radius `1` at initial camera `(8, 13.5, 24)` -> chunk `(0, 1)` (identical initial 9 subchunks / 27 buckets / logs), and on camera chunk-boundary crossing rebuilds the window and replaces the renderer scene via `upload_subchunk_meshes_placed`, logging `stream window -> chunk (x, z) ... (+added, -removed, generation N)`.
+- Real-window proof: extended `crates/bol-render/tests/frustum_culling.rs` replaces the placed scene with a single shifted red chunk (`uploaded=1`, `mesh_count=1`, camera x=16), asserting drawn=1/culled=0, zero green pixels from old window, red pixels rendering — passed on hardware GL radeonsi.
+- Gates PASS: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (40 test-result groups all ok, 0 failures: bol-render 41 lib + 9 integration = 50, bol-client 29 lib + 3 integration = 32, bol-mesh 11, bol-assets 29); `check_layers.py` (15 crates); `check_public_tree.py`; hardware GL `bol-client --frames 5` (radeonsi, atlas 64x64, 27 buckets, 18 drawn / 9 culled, exit 0).
+- Docs synced: task-registry `IMPL-025` + `IMPL-006`; parity `SYS-08`; evidence `EV-037`; `UNK-012`; `HANDOVER.md` rewritten for Wave 22.
+- Next: commit, push branch, open unmerged PR, verify CI, report.
+- PR opened unmerged: #43 `feat(client): stream dynamic horizontal subchunk window (IMPL-025)` (https://github.com/AmirShafi6819/BOL-rust/pull/43); commit `2ea18ea`; docs updated with PR number and pushed.
+- CI on PR #43 (`2a77105`): `build` pass (3m31s), both `check` jobs pass; mergeable, left open/unmerged for review.
+## 2026-12-29 — PR integration delivery + Wave 21 start (IMPL-024 cutout-aware mipmaps)
+
+- PR safety audit + dedicated integration branches delivered (not merged; main untouched at `4d8d2a6`): PR #41 tint subset (`feat/pr35-biome-tint-palette`, `1a2b184`; closes gap from closed PR #35), PR #40 capture/fps/window flags port of #23 (`ad5b813`), PR #38 gameplay/world packet codecs port of #21 (`a481611`), PR #37 Data3D/`level.dat` codecs port of #25 (`01fee40`). Concurrent duplicate PR #39 fails CI (`check` fmt + `build` missing `face_tint_overrides` in `pack_atlas.rs:421`) and is not merged.
+- Branch `feat/wave21-cutout-mipmaps` from `main@4d8d2a6` for `IMPL-024`:
+  - `bol-render::atlas`: `generate_tile_mip_chain` API/5 levels/opaque-water mip bytes unchanged; binary alpha base tiles (`0`/`255`, both present) use cutout-aware mips (majority threshold -> 0/255 alpha, opaque-only RGB average) so cutout foliage keeps coverage without gray/transparent-RGB bleed.
+  - Tests: `bol-render` atlas unit 6 -> 8 (`tile_mip_chain_preserves_cutout_alpha_and_ignores_transparent_rgb`, `fallback_leaves_mips_keep_binary_alpha`); real-window `atlas_mipmaps.rs` adds cutout slot rendered via cutout pipeline (near white + dark holes, far bright white not gray alpha-128).
+  - Docs: `EV-036`, task registry `IMPL-024` + `IMPL-006`, parity SYS-08 counts, UNK-012 counts, HANDOVER mip limitation; focused code/docs only.
+  - Validation PASS: `cargo fmt --all -- --check`; `cargo check --workspace`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (`bol-render` 43 lib + 9 integration = 52; `bol-client` 25 lib + 3 integration = 28; `bol-mesh` 11; `bol-assets` 29; 0 failures); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+  - Branch pushed (`885599c`, docs PR-number update to follow); PR #42 opened targeting `main`, left unmerged.
+## 2026-12-29 — Wave 20 start: IMPL-023 manifest-driven pack metadata (`feat/wave20-pack-manifest`)
+
+- Base: `main@4d8d2a6` (Wave 19 / PR #34 merged; `main == origin/main`).
+- Planned steps:
+  1. `bol-assets::manifest`: `PackManifest::parse_bytes` bounded UTF-8/size wrapper + test.
+  2. `bol-assets::pack_stack`: optional `manifest: Option<PackManifest>` on `PackLayer`; load/validate `manifest.json` (bounded, traversal-safe) in `from_dir` / archive constructors; `from_archive` returns `Result<Self>`; reject malformed/non-resource-pack manifests; `manifest()` accessor; tests (dir/archive/absent/malformed/non-resource/bad-uuid/unsupported-version/symlink escape/metadata-only).
+  3. `bol-client::app`: log parsed manifest metadata per layer; `run_smoke` valid-manifest + malformed-manifest scenarios.
+  4. Gates + docs sync (`IMPL-023`, `IMPL-006` remaining, parity `SYS-09`, `EV-035`, `UNK-012`, handover, progress) + commit/PR/merge.
+
+### IMPL-023 Step 1–2 done (disk persisted)
+- `manifest.rs`: `PackManifest::parse_bytes` (size cap + UTF-8) and assertions in existing manifest test.
+- `pack_stack.rs`: `PackLayer.manifest: Option<PackManifest>`, `manifest()` accessor, `from_dir`/`from_archive` load+validate optional root `manifest.json` (bounded 256 KiB, canonical containment, rejects non-resource packs), `from_archive` now returns `Result<Self>`; 5 new tests (dir present/absent, invalid variants, archive, metadata-only, symlink manifest escape) — `bol-assets` lib **34 passed** (was 29).
+- Next: Step 3 `bol-client` manifest logging + run_smoke scenarios.
+
+### IMPL-023 Step 3 done (disk persisted)
+- `bol-client/src/app.rs`: after each `pack layer N` log, logs `bol-client: pack layer N manifest: "name" version=x.y.z (format_version=F, uuid=..., resources=true)` when the layer has a parsed manifest; added `format_layer_manifest` helper + unit test (`bol-client` lib 25 -> 26).
+- `bol-client/tests/run_smoke.rs`: valid `--pack-dir` now includes `manifest.json` (asserts entry count 2 and manifest log), malformed manifest and non-resource manifest scenarios fail with clear `asset pack error:` stderr; `--pack-file` archive includes manifest and asserts manifest log (integration 3 passed, 29 total with lib).
+- Next: full workspace gates.
+
+### IMPL-023 complete (pre-commit)
+- Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 29 [26 lib + 3 integration], bol-assets 34, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
+- Docs synced: task-registry IMPL-023 + IMPL-006 remaining + IMPL-022 merged PR #34; parity SYS-08/SYS-09; evidence EV-035; UNK-012 counts; HANDOVER next task IMPL-024 (cutout-aware tile mipmaps in bol-render::atlas).
+- Next: commit, push, PR, checks, merge; then IMPL-024 on fresh branch.
+## 2026-12-30 — Wave 25 (IMPL-028) level.dat codec + file I/O + WorldDirectory integration started
+
+- Branched `feat/wave25-world-leveldat` from `main@4d8d2a6` (PR #45 remains unmerged at `7d36fb8`, PR #37 unmerged at `234715f`; `main == origin/main` verified).
+- Verified upstream format: pinned `pmmp/PocketMine-MP@5.44.3` `src/world/format/io/data/BedrockWorldData.php` writes `i32 LE` storage version (`WorldDataVersions::STORAGE = 10`) + `i32 LE` NBT byte length + uncompressed Disk LE NBT root compound; `load()` rejects files `<= 8` bytes, reads NBT from offset 8, and validates NBT `StorageVersion`/`NetworkVersion` (header version ignored on load).
+- Plan: new `crates/bol-world/src/level_dat.rs` (ported/hardened from PR #37: bounded decode/encode, 8-byte header, exact length, 16 MiB cap, typed errors, metadata accessors, bounded file read + atomic temp+rename write), re-exports in `lib.rs`, `WorldDirectory` (`level.dat` + `db/`) + `is_valid_world_dir` + error type in `storage.rs` under `leveldb-storage`, integration tests with independent golden bytes/malformed/file-I/O + real on-disk world directory reopen; sync task registry/parity/evidence EV-041/open-unknowns/taxonomy/HANDOVER/PROGRESS.
+
+## 2026-12-30 — IMPL-028 implementation complete (pre-commit)
+
+- `crates/bol-world/src/level_dat.rs`: `LevelDat` (`format_version`, `data`), strict `decode`/`encode` (8-byte header, exact length, 16 MiB cap, compound root, trailing-byte check), typed `LevelDatError`/`LevelDatFileError`, 13 metadata accessors, bounded `read_from_file` (metadata size check + capped `take` read), atomic `write_to_file` (same-dir temp + sync + rename + cleanup).
+- `crates/bol-world/src/lib.rs`: module + re-exports of constants/types/errors, plus `WorldDirectory`/`WorldDirectoryError`/`WORLD_DB_DIR_NAME`/`is_valid_world_dir` under `leveldb-storage`.
+- `crates/bol-world/src/storage.rs`: `WorldDirectory` (`level.dat` + `db/`) wrapping `WorldStore<StdFiles>`, open/create, metadata read/write, store mut borrow, close; 2 feature-gated on-disk world-directory tests (create/close/reopen with chunk+actor records + metadata rewrite; missing-world rejection + `is_valid_world_dir` layout).
+- `crates/bol-world/tests/level_dat.rs`: 5 integration tests with independent 329-byte synthetic golden fixture, wrong-type accessors, malformed header/payload matrix, encode cap + atomic overwrite preserving existing file, bounded file I/O.
+- Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; `bol-world --features leveldb-storage` clippy; `DISPLAY=:0.0 cargo test --workspace` (bol-world 5 lib + 5 integration; bol-client 28; bol-render 50; bol-assets 29; bol-mesh 11); `bol-world --features leveldb-storage` (13 lib + 5 integration); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-028` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-041`; `UNK-006`; taxonomy `BOL.03.05`/`BOL.07.06`; `HANDOVER.md` updated.
+- Next: commit on `feat/wave25-world-leveldat`, push, open unmerged PR, watch CI checks, report.
+
+## 2026-12-30 — Wave 26 (IMPL-029) world lifecycle started
+
+- Branched `feat/wave26-world-lifecycle` from `feat/wave25-world-leveldat@40ae4a8` (IMPL-028 stays on unmerged PR #46; `main == origin/main == 4d8d2a6`).
+- Verified pinned PMMP `5.44.3`: `LevelDB::generate` creates `db/` then writes `level.dat`; `BedrockWorldData::generate` fields/defaults (Difficulty 2, GameType 0, Generator flat=2/infinite=1, NetworkVersion, RandomSeed Long, SpawnX/Y/Z, StorageVersion 10, Time 0, booleans, lastOpenedWithVersion list, generatorName `flat`/`normal`, generatorOptions); `WorldCreationOptions` defaults spawn `(256,70,256)` and difficulty `2`; `load` requires inline `StorageVersion` and `NetworkVersion` and rejects values greater than supported; `save` refreshes `NetworkVersion`, `StorageVersion`, `lastOpenedWithVersion`; `LevelDB::isValid` = `level.dat` file + `db/` dir.
+- Plan: add `WorldCreationOptions`/`WorldGenerator`/`LevelDat::new_world`/`validate_world_metadata`/`mark_saved` in `level_dat.rs` with typed validation errors; add `WorldDirectory::{create,open_existing,save,delete}` + errors and lifecycle-only safety checks (reject non-empty/non-world targets, symlink root, rollback partial creation); tests; docs `IMPL-029`/`EV-042`.
+
+## 2026-12-30 — IMPL-029 implementation complete (pre-commit)
+
+- `level_dat.rs`: `WorldGenerator`/`WorldCreationOptions` (PMMP `5.44.3` defaults + builders), `target_version_array`, `LevelDat::new_world` (30 tags incl. all PMMP `generate` fields), `validate_world_metadata` (required inline `StorageVersion`/`NetworkVersion`, future-version rejection, legacy acceptance), `mark_saved` version refresh; new typed errors `MissingRequiredTag`, `UnsupportedStorageVersion`, `UnsupportedNetworkVersion`.
+- `storage.rs`: `WorldDirectory::{create,open_existing,save,delete}` + `WorldDirectoryError::{Metadata,AlreadyExists,NotAWorld}`; non-empty/non-dir/existing-world rejection, absent/empty-dir create with rollback, validated open without creating, DB flush + atomic metadata rewrite on save, symlink-free layout-only delete with `false` for missing paths.
+- `lib.rs`: re-exports new constants/enums/options/helper.
+- Tests: `bol-world` default 5 lib + 7 `level_dat` integration (5 -> 7); feature `leveldb-storage` 16 unit (13 -> 16 lifecycle tests).
+- Gates PASS: `cargo fmt --all -- --check`; workspace clippy `-D warnings`; feature `bol-world` clippy; `DISPLAY=:0.0 cargo test --workspace`; `cargo test -p bol-world --features leveldb-storage`; `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-029` (`READY_FOR_REVIEW`); parity `SYS-05`; evidence `EV-042`; `UNK-006`; taxonomy `BOL.07.06`; `HANDOVER.md` updated.
+- PR #48 opened against `main` (unmerged); docs sync commit updates registry/handover PR number and triggers PR CI checks.
+
+## 2026-12-30 — Wave 27 (IMPL-030) world discovery/listing started
+
+- Branched `feat/wave27-world-listing` from `feat/wave26-world-lifecycle@aeb565e` (IMPL-028/029 stay on unmerged PR #46/#48; `main == origin/main == 4d8d2a6`).
+- Plan: add `list_worlds(worlds_root) -> Result<WorldList, WorldDirectoryError>` + `WorldInfo`/`SkippedWorld`/`WorldList` in `storage.rs` (feature `leveldb-storage`): scan real directories (ignore files/symlinks), skip dirs without `level.dat` file + `db/` dir (`NotAWorld`), bounded decode + `validate_world_metadata` each world (`LevelDat`/`Metadata` errors skipped, not fatal), sort valid worlds by `LastPlayed` descending then `LevelName` then path, skipped paths deterministic; tests for sorted listing, skip reasons, ignored files/symlinks, missing/file root errors; docs `IMPL-030`/`EV-043`.
+
+## 2026-12-30 — IMPL-030 implementation complete (pre-commit)
+
+- `storage.rs`: added `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds`; scans only real directories (ignores files/symlinks), validates each layout + bounded `level.dat` + inline metadata, reports corrupt candidates in `skipped`, sorts worlds by `LastPlayed` desc then `LevelName` then root path; root read errors propagate `Io`.
+- `lib.rs`: re-exports `WorldInfo`, `SkippedWorld`, `WorldList`, `list_worlds` under `leveldb-storage`.
+- Tests: feature `leveldb-storage` unit 16 -> 17 (`list_worlds_sorts_valid_worlds_and_reports_skipped_candidates` with time/name/path tie-breaks, missing-db/malformed/missing-NetworkVersion skip errors, ignored file/symlink, missing/file/empty roots).
+- Docs synced: task-registry `IMPL-030`, parity `SYS-05`, evidence `EV-043`, taxonomy `BOL.07.06`, `HANDOVER.md`.
+- PR #49 opened against `main` (unmerged); docs sync commit records PR number and triggers PR CI.
+
+## 2026-12-30 — Wave 28 (IMPL-031) modern actor storage started
+
+- Reviewed all 17 open PRs and posted verdicts (stacked world PRs #46/#48/#49 approved merge order; #47 preferred IMPL-027; #38 canonical duplicate of #21; #40 supersedes #23; #39 preferred over #41 with CI workflow hunk removed; #45/#25/#37 superseded).
+- Branched `feat/wave28-actor-storage` from `feat/wave27-world-listing@51235c6` (stacked; `main == origin/main == 4d8d2a6`).
+- Verified format from Microsoft Learn "Actor Storage" (modern `digp<chunk key>` digest + global `actorprefix<8-byte storage key>` uncompressed LE NBT records) and `bedrock-crates/bedrock-rs` level actor module (digest = flat array of 8-byte keys, length multiple of 8; two corpus-proven storage-key derivation formulas keyed on `internalComponents`; embedded `EntityStorageKeyComponent.StorageKey` preference; `0x41` digest version = 1 byte).
+- Plan: add `bol-world::actors` codec (`ActorStorageKey`, `derive_actor_storage_key`, record-fallback derivation, `ActorDigest` unique ordered set, `ActorRecord` NBT LE unnamed compound with caps, digest-version byte), feature-gated `WorldStore` actor methods + `ChunkActors` resilient load, unit + integration + on-disk WorldDirectory lifecycle tests, docs `IMPL-031`/`EV-044`.
+
+## 2026-12-30 — IMPL-031 implementation complete (pre-commit)
+
+- `bol-nbt`: added `Tag::RawString(Vec<u8>)` so non-UTF-8 `TAG_String` payloads (actor embedded `StorageKey` bytes) round-trip losslessly in Disk LE and Network LE; valid UTF-8 still decodes to `Tag::String`; new raw string in existing roundtrip test.
+- `bol-world::actors`: added `ActorStorageKey`, derivation formulas A/B, `ActorRecord` (LE NBT cap/root/no-trailing), embedded key preference, `stamp_new_actor` with atomic validation, `ActorDigest` unique ordered keys (BTreeSet), flat 8-byte digest codec with 512 KiB cap, one-byte `0x41` version codec, `actorprefix` key codec, typed `ActorError`; exported in lib.
+- `bol-world::storage` (`leveldb-storage`): added `ActorStoreError`, `ChunkActors`, `WorldStore::{load_actor_digest,save_actor_digest,load_actor_record,save_actor_record,delete_actor_record,add_actor,remove_actor,load_chunk_actors,load_actor_digest_version,save_actor_digest_version}`; `add_actor` preflights full-digest capacity before record write; missing digest/record semantics typed; exported in lib.
+- Tests: new `crates/bol-world/tests/actor_storage.rs` (always-on codec + feature-gated WorldDirectory reopen/remove); `bol-world` feature unit 24 total (5 actors, 14 storage incl. full-digest capacity), `level_dat` 7 unchanged; `bol-nbt` 4.
+- Gates passed: fmt, workspace clippy, feature clippy, workspace tests, bol-world feature tests (24+2+7), check_layers 15 crates, check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: task-registry `IMPL-031`, evidence `EV-044`, parity `SYS-05`, taxonomy `BOL.07.02`, `UNK-006` note, `HANDOVER.md`.
+
+- PR #50 opened against `main` (unmerged, stacked on PR #49); docs synced and committed.
+
+## 2026-12-30 — Wave 29 (IMPL-032) legacy chunk actor records + unified actor load
+
+- Branch `feat/wave29-legacy-actor-list` from `feat/wave28-actor-storage@67c5478` (stacked on PR #50).
+- Scope: legacy inline chunk `0x32` entity list codec (concatenated uncompressed LE NBT compounds), `MAX_LEGACY_ENTITY_BYTES` cap, `WorldStore` load/save/delete legacy actors, extend `ChunkActors` with `legacy` and unified `load_chunk_actors` merging modern `digp` + legacy `0x32`, full tests and docs `IMPL-032`/`EV-045`.
+
+## 2026-12-30 — IMPL-032 implementation complete (pre-commit)
+
+- `actors.rs`: `MAX_LEGACY_ENTITY_BYTES`, `ActorError::LegacyEntitiesTooLarge`, `decode_legacy_actors`/`encode_legacy_actors` (concatenated uncompressed LE NBT compounds, 16 MiB cap, compound-root/truncation rejection); `stamp_new_actor` canonical String/RawString embedded key.
+- `storage.rs`: `ChunkActors.legacy`; `load_legacy_chunk_actors`/`save_legacy_chunk_actors`; unified `load_chunk_actors` includes modern digest entries + legacy records; exports in lib.
+- Tests: `bol-world` feature unit 26 (new legacy codec + storage merge tests), `actor_storage` integration 3, `level_dat` 7.
+- Gates passed: fmt, workspace clippy, feature clippy, workspace tests (42 ok results, 0 failures), bol-world feature tests (26+3+7), check_layers 15 crates, check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: `IMPL-032`, `EV-045`, parity `SYS-05`, taxonomy `BOL.07.02`, `HANDOVER.md`.
+
+- PR #51 opened against `main` (unmerged, stacked on PR #50); docs synced and committed.
+
+## 2026-12-30 — Wave 30 (IMPL-033) full Data3D + signed-Y chunk records
+
+- Branch `feat/wave30-chunk-records` from `feat/wave29-legacy-actor-list@8bdb373` (stacked on PR #51).
+- Implemented `crates/bol-world/src/data3d.rs` (`Data3D` 24-section biome codec, YZX words, `127` repeat sentinel, `bpb == 0` single biome, biome queries) and `crates/bol-world/src/chunk.rs` (`ChunkColumn` signed-Y `-4..=19` with `-4 -> 0xFC`, `0x2C` versions 40/41, `0x2B` Data3D, `0x2F` subchunks, one-byte `0x36` finalization, concatenated `0x31` block entities, `load_chunk`/`store_chunk`/`delete_chunk`, `ChunkRecordStore`); hardened `SubChunk` trailing/palette/v9-Y validation; `WorldStore` implements `ChunkRecordStore`; corrected `0x36` docs.
+- Tests: `bol-world --features leveldb-storage` 40 unit + 3 `actor_storage` + new `tests/chunk_records.rs` 2 + 7 `level_dat`; all pass.
+- Gates passed: fmt check, workspace clippy, feature clippy, workspace tests (`DISPLAY=:0.0`, 43 `test result: ok` entries, 0 failures), feature tests (40+3+2+7), check_layers (15), check_public_tree, hardware GL client smoke exit 0 (radeonsi, 27 buckets, 18 drawn, 9 culled).
+- Docs synced: `IMPL-033`, `EV-046`, parity `SYS-05`, taxonomy `BOL.07.01`/`.03`/`.04`/`.05`, `UNK-005`/`UNK-006`, `HANDOVER.md`.
+
+- PR #52 opened against `main` (unmerged, stacked on PR #51); docs synced and committed.

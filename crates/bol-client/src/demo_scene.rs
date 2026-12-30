@@ -130,22 +130,22 @@ pub fn build_demo_storage() -> PalettedStorage {
 /// `West`, and `East`. All other blocks use one tile on every face. Air,
 /// unknown runtime IDs, and persistent (NBT) entries are treated as
 /// [`BlockRenderInfo::AIR`].
-/// Clean-room biome tint palette (`IMPL-024`). Packs cannot express tints in
+/// Clean-room biome tint palette (`IMPL-037`). Packs cannot express tints in
 /// `terrain_texture.json`, so these are documented clean-room choices (real
 /// biome-driven tinting needs bol-world biome data); the shader multiplies
 /// them into the sampled tile color via the existing per-vertex tint path.
 pub const GRASS_TINT_RGB: [u8; 3] = [124, 189, 107];
 
-/// Clean-room leaves biome tint (`IMPL-024`).
+/// Clean-room leaves biome tint (`IMPL-037`).
 pub const LEAVES_TINT_RGB: [u8; 3] = [96, 160, 84];
 
-/// Clean-room water biome tint (`IMPL-024`); matches the bol-mesh test water
+/// Clean-room water biome tint (`IMPL-037`); matches the bol-mesh test water
 /// color.
 pub const WATER_TINT_RGB: [u8; 3] = [44, 110, 200];
 
 /// Resolves a demo palette entry to its render descriptor.
 ///
-/// `IMPL-024`: grass blocks tint only their top face (see the per-face
+/// `IMPL-037`: grass blocks tint only their top face (see the per-face
 /// override below) while leaves and water tint every face.
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
@@ -176,7 +176,7 @@ pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
     } else {
         [tile_index_for_block(block_id); 6]
     };
-    // `IMPL-024` biome tints: only the grass TOP face carries the tint (the
+    // `IMPL-037` biome tints: only the grass TOP face carries the tint (the
     // side band and dirt tiles are pre-colored); leaves and water tint every
     // face through the block-level tint path.
     let (tint_rgb, tinted) = match block_id {
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn resolver_applies_biome_tints_per_face() {
-        // `IMPL-024`: the grass block's top face carries the clean-room green
+        // `IMPL-037`: the grass block's top face carries the clean-room green
         // tint while the pre-colored side band and dirt faces stay untinted;
         // leaves and water tint every face at block level.
         let grass = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_GRASS)));

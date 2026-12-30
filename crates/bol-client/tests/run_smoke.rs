@@ -119,6 +119,83 @@ fn client_binary_help_and_bad_args_need_no_window() {
     }
 }
 
+#[test]
+fn client_binary_capture_proves_visible_geometry_in_the_final_frame() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    // Small window keeps the readback cheap; --frames bounds the run;
+    // --capture reads the final frame back so the test can assert the demo
+    // scene is *visibly* rendered (frame center brighter than the cleared
+    // corner) rather than only that the loop spun N times.
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args([
+            "--frames",
+            "3",
+            "--width",
+            "96",
+            "--height",
+            "96",
+            "--capture",
+        ])
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bol-client --frames 3 --capture failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("frame time:"),
+        "expected fps/frame-time summary, got:\n{stdout}"
+    );
+    // "bol-client: captured frame {w}x{h}: center_brightness={c} corner_brightness={k}"
+    let capture_line = stdout
+        .lines()
+        .find(|line| line.contains("captured frame"))
+        .unwrap_or_else(|| panic!("missing capture diagnostic line:\n{stdout}"));
+    let numbers: Vec<u64> = capture_line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().expect("capture numbers are integers"))
+        .collect();
+    assert_eq!(numbers.len(), 4, "capture line: {capture_line}");
+    let [.., center, corner] = numbers[..] else {
+        unreachable!("already asserted four numbers");
+    };
+    // The current 3x1x3 world-placed demo scene fills the viewport at this
+    // framing, so both probes are lit rather than a black cleared corner;
+    // non-black samples still fail if rendering produces a blank frame.
+    assert!(
+        center > 0 && corner > 0,
+        "demo scene must be visible in the captured frame (center={center}, \
+         corner={corner}); all-black frames would fail this assertion:\n{stdout}"
+    );
+}
+
+#[test]
+fn client_binary_rejects_bad_window_flags_headlessly() {
+    for args in [
+        vec!["--width"],
+        vec!["--width", "0"],
+        vec!["--height", "abc"],
+        vec!["--capture", "--nope"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+            .args(&args)
+            .output()
+            .expect("bol-client binary must spawn");
+        assert!(
+            !output.status.success(),
+            "args {args:?} must be rejected (stdout={})",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
 struct TempPackDir {
     root: std::path::PathBuf,
 }
@@ -154,10 +231,28 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         eprintln!("no display server available in this environment; skipping");
         return;
     }
-    // A valid pack with an empty texture map loads and falls back all 11
-    // catalog tiles to clean-room procedural tiles.
+    // A valid pack with an empty texture map and a valid manifest.json loads,
+    // logs manifest metadata, and falls back all 11 catalog tiles to
+    // clean-room procedural tiles.
     let valid = TempPackDir::new("valid");
     valid.write("textures/terrain_texture.json", br#"{"texture_data":{}}"#);
+    valid.write(
+        "manifest.json",
+        br#"{
+            "format_version": 2,
+            "header": {
+                "name": "BOL Smoke Pack",
+                "description": "smoke fixture",
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "version": [1, 2, 3]
+            },
+            "modules": [{
+                "type": "resources",
+                "uuid": "22222222-2222-2222-2222-222222222222",
+                "version": [1, 2, 3]
+            }]
+        }"#,
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .args(["--pack-dir"])
         .arg(&valid.root)
@@ -174,6 +269,16 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
     assert!(
         stdout.contains("pack atlas from "),
         "expected pack atlas log in stdout, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("pack layer 1: dir") && stdout.contains("2 file(s)"),
+        "expected layer entry count to include manifest.json, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "bol-client: pack layer 1 manifest: \"BOL Smoke Pack\" version=1.2.3 (format_version=2, uuid=11111111-1111-1111-1111-111111111111, resources=true)"
+        ),
+        "expected parsed manifest metadata log, got:\n{stdout}"
     );
     assert!(
         stdout.contains("0 tile(s) from pack, 11 fallback tile(s)"),
@@ -198,6 +303,61 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
     assert!(
         stderr.contains("asset pack error:"),
         "expected clear asset pack error on stderr, got:\n{stderr}"
+    );
+
+    // A malformed manifest.json aborts at layer load time with a clear error.
+    let bad_manifest = TempPackDir::new("bad-manifest");
+    bad_manifest.write("textures/terrain_texture.json", br#"{"texture_data":{}}"#);
+    bad_manifest.write("manifest.json", b"{broken manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-dir"])
+        .arg(&bad_manifest.root)
+        .args(["--frames", "1"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !output.status.success(),
+        "malformed manifest must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("asset pack error:") && stderr.contains("JSON"),
+        "expected clear manifest parse error on stderr, got:\n{stderr}"
+    );
+
+    // A valid JSON manifest without a resources module is rejected too.
+    let data_only = TempPackDir::new("data-only-manifest");
+    data_only.write("textures/terrain_texture.json", br#"{"texture_data":{}}"#);
+    data_only.write(
+        "manifest.json",
+        br#"{
+            "format_version": 2,
+            "header": {
+                "name": "Data Only",
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "version": [1, 0, 0]
+            },
+            "modules": [{
+                "type": "data",
+                "uuid": "22222222-2222-2222-2222-222222222222",
+                "version": [1, 0, 0]
+            }]
+        }"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--pack-dir"])
+        .arg(&data_only.root)
+        .args(["--frames", "1"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !output.status.success(),
+        "non-resource manifest must fail the run"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("asset pack error:") && stderr.contains("resources"),
+        "expected clear non-resource manifest error on stderr, got:\n{stderr}"
     );
 
     // Repeatable --pack-dir: both layers are indexed in command-line priority
@@ -240,7 +400,25 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
     // --pack-file: in-memory STORE zip archive with terrain_texture.json.
     let archive_dir = TempPackDir::new("archive-file");
     let archive_path = archive_dir.root.join("pack.mcpack");
-    let zip_bytes = store_zip(&[("textures/terrain_texture.json", br#"{"texture_data":{}}"#)]);
+    let zip_bytes = store_zip(&[
+        ("textures/terrain_texture.json", br#"{"texture_data":{}}"#),
+        (
+            "manifest.json",
+            br#"{
+                "format_version": 2,
+                "header": {
+                    "name": "BOL Archive Pack",
+                    "uuid": "33333333-3333-3333-3333-333333333333",
+                    "version": [2, 0, 1]
+                },
+                "modules": [{
+                    "type": "resources",
+                    "uuid": "44444444-4444-4444-4444-444444444444",
+                    "version": [2, 0, 1]
+                }]
+            }"#,
+        ),
+    ]);
     std::fs::write(&archive_path, &zip_bytes).expect("write synthetic mcpack");
     let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .args(["--pack-file"])
@@ -256,8 +434,14 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         output.status
     );
     assert!(
-        stdout.contains("pack layer 1: archive"),
-        "expected archive layer log, got:\n{stdout}"
+        stdout.contains("pack layer 1: archive") && stdout.contains("2 file(s)"),
+        "expected archive layer log with manifest counted, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "bol-client: pack layer 1 manifest: \"BOL Archive Pack\" version=2.0.1 (format_version=2, uuid=33333333-3333-3333-3333-333333333333, resources=true)"
+        ),
+        "expected archive manifest log, got:\n{stdout}"
     );
     assert!(
         stdout.contains("0 tile(s) from pack, 11 fallback tile(s)"),

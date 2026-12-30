@@ -29,11 +29,16 @@ use crate::atlas::{
 };
 use crate::camera::{Camera, CameraUniform};
 use crate::device::request_device;
-use crate::mesh_upload::{GpuMesh, upload_mesh_buffer};
+use crate::mesh_upload::{
+    GpuMesh, TranslucentGpuMesh, upload_mesh_buffer, upload_translucent_mesh_buffer,
+};
 use crate::pipeline::{BlitPipeline, ChunkPipeline, MaterialPass, PipelineError};
 use crate::texture::{
     GpuTexture, TextureUploadError, create_color_target, create_depth_texture,
     upload_rgba8_mipmapped,
+};
+use crate::translucent::{
+    TranslucentSortError, sort_translucent_indices, validate_translucent_indices,
 };
 
 /// Clear color used behind rendered geometry (also the value the smoke tests
@@ -103,6 +108,10 @@ pub enum RendererError {
     BufferMap(String),
     /// The mapping callback's channel was dropped before it reported.
     MapChannelClosed,
+    /// A translucent mesh bucket had malformed indices (not complete
+    /// six-index quads or out-of-bounds vertex references) and was rejected
+    /// before upload/sorting.
+    InvalidTranslucentMesh(TranslucentSortError),
 }
 
 impl std::fmt::Display for RendererError {
@@ -129,6 +138,9 @@ impl std::fmt::Display for RendererError {
             Self::MapChannelClosed => {
                 write!(f, "readback mapping callback channel closed unexpectedly")
             }
+            Self::InvalidTranslucentMesh(e) => {
+                write!(f, "invalid translucent mesh: {e}")
+            }
         }
     }
 }
@@ -149,6 +161,17 @@ const fn pass_index(pass: MaterialPass) -> usize {
         MaterialPass::Cutout => 1,
         MaterialPass::Translucent => 2,
     }
+}
+
+/// Validates a translucent [`MeshBuffer`] before an upload mutates renderer
+/// state. Empty buffers follow the existing upload contract (skipped without
+/// error); non-empty buffers must contain complete six-index quads with
+/// in-bounds vertex references.
+fn validate_translucent_mesh_buffer(buffer: &MeshBuffer) -> Result<(), TranslucentSortError> {
+    if buffer.indices.is_empty() {
+        return Ok(());
+    }
+    validate_translucent_indices(buffer.vertices.len(), &buffer.indices)
 }
 
 /// Bytes per row for a `width`-pixel RGBA8 texture copy, padded up to
@@ -210,10 +233,43 @@ pub struct PlacedSubChunk {
     pub mesh: SubChunkMesh,
 }
 
+/// GPU geometry stored for one uploaded mesh bucket.
+enum PlacedGeometry {
+    /// Static opaque/cutout geometry, also used by the legacy
+    /// [`Renderer::upload_chunk_meshes`] opaque upload path.
+    Static(GpuMesh),
+    /// Translucent geometry with CPU source data so its GPU index buffer can
+    /// be re-sorted back-to-front each frame (`IMPL-026`).
+    Translucent(TranslucentGpuMesh),
+}
+
+impl PlacedGeometry {
+    fn vertex_buffer(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Static(gpu) => &gpu.vertex_buffer,
+            Self::Translucent(gpu) => &gpu.vertex_buffer,
+        }
+    }
+
+    fn index_buffer(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Static(gpu) => &gpu.index_buffer,
+            Self::Translucent(gpu) => &gpu.index_buffer,
+        }
+    }
+
+    fn index_count(&self) -> u32 {
+        match self {
+            Self::Static(gpu) => gpu.index_count,
+            Self::Translucent(gpu) => gpu.index_count,
+        }
+    }
+}
+
 /// One uploaded GPU bucket plus the world placement/culling data needed to
 /// draw it.
 struct PlacedMesh {
-    gpu: GpuMesh,
+    geometry: PlacedGeometry,
     origin: [f32; 3],
     /// Index of this mesh's `vec3<f32>` origin inside the renderer's shared
     /// instance-origin vertex buffer.
@@ -252,7 +308,8 @@ pub struct Renderer {
     /// translucent), drawn in [`MaterialPass::ALL`] order each frame after
     /// view-frustum culling against each mesh's `origin` AABB. Opaque and
     /// cutout meshes draw in upload order; translucent meshes are sorted
-    /// back-to-front by camera distance every frame.
+    /// back-to-front by camera distance every frame at bucket granularity and
+    /// per-quad within each bucket (`IMPL-026`).
     meshes: [Vec<PlacedMesh>; 3],
     /// Shared vertex buffer (slot 1, instance-step) holding one `vec3<f32>`
     /// world origin per uploaded mesh; `None` when no meshes are uploaded.
@@ -528,9 +585,9 @@ impl Renderer {
         self.translucent_draw_order.clear();
     }
 
-    /// Uploads one non-empty [`MeshBuffer`] into `pass`'s bucket at `origin`;
-    /// empty buffers are skipped and return `false`.
-    fn upload_pass_buffer(
+    /// Uploads one non-empty static [`MeshBuffer`] into `pass`'s bucket at
+    /// `origin`; empty buffers are skipped and return `false`.
+    fn upload_static_pass_buffer(
         &mut self,
         pass: MaterialPass,
         index: usize,
@@ -548,11 +605,35 @@ impl Renderer {
         let instance_slot = u32::try_from(origins.len()).unwrap_or(u32::MAX);
         origins.push(origin);
         self.meshes[pass_index(pass)].push(PlacedMesh {
-            gpu: gpu_mesh,
+            geometry: PlacedGeometry::Static(gpu_mesh),
             origin,
             instance_slot,
         });
         true
+    }
+
+    /// Uploads one non-empty translucent [`MeshBuffer`] into the translucent
+    /// bucket at `origin`, retaining CPU vertex/index copies for per-frame
+    /// back-to-front sorting. Empty buffers are skipped (`Ok(false)`).
+    fn upload_translucent_pass_buffer(
+        &mut self,
+        index: usize,
+        origin: [f32; 3],
+        buffer: &MeshBuffer,
+        origins: &mut Vec<[f32; 3]>,
+    ) -> Result<bool, TranslucentSortError> {
+        let label = format!("bol-render translucent chunk mesh {index}");
+        let Some(gpu_mesh) = upload_translucent_mesh_buffer(&self.device, &label, buffer)? else {
+            return Ok(false);
+        };
+        let instance_slot = u32::try_from(origins.len()).unwrap_or(u32::MAX);
+        origins.push(origin);
+        self.meshes[pass_index(MaterialPass::Translucent)].push(PlacedMesh {
+            geometry: PlacedGeometry::Translucent(gpu_mesh),
+            origin,
+            instance_slot,
+        });
+        Ok(true)
     }
 
     /// Uploads one subchunk's non-empty pass buckets at `origin`.
@@ -562,28 +643,23 @@ impl Renderer {
         origin: [f32; 3],
         subchunk: &SubChunkMesh,
         origins: &mut Vec<[f32; 3]>,
-    ) {
-        self.upload_pass_buffer(
+    ) -> Result<(), TranslucentSortError> {
+        self.upload_static_pass_buffer(
             MaterialPass::Opaque,
             index,
             origin,
             &subchunk.opaque,
             origins,
         );
-        self.upload_pass_buffer(
+        self.upload_static_pass_buffer(
             MaterialPass::Cutout,
             index,
             origin,
             &subchunk.cutout,
             origins,
         );
-        self.upload_pass_buffer(
-            MaterialPass::Translucent,
-            index,
-            origin,
-            &subchunk.translucent,
-            origins,
-        );
+        self.upload_translucent_pass_buffer(index, origin, &subchunk.translucent, origins)?;
+        Ok(())
     }
 
     /// Builds the shared instance-origin vertex buffer from the origins of all
@@ -685,7 +761,13 @@ impl Renderer {
         self.clear_meshes();
         let mut origins = Vec::new();
         for (index, buffer) in meshes.iter().enumerate() {
-            self.upload_pass_buffer(MaterialPass::Opaque, index, [0.0; 3], buffer, &mut origins);
+            self.upload_static_pass_buffer(
+                MaterialPass::Opaque,
+                index,
+                [0.0; 3],
+                buffer,
+                &mut origins,
+            );
         }
         self.finalize_mesh_upload(origins);
         self.mesh_count()
@@ -698,8 +780,16 @@ impl Renderer {
     /// Each non-empty bucket is drawn with its matching [`MaterialPass`]
     /// pipeline in [`MaterialPass::ALL`] order: opaque, then cutout
     /// (alpha-tested), then translucent (alpha-blended, no depth write), and
-    /// is view-frustum culled against its `[0, 16]^3` world AABB.
-    pub fn upload_subchunk_mesh(&mut self, mesh: &SubChunkMesh) -> usize {
+    /// is view-frustum culled against its `[0, 16]^3` world AABB. Translucent
+    /// quads are re-sorted back-to-front within the bucket each frame
+    /// (`IMPL-026`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidTranslucentMesh`] if the translucent
+    /// bucket contains non-six-index quads or out-of-bounds vertex indices;
+    /// the previously uploaded meshes remain bound in that case.
+    pub fn upload_subchunk_mesh(&mut self, mesh: &SubChunkMesh) -> Result<usize, RendererError> {
         self.upload_subchunk_mesh_at([0.0; 3], mesh)
     }
 
@@ -709,13 +799,28 @@ impl Renderer {
     ///
     /// Local subchunk coordinates `0..=16` are translated by `origin` in the
     /// vertex shader; the culling AABB is `[origin, origin + 16]` on every
-    /// axis. `origin` must be finite.
-    pub fn upload_subchunk_mesh_at(&mut self, origin: [f32; 3], mesh: &SubChunkMesh) -> usize {
+    /// axis. `origin` must be finite. Translucent quads are re-sorted
+    /// back-to-front within the bucket each frame (`IMPL-026`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidTranslucentMesh`] if the translucent
+    /// bucket contains non-six-index quads or out-of-bounds vertex indices;
+    /// validation happens before any renderer state changes, so on error the
+    /// previously uploaded meshes remain bound.
+    pub fn upload_subchunk_mesh_at(
+        &mut self,
+        origin: [f32; 3],
+        mesh: &SubChunkMesh,
+    ) -> Result<usize, RendererError> {
+        validate_translucent_mesh_buffer(&mesh.translucent)
+            .map_err(RendererError::InvalidTranslucentMesh)?;
         self.clear_meshes();
         let mut origins = Vec::new();
-        self.upload_subchunk_at(0, origin, mesh, &mut origins);
+        self.upload_subchunk_at(0, origin, mesh, &mut origins)
+            .map_err(RendererError::InvalidTranslucentMesh)?;
         self.finalize_mesh_upload(origins);
-        self.mesh_count()
+        Ok(self.mesh_count())
     }
 
     /// Replaces all uploaded chunk meshes with the non-empty bucket entries
@@ -725,15 +830,31 @@ impl Renderer {
     /// Pass order is always opaque -> cutout -> translucent across all
     /// uploaded subchunks, regardless of the order of `meshes`. Within the
     /// opaque and cutout passes meshes draw in upload order; translucent
-    /// meshes are sorted back-to-front by camera distance each frame.
-    pub fn upload_subchunk_meshes(&mut self, meshes: &[SubChunkMesh]) -> usize {
+    /// meshes are sorted back-to-front by camera distance each frame, both
+    /// across buckets and per six-index quad within each bucket (`IMPL-026`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidTranslucentMesh`] if any translucent
+    /// bucket contains non-six-index quads or out-of-bounds vertex indices;
+    /// all inputs are validated before upload so on error the previously
+    /// uploaded meshes remain bound.
+    pub fn upload_subchunk_meshes(
+        &mut self,
+        meshes: &[SubChunkMesh],
+    ) -> Result<usize, RendererError> {
+        for mesh in meshes {
+            validate_translucent_mesh_buffer(&mesh.translucent)
+                .map_err(RendererError::InvalidTranslucentMesh)?;
+        }
         self.clear_meshes();
         let mut origins = Vec::new();
         for (index, subchunk) in meshes.iter().enumerate() {
-            self.upload_subchunk_at(index, [0.0; 3], subchunk, &mut origins);
+            self.upload_subchunk_at(index, [0.0; 3], subchunk, &mut origins)
+                .map_err(RendererError::InvalidTranslucentMesh)?;
         }
         self.finalize_mesh_upload(origins);
-        self.mesh_count()
+        Ok(self.mesh_count())
     }
 
     /// Replaces all uploaded chunk meshes with a world-placed scene: every
@@ -744,15 +865,31 @@ impl Renderer {
     /// Pass order remains opaque -> cutout -> translucent across all entries.
     /// Within the opaque and cutout passes meshes render in `entries` order;
     /// translucent meshes are sorted back-to-front from the camera each frame
-    /// (see [`Renderer::translucent_draw_order`]).
-    pub fn upload_subchunk_meshes_placed(&mut self, entries: &[PlacedSubChunk]) -> usize {
+    /// (see [`Renderer::translucent_draw_order`]), and each translucent
+    /// bucket's quads are sorted back-to-front within the bucket (`IMPL-026`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::InvalidTranslucentMesh`] if any translucent
+    /// bucket contains non-six-index quads or out-of-bounds vertex indices;
+    /// all entries are validated before upload so on error the previously
+    /// uploaded meshes remain bound.
+    pub fn upload_subchunk_meshes_placed(
+        &mut self,
+        entries: &[PlacedSubChunk],
+    ) -> Result<usize, RendererError> {
+        for entry in entries {
+            validate_translucent_mesh_buffer(&entry.mesh.translucent)
+                .map_err(RendererError::InvalidTranslucentMesh)?;
+        }
         self.clear_meshes();
         let mut origins = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
-            self.upload_subchunk_at(index, entry.origin, &entry.mesh, &mut origins);
+            self.upload_subchunk_at(index, entry.origin, &entry.mesh, &mut origins)
+                .map_err(RendererError::InvalidTranslucentMesh)?;
         }
         self.finalize_mesh_upload(origins);
-        self.mesh_count()
+        Ok(self.mesh_count())
     }
 
     /// Handles a surface size change: reconfigures the surface, recreates the
@@ -796,7 +933,8 @@ impl Renderer {
     /// # Errors
     ///
     /// Returns [`RendererError`] if surface acquisition, readback mapping, or
-    /// device polling fails.
+    /// device polling fails, or if stored translucent geometry cannot be
+    /// sorted (prevented by upload-time validation).
     pub fn render_and_capture(&mut self) -> Result<CapturedFrame, RendererError> {
         self.render_impl(true)?
             .ok_or(RendererError::MapChannelClosed)
@@ -836,9 +974,11 @@ impl Renderer {
             Frustum::from_view_proj(self.camera.view_projection_matrix().to_cols_array_2d());
 
         // Translucent buckets must blend back-to-front. Every uploaded bucket
-        // is a full `16^3` subchunk AABB, so order by squared camera distance
-        // to its world-space center, farthest first, with the upload index as
-        // a deterministic tie-break.
+        // is a full `16^3` subchunk AABB, so order buckets by squared camera
+        // distance to their world-space center, farthest first, with the
+        // upload index as a deterministic tie-break. Inside each bucket,
+        // overlapping quads are then sorted back-to-front by centroid distance
+        // and written to that mesh's dynamic index buffer (`IMPL-026`).
         let translucent_bucket = &self.meshes[pass_index(MaterialPass::Translucent)];
         let mut translucent_order: Vec<usize> = (0..translucent_bucket.len()).collect();
         let camera_position = self.camera.position;
@@ -907,17 +1047,35 @@ impl Renderer {
                     let Some(instance_buffer) = self.instance_buffer.as_ref() else {
                         continue;
                     };
+                    let geometry = &placed.geometry;
+                    if let PlacedGeometry::Translucent(gpu) = geometry {
+                        let sorted = sort_translucent_indices(
+                            &gpu.vertices,
+                            &gpu.indices,
+                            placed.origin,
+                            camera_position,
+                        )
+                        .map_err(RendererError::InvalidTranslucentMesh)?;
+                        // `Queue::write_buffer` copies into wgpu's staging belt
+                        // and is guaranteed to execute before this frame's
+                        // command buffer submission below.
+                        self.queue.write_buffer(
+                            &gpu.index_buffer,
+                            0,
+                            bytemuck::cast_slice(&sorted),
+                        );
+                    }
                     // Bind just this mesh's 12-byte origin slice as slot 1 so
                     // instance 0 carries its world translation without relying
                     // on a nonzero `first_instance`.
                     let start = u64::from(placed.instance_slot) * 12;
-                    pass.set_vertex_buffer(0, placed.gpu.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(0, geometry.vertex_buffer().slice(..));
                     pass.set_vertex_buffer(1, instance_buffer.slice(start..start + 12));
                     pass.set_index_buffer(
-                        placed.gpu.index_buffer.slice(..),
+                        geometry.index_buffer().slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
-                    pass.draw_indexed(0..placed.gpu.index_count, 0, 0..1);
+                    pass.draw_indexed(0..geometry.index_count(), 0, 0..1);
                     drawn_meshes += 1;
                     if translucent {
                         drawn_translucent.push(bucket_index);

@@ -23,7 +23,7 @@ pub enum ChunkKeyTag {
     PendingTicks = 0x33,
     /// `0x35` — Biome state cache.
     BiomeState = 0x35,
-    /// `0x36` — Chunk finalization state (`i32 LE`).
+    /// `0x36` — Chunk finalization state (one byte: `0`/`1`/`2`).
     FinalizedState = 0x36,
     /// `0x3A` — Random ticks.
     RandomTicks = 0x3A,
