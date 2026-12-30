@@ -148,7 +148,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
     while failure.is_none() {
         let now_ms = started.elapsed().as_millis() as u64;
         raknet.tick(now_ms, &mut out);
-        let events: Vec<SessionEvent> = out.drain(..).collect();
+        let events = std::mem::take(&mut out);
         for event in events {
             match event {
                 SessionEvent::SendDatagram(datagram) => {
@@ -255,7 +255,8 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectSummary, String> {
     // Best-effort clean disconnect so a live server logs a graceful exit.
     let now_ms = started.elapsed().as_millis() as u64;
     raknet.disconnect(now_ms, &mut out);
-    for event in out.drain(..) {
+    let events = std::mem::take(&mut out);
+    for event in events {
         if let SessionEvent::SendDatagram(datagram) = event {
             let _ = socket.send_to(&datagram, target);
         }
