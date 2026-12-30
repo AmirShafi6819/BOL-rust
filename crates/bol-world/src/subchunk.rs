@@ -40,6 +40,12 @@ pub enum SubChunkError {
     },
     /// `Data3D` payload shorter than the 512-byte heightmap.
     TruncatedHeightmap,
+    /// SubChunk version `9` payload omitted its embedded signed section Y.
+    MissingSubchunkY,
+    /// SubChunk version `8` payload carried an embedded section Y that v8 cannot encode.
+    UnexpectedSubchunkY(i8),
+    /// Extra bytes followed the last SubChunk layer.
+    TrailingBytes(usize),
 }
 
 impl From<CodecError> for SubChunkError {
@@ -65,6 +71,16 @@ impl fmt::Display for SubChunkError {
                 write!(f, "palette index {index} out of bounds (len {palette_len})")
             }
             Self::TruncatedHeightmap => f.write_str("Data3D payload shorter than 512 bytes"),
+            Self::MissingSubchunkY => {
+                f.write_str("subchunk version 9 payload requires an embedded section Y")
+            }
+            Self::UnexpectedSubchunkY(y) => {
+                write!(
+                    f,
+                    "subchunk version 8 payload cannot carry embedded section Y {y}"
+                )
+            }
+            Self::TrailingBytes(left) => write!(f, "{left} trailing byte(s) after subchunk layers"),
         }
     }
 }
@@ -91,6 +107,14 @@ pub struct PalettedStorage {
     pub palette: Vec<PaletteEntry>,
     /// Linear YZX indices into `palette` (`4096` entries).
     pub indices: Vec<u16>,
+}
+
+fn palette_limit(bpb: u8) -> usize {
+    if bpb == 16 {
+        SUBCHUNK_VOLUME
+    } else {
+        (1usize << bpb).min(SUBCHUNK_VOLUME)
+    }
 }
 
 impl PalettedStorage {
@@ -127,7 +151,7 @@ impl PalettedStorage {
             1usize
         } else if is_runtime {
             let raw = r.read_var_i32()?;
-            if raw <= 0 || raw as usize > SUBCHUNK_VOLUME {
+            if raw <= 0 || raw as usize > palette_limit(bpb) {
                 return Err(SubChunkError::InvalidPaletteIndex {
                     index: raw.max(0) as u32,
                     palette_len: 0,
@@ -136,7 +160,7 @@ impl PalettedStorage {
             raw as usize
         } else {
             let raw = r.read_i32_le()?;
-            if raw <= 0 || raw as usize > SUBCHUNK_VOLUME {
+            if raw <= 0 || raw as usize > palette_limit(bpb) {
                 return Err(SubChunkError::InvalidPaletteIndex {
                     index: raw.max(0) as u32,
                     palette_len: 0,
@@ -194,10 +218,10 @@ impl PalettedStorage {
                     palette_len: 1,
                 });
             }
-        } else if self.palette.is_empty() || self.palette.len() > SUBCHUNK_VOLUME {
+        } else if self.palette.is_empty() || self.palette.len() > palette_limit(bpb) {
             return Err(SubChunkError::InvalidPaletteIndex {
                 index: self.palette.len() as u32,
-                palette_len: SUBCHUNK_VOLUME,
+                palette_len: palette_limit(bpb),
             });
         }
         for entry in &self.palette {
@@ -298,6 +322,9 @@ impl SubChunk {
         for _ in 0..layer_count {
             layers.push(PalettedStorage::decode(&mut r)?);
         }
+        if !r.rest().is_empty() {
+            return Err(SubChunkError::TrailingBytes(r.rest().len()));
+        }
         Ok(Self {
             version,
             subchunk_y,
@@ -315,8 +342,12 @@ impl SubChunk {
         let mut w = ByteWriter::new();
         w.write_u8(self.version);
         w.write_u8(layer_count);
-        if self.version == 9 {
-            w.write_i8(self.subchunk_y.unwrap_or(0));
+        match (self.version, self.subchunk_y) {
+            (9, Some(y)) => w.write_i8(y),
+            (9, None) => return Err(SubChunkError::MissingSubchunkY),
+            (8, Some(y)) => return Err(SubChunkError::UnexpectedSubchunkY(y)),
+            (8, None) => {}
+            _ => return Err(SubChunkError::UnsupportedVersion(self.version)),
         }
         for layer in &self.layers {
             layer.encode(&mut w)?;
