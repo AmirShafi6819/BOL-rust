@@ -20,10 +20,16 @@ bol-mesh = { path = "../bol-mesh" }
 bol-world = { path = "../bol-world" }
 # Optional user-supplied resource-pack terrain atlas (PNG decode + pack loader).
 bol-assets = { path = "../bol-assets" }
+# Live offline server connection driver (M1-004; ADR-0009).
+bol-session = { path = "../bol-session" }
 # Vector math for camera-relative movement (same version as bol-render).
 glam = "0.30"
 # ApplicationHandler event loop with raw mouse motion and keyboard events.
 winit = "0.30"
+
+[dev-dependencies]
+# Enables `bol_session::testing` fake loopback server for the live client smoke tests.
+bol-session = { path = "../bol-session", features = ["test-support"] }
 
 [lints]
 workspace = true

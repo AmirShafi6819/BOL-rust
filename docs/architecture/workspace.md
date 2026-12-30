@@ -8,7 +8,7 @@ below reflects the current registry (`tools/layers.json`); `IMPL-012`
 registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 `bol-render` (`L4`) -> `bol-assets` (`L0`); `IMPL-014` added `bol-client`
 (`L5`, allowed deps `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`,
-`bol-core`); `IMPL-017` added external `flate2` (pure-Rust `rust_backend`, already in the lockfile via `bol-protocol`) to `bol-assets` for bounded PNG inflate with no layer change. `M1-002` / ADR-0008 allows `bol-protocol` packet codecs (full `StartGame` NBT) to reuse `bol-nbt`, promoting `bol-protocol` to L2 (`bol-codec`, `bol-nbt`) and `bol-session` to L3. `M1-003` adds `sha2 = 0.11` (already in the lockfile) to `bol-session` for resource-pack integrity verification; no layer change.
+`bol-core`); `IMPL-017` added external `flate2` (pure-Rust `rust_backend`, already in the lockfile via `bol-protocol`) to `bol-assets` for bounded PNG inflate with no layer change. `M1-002` / ADR-0008 allows `bol-protocol` packet codecs (full `StartGame` NBT) to reuse `bol-nbt`, promoting `bol-protocol` to L2 (`bol-codec`, `bol-nbt`) and `bol-session` to L3. `M1-003` adds `sha2 = 0.11` (already in the lockfile) to `bol-session` for resource-pack integrity verification; no layer change. `M1-004` / ADR-0009 adds `bol-session` to `bol-client`'s allowed workspace dependencies (client remains L5; session remains L3) so the client can drive the headless session on a background worker thread; a `test-support` feature on `bol-session` exposes only the loopback fake server to client integration tests.
 
 | Layer | Crate | Allowed workspace dependencies |
 | :--- | :--- | :--- |
@@ -23,7 +23,7 @@ registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 | 3 | `bol-mesh` | `bol-world` |
 | 3 | `bol-cli` | `bol-core`, `bol-raknet` |
 | 4 | `bol-render` | `bol-core`, `bol-mesh`, `bol-assets` |
-| 5 | `bol-client` | `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core` |
+| 5 | `bol-client` | `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core`, `bol-session` |
 
 Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
 (future platform layers). `bol-client` is the application layer above
@@ -40,8 +40,9 @@ Planned crates not yet in the registry: `bol-game`, `bol-audio`, `bol-ui`
   `winit 0.30`), isolated so changes in protocol/world/physics never recompile
   `wgpu`/`winit`.
 - **Layer 5 (`bol-client`):** depends on `bol-render`, `bol-mesh`,
-  `bol-world` (plus future game/session/networking state) to host the
-  persistent main-thread winit run loop.
+  `bol-world`, `bol-assets`, and (since ADR-0009) `bol-session` to host the
+  persistent main-thread winit run loop while networking runs on a background
+  worker (plus future game state).
 
 ## Low-RAM Build Strategy
 

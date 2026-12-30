@@ -25,4 +25,5 @@
 pub mod app;
 pub mod camera_controller;
 pub mod demo_scene;
+pub mod server_connection;
 pub mod streaming;

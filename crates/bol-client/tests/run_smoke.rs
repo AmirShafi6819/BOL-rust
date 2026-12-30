@@ -72,6 +72,7 @@ fn client_binary_help_and_bad_args_need_no_window() {
     assert!(help.status.success());
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     assert!(help_stdout.contains("usage: bol-client [--frames N]"));
+    assert!(help_stdout.contains("--server ADDR"));
 
     let bad = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .arg("--frames")
@@ -105,6 +106,34 @@ fn client_binary_help_and_bad_args_need_no_window() {
         file_stderr.contains("--pack-file requires an archive path"),
         "expected --pack-file usage error, got:\n{file_stderr}"
     );
+    let bad_server = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--server", "localhost"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !bad_server.status.success(),
+        "server without port must fail"
+    );
+    let bad_server_stderr = String::from_utf8_lossy(&bad_server.stderr);
+    assert!(
+        bad_server_stderr.contains("expected host:port"),
+        "expected --server usage error, got:\n{bad_server_stderr}"
+    );
+
+    let orphan_username = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--username", "Alice"])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !orphan_username.status.success(),
+        "--username without --server must fail"
+    );
+    let orphan_stderr = String::from_utf8_lossy(&orphan_username.stderr);
+    assert!(
+        orphan_stderr.contains("--username requires --server"),
+        "expected --username usage error, got:\n{orphan_stderr}"
+    );
+
     for flag in ["--pack-dir", "--pack-file"] {
         let empty = Command::new(env!("CARGO_BIN_EXE_bol-client"))
             .args([flag, ""])
