@@ -1,9 +1,9 @@
-# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-005`, `M1-007` merged; `M1-006` blocked on BDS / live sign-in)
+# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-005`, `M1-007` merged; `M1-008` ready; `M1-006` blocked on BDS / live sign-in)
 
 **Date:** 2026-12-31
-**Main verified at:** `44f79bc` (`Merge pull request #64`, M1-005 Microsoft/Xbox Live device-code authentication)
+**Main verified at:** `c24230a` (docs sync for M1-005; 11-stage `tools/verify.sh` passed 73s)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `docs/m1-005-integrated` (status sync only; next work awaits live Microsoft sign-in and official BDS).
+**Active branch:** `feat/raknet-security-cookie` (RakNet security-cookie handshake + negative client GUID; ready for verify/merge).
 
 ## 1. What is done and verified
 
@@ -66,11 +66,20 @@
 - **Docs:** `EV-054`; parity SYS-02/03/04/08/17; task-registry `M1-005`; README; roadmap; workspace architecture; `UNK-010` partial update.
 - **Limitations / pending:** live sign-in with the user's legitimate Microsoft account requires user interaction; online `clientData` full skin/device field parity unverified/unimplemented; strict online server `DeviceOS` policy unverified; OAuth revocation endpoint not implemented; official BDS online-mode acceptance remains `M1-006`.
 
+### M1-008: RakNet security-cookie handshake + negative client GUID (ready for integration)
+- **Branch:** `feat/raknet-security-cookie` off `main@c24230a`.
+- **Trigger:** live third-party server `play.rlmc.ir:19132` (MOTD `1.26.70` / protocol `2259`) negotiates RakNet with `use_security=1`. Vanilla-modern/go-raknet servers send a per-connection cookie in `OpenConnectionReply1` and require it echoed with a 5-byte security prefix in `OpenConnectionRequest2`; go-raknet also rejects `ClientGUID >= 0` in OCR2 (blocking the IP briefly on error).
+- **`bol-raknet`:** `OfflinePacket::OpenConnectionReply1` carries `cookie: Option<u32>` (encoded only when `use_security`), `OpenConnectionRequest2` carries `cookie: Option<u32>` (4-byte BE cookie + reserved 0 byte before server address), and `OfflinePacket::decode_ocr2(bytes, server_has_security)` decodes the security prefix; `ClientSession` stores the Reply1 cookie and echoes it in Request2 instead of closing with `unsupported RakNet security flag`. Tests: `secure_reply1_and_ocr2_roundtrip_with_cookie` (32-byte secure Reply1, 39-byte IPv4 OCR2) and `security_cookie_reply1_is_echoed_in_ocr2` (`bol-raknet` 14 lib).
+- **`bol-session`:** `random_client_guid()` always returns a negative `i64`; test `generated_client_guid_is_always_negative`; `FakeServer` Reply1 updated (`bol-session` 5 unit + 4 integration).
+- **Live probe:** reaches `NetworkSettings` -> encrypted login `LoginSuccess` -> `ResourcePacksInfo` (7 required encrypted packs) on `play.rlmc.ir:19132`. After `SendPacks` the server sends all 7 `ResourcePackDataInfo` in one batch but never answers `ResourcePackChunkRequest`; reference gophertunnel master probe (protocol 2259) reproduces the identical stall (`EV-056`/`UNK-013`), so it is not caused by this change. Skipping packs yields `ResourcePackStack` then `Disconnect` reason 41 `Connection to auth1 failed: Packet processing error (Error ID: 69e9-35a7-e8a8)`. Server was temporarily unreachable (UDP ping timeout over `arman-vpn`) at end of session.
+- **Docs/evidence:** `EV-055` (security-cookie/negative-GUID wire + go-raknet source + live probe), `EV-056`/`UNK-013` (third-party pack stall), task-registry `M1-008`, parity SYS-01, README, roadmap, PROGRESS.
+- **Limitations:** server-side pack stall and `auth1` disconnect unresolved; encrypted pack decryption still unimplemented; official BDS `M1-006` still blocked.
+
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
-| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-006` blocked on BDS |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` ready for integration (security cookie + negative GUID); `M1-006` blocked on BDS |
 | M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
@@ -85,6 +94,7 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 
 - **M1-006 official BDS live acceptance (`BLOCKED`)**: host has no legitimate `bedrock_server` (`1.21.51`/`1.21.50`) and no server endpoint was provided. Requires user-supplied BDS binary or address/port. Do not fabricate live-server verification.
 - **M1-005 Microsoft sign-in live verification**: deterministic fake-transport coverage is complete; live sign-in requires user interaction with their legitimate Microsoft account. `DeviceOS`/platform-profile policy on strict online servers and revocation endpoint remain unverified (`UNK-010`).
+- **Third-party protocol-2259 server (`play.rlmc.ir:19132`) pack stall (`UNK-013`)**: both our client and reference gophertunnel stall after 7 encrypted pack DataInfos; skipping packs triggers server echo `Connection to auth1 failed: Packet processing error`; server was temporarily unreachable via UDP at end of session. Not an official BDS.
 - **Visual checks**: real-window rendering tests run on the host's `radeonsi` GL; checks needing human visual judgment or a real Bedrock client remain user-side.
 - **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (no open PR); treat as unreviewed and do not merge blindly.
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
@@ -92,9 +102,10 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 
 ## 4. Exact next task
 
-1. Ask the user to complete live Microsoft device-code sign-in with their legitimate account (`bol-client --online --server ...`), recording the online-mode acceptance result.
-2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence (both offline and online mode).
-3. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
+1. Run full 11-stage `tools/verify.sh` on `feat/raknet-security-cookie`, commit/push/PR #?, merge when green, then docs sync (`M1-008` -> `INTEGRATED`).
+2. Ask the user to complete live Microsoft device-code sign-in with their legitimate account (`bol-client --online --server ...`), recording the online-mode acceptance result; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate `UNK-013` (pack-chunk stall/auth1 disconnect) without bypassing auth.
+3. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence (both offline and online mode).
+4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
 
 ## 5. Useful context
 

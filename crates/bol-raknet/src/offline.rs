@@ -100,8 +100,10 @@ pub enum OfflinePacket {
     OpenConnectionReply1 {
         /// Server GUID (BE).
         server_guid: u64,
-        /// Security flag (`false` for Bedrock).
+        /// Security flag; when true the server expects a cookie in `0x07`.
         use_security: bool,
+        /// Per-connection RakNet security cookie (present on the wire only when `use_security`).
+        cookie: Option<u32>,
         /// Accepted MTU size (BE).
         mtu: u16,
     },
@@ -113,6 +115,8 @@ pub enum OfflinePacket {
         mtu: u16,
         /// Client GUID (BE).
         client_guid: u64,
+        /// Echoed RakNet security cookie (present on the wire only when the server enabled security).
+        cookie: Option<u32>,
     },
     /// `0x08` Open Connection Reply 2 (S->C).
     OpenConnectionReply2 {
@@ -180,21 +184,32 @@ impl OfflinePacket {
             Self::OpenConnectionReply1 {
                 server_guid,
                 use_security,
+                cookie,
                 mtu,
             } => {
                 w.write_u8(0x06);
                 w.write_bytes(&RAKNET_MAGIC);
                 w.write_u64_be(*server_guid);
                 w.write_bool(*use_security);
+                if *use_security {
+                    w.write_u32_be(cookie.unwrap_or(0));
+                }
                 w.write_u16_be(*mtu);
             }
             Self::OpenConnectionRequest2 {
                 server_address,
                 mtu,
                 client_guid,
+                cookie,
             } => {
                 w.write_u8(0x07);
                 w.write_bytes(&RAKNET_MAGIC);
+                if let Some(cookie) = cookie {
+                    w.write_u32_be(*cookie);
+                    // RakNet security prefix is 5 bytes: uint32 cookie plus a
+                    // reserved zero byte (go-raknet `cookieOffset += 5`).
+                    w.write_u8(0);
+                }
                 server_address.encode(&mut w);
                 w.write_u16_be(*mtu);
                 w.write_u64_be(*client_guid);
@@ -226,7 +241,16 @@ impl OfflinePacket {
     }
 
     /// Decodes an offline RakNet packet, validating the 16-byte magic sequence.
+    ///
+    /// `OpenConnectionRequest2` is decoded without a cookie; server-side callers
+    /// that issued a security cookie must use [`Self::decode_ocr2`] instead.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_ocr2(bytes, false)
+    }
+
+    /// Decodes an offline RakNet packet, interpreting a `0x07` payload as
+    /// carrying a security cookie when `server_has_security` is true.
+    pub fn decode_ocr2(bytes: &[u8], server_has_security: bool) -> Result<Self> {
         let mut r = ByteReader::new(bytes);
         let id = r.read_u8()?;
         match id {
@@ -263,15 +287,29 @@ impl OfflinePacket {
                 read_magic(&mut r)?;
                 let server_guid = r.read_u64_be()?;
                 let use_security = r.read_bool()?;
+                let cookie = if use_security {
+                    Some(r.read_u32_be()?)
+                } else {
+                    None
+                };
                 let mtu = r.read_u16_be()?;
                 Ok(Self::OpenConnectionReply1 {
                     server_guid,
                     use_security,
+                    cookie,
                     mtu,
                 })
             }
             0x07 => {
                 read_magic(&mut r)?;
+                let cookie = if server_has_security {
+                    let cookie = r.read_u32_be()?;
+                    // Reserved security byte (always 0 in reference clients).
+                    let _reserved = r.read_u8()?;
+                    Some(cookie)
+                } else {
+                    None
+                };
                 let server_address = SystemAddress::decode(&mut r)?;
                 let mtu = r.read_u16_be()?;
                 let client_guid = r.read_u64_be()?;
@@ -279,6 +317,7 @@ impl OfflinePacket {
                     server_address,
                     mtu,
                     client_guid,
+                    cookie,
                 })
             }
             0x08 => {
@@ -346,12 +385,14 @@ mod tests {
             OfflinePacket::OpenConnectionReply1 {
                 server_guid: 99,
                 use_security: false,
+                cookie: None,
                 mtu: 1400,
             },
             OfflinePacket::OpenConnectionRequest2 {
                 server_address: SystemAddress("127.0.0.1:19132".parse().unwrap()),
                 mtu: 1400,
                 client_guid: 5678,
+                cookie: None,
             },
             OfflinePacket::OpenConnectionReply2 {
                 server_guid: 99,
@@ -376,5 +417,40 @@ mod tests {
         .encode();
         bad[3] ^= 0xFF;
         assert_eq!(OfflinePacket::decode(&bad), Err(RakNetError::InvalidMagic));
+    }
+
+    #[test]
+    fn secure_reply1_and_ocr2_roundtrip_with_cookie() {
+        // Real server reply shape: magic + guid + use_security(+bool) + cookie + mtu.
+        let mut reply = vec![0x06];
+        reply.extend_from_slice(&RAKNET_MAGIC);
+        reply.extend_from_slice(&99u64.to_be_bytes());
+        reply.push(1);
+        reply.extend_from_slice(&0x8EAD_DE1Au32.to_be_bytes());
+        reply.extend_from_slice(&1228u16.to_be_bytes());
+        assert_eq!(reply.len(), 32);
+        let decoded = OfflinePacket::decode(&reply).unwrap();
+        assert_eq!(
+            decoded,
+            OfflinePacket::OpenConnectionReply1 {
+                server_guid: 99,
+                use_security: true,
+                cookie: Some(0x8EAD_DE1A),
+                mtu: 1228,
+            }
+        );
+
+        let ocr2 = OfflinePacket::OpenConnectionRequest2 {
+            server_address: SystemAddress("127.0.0.1:19132".parse().unwrap()),
+            mtu: 1228,
+            client_guid: 5678,
+            cookie: Some(0x8EAD_DE1A),
+        };
+        let bytes = ocr2.encode();
+        // id(1) + magic(16) + cookie(4) + reserved(1) + addr(1+4+2) + mtu(2) + guid(8)
+        assert_eq!(bytes.len(), 39);
+        assert_eq!(bytes[17..21], 0x8EAD_DE1Au32.to_be_bytes());
+        assert_eq!(bytes[21], 0);
+        assert_eq!(OfflinePacket::decode_ocr2(&bytes, true).unwrap(), ocr2);
     }
 }
