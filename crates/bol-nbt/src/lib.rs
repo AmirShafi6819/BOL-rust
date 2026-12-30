@@ -35,6 +35,9 @@ pub enum NbtError {
     Codec(CodecError),
     /// Unknown NBT tag type byte.
     UnknownTag(u8),
+    /// Two tags in a single compound use the same field name. Field names
+    /// are omitted from errors because they can contain arbitrary user data.
+    DuplicateCompoundKey,
     /// Unexpected root tag (must be `Compound = 10`).
     ExpectedCompoundRoot(u8),
     /// Nested compounds/lists exceeded configured max depth.
@@ -79,6 +82,7 @@ impl fmt::Display for NbtError {
         match self {
             Self::Codec(e) => write!(f, "codec error: {e}"),
             Self::UnknownTag(t) => write!(f, "unknown NBT tag id {t}"),
+            Self::DuplicateCompoundKey => f.write_str("duplicate NBT compound field name"),
             Self::ExpectedCompoundRoot(t) => write!(f, "expected root Compound (10), got {t}"),
             Self::MaxDepthExceeded(d) => write!(f, "NBT nesting exceeded limit {d}"),
             Self::InvalidLength(l) => write!(f, "invalid NBT length {l}"),
@@ -285,7 +289,9 @@ pub fn write_disk_compound(
 }
 
 /// Decodes a named root NBT tag from `r`, enforcing `max_depth`, array limits,
-/// and the global [`DEFAULT_MAX_NODES`] budget.
+/// and the global [`DEFAULT_MAX_NODES`] budget. Duplicate names within a
+/// compound are rejected before reading the second value. Separate compounds
+/// may use the same field names.
 pub fn read_named_root(
     r: &mut ByteReader<'_>,
     enc: NbtEncoding,
@@ -470,6 +476,15 @@ fn read_tag_payload(
             }
             let elem_id = r.read_u8()?;
             let len = read_len(r, enc)?;
+            // TAG_End is a valid element type only for an empty list.
+            if elem_id > 12 || (elem_id == 0 && len != 0) {
+                return Err(NbtError::UnknownTag(elem_id));
+            }
+            // Even scalar items cost one node each. Reject impossible counts
+            // before allocating a vector or reading the first payload.
+            if len > *nodes_left {
+                return Err(NbtError::TooManyNodes(DEFAULT_MAX_NODES));
+            }
             let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 items.push(read_tag_payload(
@@ -494,9 +509,12 @@ fn read_tag_payload(
                     break;
                 }
                 let key = read_string(r, enc)?;
+                let std::collections::btree_map::Entry::Vacant(field) = map.entry(key) else {
+                    return Err(NbtError::DuplicateCompoundKey);
+                };
                 let val =
                     read_tag_payload(r, child_id, enc, max_depth, depth_left - 1, nodes_left)?;
-                map.insert(key, val);
+                field.insert(val);
             }
             Ok(Tag::Compound(map))
         }

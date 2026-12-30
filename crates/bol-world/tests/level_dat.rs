@@ -267,6 +267,26 @@ fn level_dat_rejects_malformed_headers_and_payloads() {
 }
 
 #[test]
+fn duplicate_fields_fail_without_modifying_the_file() {
+    let dir = temp_dir("duplicate-fields");
+    let path = dir.join(LEVEL_DAT_FILE_NAME);
+    // Format 10, 14-byte payload, two Byte tags with the same name.
+    let bytes = [
+        10, 0, 0, 0, 14, 0, 0, 0, 10, 0, 0, 1, 1, 0, b'x', 1, 1, 1, 0, b'x', 2, 0,
+    ];
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        LevelDat::read_from_file(&path),
+        Err(LevelDatFileError::Codec(LevelDatError::Nbt(
+            NbtError::DuplicateCompoundKey
+        )))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn level_dat_encode_cap_and_atomic_write_preserves_existing_file() {
     let dir = temp_dir("atomic");
     let path = dir.join(LEVEL_DAT_FILE_NAME);

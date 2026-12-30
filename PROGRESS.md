@@ -1,5 +1,11 @@
 # BOL-rust Progress Log
 
+## NBT reader integrity — follow-up to fc1c8e6
+
+- [VERIFIED] `crates/bol-nbt/src/lib.rs::read_tag_payload` at `fc1c8e6` overwrote repeated field names and skipped the element type check for empty lists. Implemented duplicate rejection, element-type checks and early rejection of lists exceeding the remaining node budget.
+- Added `crates/bol-nbt/tests/reader_integrity.rs` and the on-disk `duplicate_fields_fail_without_modifying_the_file` test. Coverage includes adjacent roots, nested fields, all 256 element type bytes, both encodings and a remaining-node boundary.
+- [VERIFIED] `bash tools/verify.sh` passed 11 stages in 137s (local `/tmp/opencode/bol-reader-integrity.log`): 210 workspace and 53 storage-feature tests, 0 failed or ignored, both Clippy and development builds, guards, formatting, and five GL frames. Synthetic data only. No remaining local blocker. Next: direct push and CI verification.
+
 ## 2026-12-29 — Takeover Audit Complete
 
 - Read-only takeover audit completed and delivered to project owner (Git state, architecture, crate-by-crate status, CI/test results, open risks, doc/code discrepancies, recommended next task, migration plan).
