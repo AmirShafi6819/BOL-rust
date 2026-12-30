@@ -528,6 +528,13 @@ impl ApplicationHandler for ClientApp {
                             source.path().display(),
                             layer.entry_count()
                         );
+                        if let Some(manifest) = layer.manifest() {
+                            println!(
+                                "bol-client: pack layer {} manifest: {}",
+                                index + 1,
+                                format_layer_manifest(manifest)
+                            );
+                        }
                         layers.push(layer);
                     }
                     Err(error) => {
@@ -645,6 +652,21 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Formats parsed `manifest.json` metadata for the per-layer client log.
+fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
+    let header = &manifest.header;
+    format!(
+        "\"{}\" version={}.{}.{} (format_version={}, uuid={}, resources={})",
+        header.name,
+        header.version[0],
+        header.version[1],
+        header.version[2],
+        manifest.format_version,
+        header.uuid,
+        manifest.is_resource_pack(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +726,30 @@ mod tests {
         assert!(AppConfig::parse_args(["--pack-dir", ""]).is_err());
         assert!(AppConfig::parse_args(["--pack-file"]).is_err());
         assert!(AppConfig::parse_args(["--pack-file", ""]).is_err());
+    }
+
+    #[test]
+    fn formats_manifest_metadata_for_layer_log() {
+        let manifest = bol_assets::PackManifest::parse_json(
+            r#"{
+                "format_version": 2,
+                "header": {
+                    "name": "BOL Log Test",
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "version": [1, 2, 3]
+                },
+                "modules": [{
+                    "type": "resources",
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                    "version": [1, 2, 3]
+                }]
+            }"#,
+        )
+        .expect("valid resource manifest");
+        assert_eq!(
+            format_layer_manifest(&manifest),
+            "\"BOL Log Test\" version=1.2.3 (format_version=2, uuid=11111111-1111-1111-1111-111111111111, resources=true)"
+        );
     }
 
     #[test]
