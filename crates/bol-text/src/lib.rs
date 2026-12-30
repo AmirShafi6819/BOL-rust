@@ -1,10 +1,18 @@
 //! Bedrock Edition rich-text formatting (`§0`–`§f`, Bedrock-exclusive material
-//! colors `§g`–`§v`, styles `§k`/`§l`/`§o`/`§r`) and `.lang` localization loader.
+//! colors `§g`–`§v`, styles `§k`/`§l`/`§o`/`§r`), `.lang` localization loader,
+//! and rawtext (Raw Message JSON) decoding/resolution.
 //!
 //! **Critical Java vs Bedrock difference:** `§m` is Material Redstone (`#971607`)
 //! and `§n` is Material Copper (`#B4684D`), NOT strikethrough/underline.
 
+pub mod rawtext;
+
 use std::collections::HashMap;
+
+pub use rawtext::{
+    DynamicTextResolver, MAX_JSON_DEPTH, MAX_RAWTEXT_BYTES, MAX_RAWTEXT_DEPTH, MAX_RAWTEXT_NODES,
+    NoDynamicResolution, RawTextError, RawTextNode, ResolvedText, parse_rawtext, resolve_rawtext,
+};
 
 /// Maximum recursive `%key` expansion depth to guard against cyclic payloads.
 pub const MAX_TRANSLATION_DEPTH: usize = 8;
