@@ -38,12 +38,16 @@ impl AckPacket {
     /// Encodes this ACK/NACK packet.
     pub fn encode(&self, w: &mut ByteWriter) -> Result<()> {
         let count = u16::try_from(self.ranges.len()).map_err(|_| RakNetError::InvalidAckRange)?;
+        if self
+            .ranges
+            .iter()
+            .any(|r| r.min > r.max || r.max > U24_MASK)
+        {
+            return Err(RakNetError::InvalidAckRange);
+        }
         w.write_u8(if self.is_ack { 0xC0 } else { 0xA0 });
         w.write_u16_be(count);
         for r in &self.ranges {
-            if r.min > r.max || r.max > U24_MASK {
-                return Err(RakNetError::InvalidAckRange);
-            }
             if r.min == r.max {
                 w.write_u8(1);
                 w.write_u24_le(r.min);
@@ -104,6 +108,18 @@ impl AckPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_last_range_keeps_writer_intact() {
+        let mut w = ByteWriter::new();
+        w.write_u8(42);
+        let ack = AckPacket {
+            is_ack: true,
+            ranges: vec![SeqRange::single(1), SeqRange { min: 2, max: 1 }],
+        };
+        assert!(ack.encode(&mut w).is_err());
+        assert_eq!(w.as_bytes(), &[42]);
+    }
 
     #[test]
     fn ack_datagrams_require_exact_consumption() {
