@@ -15,6 +15,7 @@
 //! - Frustum AABB culling helper
 
 pub mod frustum;
+mod lighting;
 pub mod mesher;
 pub mod vertex;
 

@@ -23,7 +23,7 @@ fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
 }
 
-fn smoke_quad() -> MeshBuffer {
+fn smoke_quad_with_light(block_light: u8, sky_light: u8) -> MeshBuffer {
     let v = |x: u8, y: u8, uv_corner: u8| {
         PackedChunkVertex::pack(
             x,
@@ -32,8 +32,8 @@ fn smoke_quad() -> MeshBuffer {
             Face::South,
             3,
             uv_corner,
-            15,
-            15,
+            block_light,
+            sky_light,
             bol_render::atlas::TILE_STONE,
             0,
             [255, 255, 255],
@@ -43,6 +43,10 @@ fn smoke_quad() -> MeshBuffer {
         vertices: vec![v(4, 4, 0), v(12, 4, 1), v(12, 12, 2), v(4, 12, 3)],
         indices: vec![0, 1, 2, 2, 3, 0],
     }
+}
+
+fn smoke_quad() -> MeshBuffer {
+    smoke_quad_with_light(15, 15)
 }
 
 fn top_quad() -> MeshBuffer {
@@ -207,6 +211,35 @@ fn drive_renderer(renderer: &mut Renderer) -> Result<Vec<CapturedFrame>, String>
     camera.yaw = 0.0;
     camera.pitch = 0.0;
     renderer.update_camera(&camera);
+    assert_eq!(renderer.upload_chunk_meshes(&[smoke_quad()]), 1);
+
+    // 1c. Per-vertex lighting (`M2-014`): `max(block_light, sky_light)`
+    //     drives the shader's light term, so either channel at 15 matches the
+    //     bright quad while both at 0 renders much darker.
+    let zero_light = renderer.upload_chunk_meshes(&[smoke_quad_with_light(0, 0)]);
+    assert_eq!(zero_light, 1);
+    let dark = renderer
+        .render_and_capture()
+        .map_err(|e| format!("dark-light capture: {e}"))?;
+    let dark_brightness = center_brightness(&dark);
+    assert!(
+        dark_brightness * 2 < south_brightness,
+        "expected zero-light quad darker than half the lit quad: dark={dark_brightness} lit={south_brightness}"
+    );
+    for (block_light, sky_light) in [(15, 0), (0, 15)] {
+        assert_eq!(
+            renderer.upload_chunk_meshes(&[smoke_quad_with_light(block_light, sky_light)]),
+            1
+        );
+        let capture = renderer.render_and_capture().map_err(|e| {
+            format!("single-channel light capture ({block_light},{sky_light}): {e}")
+        })?;
+        let lit_brightness = center_brightness(&capture);
+        assert!(
+            lit_brightness + 20 >= south_brightness && lit_brightness <= south_brightness + 20,
+            "expected max(block,sky) light channel ({block_light},{sky_light}) to match full light: lit={lit_brightness} full={south_brightness}"
+        );
+    }
     assert_eq!(renderer.upload_chunk_meshes(&[smoke_quad()]), 1);
 
     // 2. Turning around uses the updated camera uniform and shows background.
