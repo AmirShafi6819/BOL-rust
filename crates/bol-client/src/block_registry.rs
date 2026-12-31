@@ -377,7 +377,7 @@ fn single_box(shape_box: ModelBox) -> BlockShape {
 }
 
 fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShape {
-    if short.ends_with("_double_slab") {
+    if short.ends_with("_double_slab") || short.ends_with("double_cut_copper_slab") {
         return BlockShape::Cube;
     }
     if short.ends_with("_slab") {
@@ -430,18 +430,26 @@ fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShap
         let direction = state_u8(states, "direction").unwrap_or(0) & 0x03;
         let open = state_flag(states, "open_bit");
         let hinge = state_flag(states, "door_hinge_bit");
-        let thin_z = if open {
-            direction == 1 || direction == 3
-        } else {
-            direction == 0 || direction == 2
-        };
-        let near_edge = hinge;
-        return single_box(if thin_z {
-            let z0 = if near_edge { 0 } else { 13 };
-            ModelBox::from_bounds(0, 0, z0, 16, 16, z0 + 3)
-        } else {
-            let x0 = if near_edge { 0 } else { 13 };
-            ModelBox::from_bounds(x0, 0, 0, x0 + 3, 16, 16)
+        if !open {
+            // Closed door panel sits on the edge opposite the door's "inside"
+            // facing: direction 0=South, 1=West, 2=North, 3=East. The hinge
+            // only chooses the open rotation side, not the closed panel edge.
+            return single_box(match direction {
+                0 => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+                1 => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+                2 => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+                _ => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+            });
+        }
+        return single_box(match (direction, hinge) {
+            (0, false) => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+            (0, true) => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+            (1, false) => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+            (1, true) => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+            (2, false) => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+            (2, true) => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+            (3, false) => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+            _ => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
         });
     }
     if is_trapdoor_block(short) {
@@ -1105,8 +1113,27 @@ mod tests {
         )
         .0;
         assert_eq!(box_bounds(&top), vec![([0, 8, 0], [16, 16, 16])]);
-        let double = resolve_block_info("minecraft:oak_double_slab", &BTreeMap::new(), None).0;
-        assert_eq!(double.shape, BlockShape::Cube);
+        for name in [
+            "minecraft:oak_double_slab",
+            "minecraft:double_cut_copper_slab",
+            "minecraft:exposed_double_cut_copper_slab",
+            "minecraft:oxidized_double_cut_copper_slab",
+            "minecraft:weathered_double_cut_copper_slab",
+            "minecraft:waxed_double_cut_copper_slab",
+            "minecraft:waxed_exposed_double_cut_copper_slab",
+            "minecraft:waxed_oxidized_double_cut_copper_slab",
+            "minecraft:waxed_weathered_double_cut_copper_slab",
+        ] {
+            let double = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(double.shape, BlockShape::Cube, "{name}");
+        }
+        let single_copper = resolve_block_info(
+            "minecraft:cut_copper_slab",
+            &state_map(&[("minecraft:vertical_half", "bottom")]),
+            None,
+        )
+        .0;
+        assert_eq!(box_bounds(&single_copper), vec![([0, 0, 0], [16, 8, 16])]);
     }
 
     #[test]
@@ -1179,43 +1206,59 @@ mod tests {
 
     #[test]
     fn door_and_trapdoor_shapes_follow_orientation_states() {
-        let closed = resolve_block_info(
-            "minecraft:wooden_door",
-            &state_map(&[
-                ("direction", "0"),
-                ("open_bit", "0"),
-                ("door_hinge_bit", "0"),
-                ("upper_block_bit", "0"),
-            ]),
-            None,
-        )
-        .0;
-        assert_eq!(closed.layer, BlockRenderLayer::Cutout);
-        assert_eq!(box_bounds(&closed), vec![([0, 0, 13], [16, 16, 16])]);
-        let rotated = resolve_block_info(
-            "minecraft:wooden_door",
-            &state_map(&[
-                ("direction", "1"),
-                ("open_bit", "0"),
-                ("door_hinge_bit", "0"),
-                ("upper_block_bit", "0"),
-            ]),
-            None,
-        )
-        .0;
-        assert_eq!(box_bounds(&rotated), vec![([13, 0, 0], [16, 16, 16])]);
-        let opened = resolve_block_info(
-            "minecraft:wooden_door",
-            &state_map(&[
-                ("direction", "0"),
-                ("open_bit", "1"),
-                ("door_hinge_bit", "0"),
-                ("upper_block_bit", "0"),
-            ]),
-            None,
-        )
-        .0;
-        assert_eq!(box_bounds(&opened), vec![([13, 0, 0], [16, 16, 16])]);
+        for (direction, expected_min, expected_max) in [
+            ("0", [0, 0, 0], [16, 16, 3]),
+            ("1", [13, 0, 0], [16, 16, 16]),
+            ("2", [0, 0, 13], [16, 16, 16]),
+            ("3", [0, 0, 0], [3, 16, 16]),
+        ] {
+            for hinge in ["0", "1"] {
+                let closed = resolve_block_info(
+                    "minecraft:wooden_door",
+                    &state_map(&[
+                        ("direction", direction),
+                        ("open_bit", "0"),
+                        ("door_hinge_bit", hinge),
+                        ("upper_block_bit", "0"),
+                    ]),
+                    None,
+                )
+                .0;
+                assert_eq!(closed.layer, BlockRenderLayer::Cutout);
+                assert_eq!(
+                    box_bounds(&closed),
+                    vec![(expected_min, expected_max)],
+                    "closed direction={direction} hinge={hinge}"
+                );
+            }
+        }
+        for (direction, hinge, expected_min, expected_max) in [
+            ("0", "0", [13, 0, 0], [16, 16, 16]),
+            ("0", "1", [0, 0, 0], [3, 16, 16]),
+            ("1", "0", [0, 0, 13], [16, 16, 16]),
+            ("1", "1", [0, 0, 0], [16, 16, 3]),
+            ("2", "0", [0, 0, 0], [3, 16, 16]),
+            ("2", "1", [13, 0, 0], [16, 16, 16]),
+            ("3", "0", [0, 0, 0], [16, 16, 3]),
+            ("3", "1", [0, 0, 13], [16, 16, 16]),
+        ] {
+            let opened = resolve_block_info(
+                "minecraft:wooden_door",
+                &state_map(&[
+                    ("direction", direction),
+                    ("open_bit", "1"),
+                    ("door_hinge_bit", hinge),
+                    ("upper_block_bit", "0"),
+                ]),
+                None,
+            )
+            .0;
+            assert_eq!(
+                box_bounds(&opened),
+                vec![(expected_min, expected_max)],
+                "open direction={direction} hinge={hinge}"
+            );
+        }
 
         let trapdoor_closed = resolve_block_info(
             "minecraft:trapdoor",
