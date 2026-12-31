@@ -543,6 +543,8 @@ struct ClientApp {
     player_runtime_id: u64,
     /// Set after a teleport until it is acknowledged to the server.
     pending_teleport_ack: bool,
+    /// Sprint state of the previous tick, for transition flags.
+    was_sprinting: bool,
     session_playing: bool,
     server_tick: u64,
     tick_accumulator: f32,
@@ -591,6 +593,7 @@ impl ClientApp {
             player: None,
             player_runtime_id: 0,
             pending_teleport_ack: false,
+            was_sprinting: false,
             session_playing: false,
             server_tick: 0,
             tick_accumulator: 0.0,
@@ -1609,6 +1612,7 @@ impl ClientApp {
             jump,
             sneak,
             yaw_deg,
+            sprint: self.controller.sprint_held() && forward > 0.0 && !sneak,
             ..StepInput::default()
         };
         let mut outgoing = Vec::with_capacity(ticks as usize * 2);
@@ -1628,11 +1632,13 @@ impl ClientApp {
                 break;
             }
             let view = ServerWorldView::new(&self.received_chunks, visuals);
+            let started_jump;
             let (previous, state) = {
                 let Some(player) = self.player.as_mut() else {
                     break;
                 };
                 let previous = player.state().pos;
+                started_jump = input.jump && player.state().on_ground;
                 player.step(input, &view);
                 (previous, player.state())
             };
@@ -1651,7 +1657,11 @@ impl ClientApp {
                 };
                 outgoing.push(action.encode());
             }
+            let was_sprinting = std::mem::replace(&mut self.was_sprinting, input.sprint);
             let frame = AuthInputFrame {
+                sprinting: input.sprint,
+                was_sprinting,
+                started_jump,
                 yaw_deg,
                 pitch_deg,
                 position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
@@ -2227,6 +2237,9 @@ fn network_from_feet(position: [f32; 3]) -> [f32; 3] {
 
 /// One client simulation tick's data for an outgoing `PlayerAuthInput`.
 struct AuthInputFrame {
+    sprinting: bool,
+    was_sprinting: bool,
+    started_jump: bool,
     yaw_deg: f32,
     pitch_deg: f32,
     position: [f32; 3],
@@ -2271,6 +2284,19 @@ fn build_player_auth_input(frame: &AuthInputFrame) -> PlayerAuthInput {
     }
     if frame.vertical_collision {
         flags.set(input_flag::VERTICAL_COLLISION);
+    }
+    if frame.sprinting {
+        flags.set(input_flag::SPRINTING);
+    }
+    // Servers such as PocketMine-MP act on the transitions, not the held state.
+    if frame.sprinting && !frame.was_sprinting {
+        flags.set(input_flag::START_SPRINTING);
+    }
+    if !frame.sprinting && frame.was_sprinting {
+        flags.set(input_flag::STOP_SPRINTING);
+    }
+    if frame.started_jump {
+        flags.set(input_flag::START_JUMPING);
     }
     if frame.handled_teleport {
         flags.set(input_flag::HANDLED_TELEPORT);
@@ -2504,6 +2530,9 @@ mod tests {
     #[test]
     fn auth_input_uses_bedrock_degrees_and_unit_camera_orientation() {
         let frame = AuthInputFrame {
+            sprinting: false,
+            was_sprinting: true,
+            started_jump: true,
             yaw_deg: 90.0,
             pitch_deg: 0.0,
             position: [1.0, 2.0, 3.0],
@@ -2546,6 +2575,13 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-5);
         let encoded = packet.encode().expect("pure auth input encodes");
         let decoded = PlayerAuthInput::decode(&encoded).expect("roundtrip");
+        for flag in [input_flag::STOP_SPRINTING, input_flag::START_JUMPING] {
+            assert_ne!(decoded.input_data.low & (1 << flag), 0, "flag {flag}");
+        }
+        assert_eq!(
+            decoded.input_data.low & (1 << input_flag::START_SPRINTING),
+            0
+        );
         assert_ne!(
             decoded.input_data.low & (1 << input_flag::HANDLED_TELEPORT),
             0
