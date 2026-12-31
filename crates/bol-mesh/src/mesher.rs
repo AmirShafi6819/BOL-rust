@@ -48,9 +48,9 @@ impl ModelBox {
     }
 }
 
-/// Maximum number of boxes in one [`BoxModel`] (stairs need 2, fences/walls
-/// up to 5).
-pub const MAX_MODEL_BOXES: usize = 6;
+/// Maximum number of boxes in one [`BoxModel`] (stairs need 2, walls up to 5,
+/// connected fences need a post plus 4x2 rails = 9).
+pub const MAX_MODEL_BOXES: usize = 12;
 
 /// Compact list of axis-aligned model boxes for a non-cube block shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +139,13 @@ pub enum BlockShape {
     Cross,
     /// One or more axis-aligned boxes in 1/16-block units (slabs, stairs, doors, ...).
     Boxes(BoxModel),
+    /// Neighbor-aware connected fence: central post plus two rails per
+    /// horizontal neighbor that is a fence or an opaque cube.
+    Fence,
+    /// Neighbor-aware connected pane/iron bars: central post plus a
+    /// full-height thin arm per horizontal neighbor that is a pane or an
+    /// opaque cube.
+    Pane,
 }
 
 impl BlockShape {
@@ -556,6 +563,142 @@ fn emit_quad(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_box_model(
+    bucket: &mut MeshBuffer,
+    info: &BlockRenderInfo,
+    model: &BoxModel,
+    base: [u16; 3],
+    flags: u16,
+    block_pos: [i32; 3],
+    storage: &PalettedStorage,
+    neighbors: SubChunkNeighbors<'_>,
+    resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+    skip_boundary_faces: [bool; 6],
+) {
+    for model_box in model.boxes() {
+        for face in Face::ALL {
+            if box_face_on_boundary(face, *model_box) {
+                if skip_boundary_faces[face as usize] {
+                    continue;
+                }
+                let off = face.offset();
+                if neighbor_is_opaque_cube(
+                    storage,
+                    neighbors,
+                    block_pos[0] + off[0],
+                    block_pos[1] + off[1],
+                    block_pos[2] + off[2],
+                    resolve,
+                ) {
+                    continue;
+                }
+            }
+            let corners = box_face_corners(face, *model_box);
+            let positions = corners.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
+            let tint = info.tint_for_face(face);
+            let (u_crop, v_crop) = model
+                .uv_crop()
+                .unwrap_or_else(|| box_face_uv_crops(face, *model_box));
+            emit_quad(
+                bucket,
+                positions,
+                face,
+                [3; 4],
+                [0, 1, 2, 3],
+                info,
+                info.texture_layer_for_face(face),
+                flags,
+                tint,
+                u_crop,
+                v_crop,
+                false,
+                false,
+            );
+        }
+    }
+}
+
+fn connected_box_model(
+    kind: BlockShape,
+    block_pos: [i32; 3],
+    storage: &PalettedStorage,
+    neighbors: SubChunkNeighbors<'_>,
+    resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+) -> (BoxModel, [bool; 6]) {
+    let mut connected = [false; 6];
+    let mut skip_boundary = [false; 6];
+    for face in [Face::North, Face::South, Face::West, Face::East] {
+        let off = face.offset();
+        let Some(entry) = sample_entry(
+            storage,
+            neighbors,
+            block_pos[0] + off[0],
+            block_pos[1] + off[1],
+            block_pos[2] + off[2],
+        ) else {
+            continue;
+        };
+        let neighbor = resolve(entry);
+        if neighbor.layer == BlockRenderLayer::Air {
+            continue;
+        }
+        let same_family = matches!(
+            (kind, neighbor.shape),
+            (BlockShape::Fence, BlockShape::Fence) | (BlockShape::Pane, BlockShape::Pane)
+        );
+        if !same_family && !neighbor.is_opaque_cube() {
+            continue;
+        }
+        connected[face as usize] = true;
+        if same_family {
+            // Both connected halves touch on the shared boundary; emit each
+            // arm once and drop the internal seam face pair.
+            skip_boundary[face as usize] = true;
+        }
+    }
+    // Fence and pane textures are full-tile artwork; do not apply the
+    // automatic partial-box UV crop meant for slabs/stairs.
+    let mut model = BoxModel::new().with_uv_crop(0, 0);
+    match kind {
+        BlockShape::Fence => {
+            let _ = model.push(ModelBox::from_bounds(6, 0, 6, 10, 16, 10));
+            for face in [Face::North, Face::South, Face::West, Face::East] {
+                if !connected[face as usize] {
+                    continue;
+                }
+                for y0 in [6u8, 12u8] {
+                    let y1 = y0 + 3;
+                    let rail = match face {
+                        Face::North => ModelBox::from_bounds(7, y0, 0, 9, y1, 6),
+                        Face::South => ModelBox::from_bounds(7, y0, 10, 9, y1, 16),
+                        Face::West => ModelBox::from_bounds(0, y0, 7, 6, y1, 9),
+                        _ => ModelBox::from_bounds(10, y0, 7, 16, y1, 9),
+                    };
+                    let _ = model.push(rail);
+                }
+            }
+        }
+        BlockShape::Pane => {
+            let _ = model.push(ModelBox::from_bounds(7, 0, 7, 9, 16, 9));
+            for face in [Face::North, Face::South, Face::West, Face::East] {
+                if !connected[face as usize] {
+                    continue;
+                }
+                let arm = match face {
+                    Face::North => ModelBox::from_bounds(7, 0, 0, 9, 16, 7),
+                    Face::South => ModelBox::from_bounds(7, 0, 9, 9, 16, 16),
+                    Face::West => ModelBox::from_bounds(0, 0, 7, 7, 16, 9),
+                    _ => ModelBox::from_bounds(9, 0, 7, 16, 16, 9),
+                };
+                let _ = model.push(arm);
+            }
+        }
+        _ => {}
+    }
+    (model, skip_boundary)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_non_cube(
     mesh: &mut SubChunkMesh,
     info: &BlockRenderInfo,
@@ -617,45 +760,26 @@ fn emit_non_cube(
             }
         }
         BlockShape::Boxes(model) => {
-            for model_box in model.boxes() {
-                for face in Face::ALL {
-                    if box_face_on_boundary(face, *model_box) {
-                        let off = face.offset();
-                        if neighbor_is_opaque_cube(
-                            storage,
-                            neighbors,
-                            block_pos[0] + off[0],
-                            block_pos[1] + off[1],
-                            block_pos[2] + off[2],
-                            resolve,
-                        ) {
-                            continue;
-                        }
-                    }
-                    let corners = box_face_corners(face, *model_box);
-                    let positions =
-                        corners.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
-                    let tint = info.tint_for_face(face);
-                    let (u_crop, v_crop) = model
-                        .uv_crop()
-                        .unwrap_or_else(|| box_face_uv_crops(face, *model_box));
-                    emit_quad(
-                        bucket,
-                        positions,
-                        face,
-                        [3; 4],
-                        [0, 1, 2, 3],
-                        info,
-                        info.texture_layer_for_face(face),
-                        flags,
-                        tint,
-                        u_crop,
-                        v_crop,
-                        false,
-                        false,
-                    );
-                }
-            }
+            emit_box_model(
+                bucket, info, &model, base, flags, block_pos, storage, neighbors, resolve,
+                [false; 6],
+            );
+        }
+        BlockShape::Fence | BlockShape::Pane => {
+            let (model, skip_boundary) =
+                connected_box_model(info.shape, block_pos, storage, neighbors, resolve);
+            emit_box_model(
+                bucket,
+                info,
+                &model,
+                base,
+                flags,
+                block_pos,
+                storage,
+                neighbors,
+                resolve,
+                skip_boundary,
+            );
         }
     }
 }
@@ -1329,5 +1453,231 @@ mod tests {
         }
         // Neighbor opaque cube still emits its 6 faces (not culled by plant).
         assert_eq!(mesh.opaque.indices.len() / 6, 6);
+    }
+
+    fn connected_storage(cells: &[(usize, usize, usize, u16)]) -> PalettedStorage {
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        for &(x, y, z, entry) in cells {
+            idx[yzx_index(x, y, z)] = entry;
+        }
+        PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 2,
+            palette: vec![
+                PaletteEntry::Runtime(0),
+                PaletteEntry::Runtime(1),
+                PaletteEntry::Runtime(2),
+                PaletteEntry::Runtime(3),
+            ],
+            indices: idx,
+        }
+    }
+
+    fn connected_resolver(entry: &PaletteEntry) -> BlockRenderInfo {
+        match entry {
+            PaletteEntry::Runtime(1) => BlockRenderInfo {
+                shape: BlockShape::Fence,
+                ..BlockRenderInfo::uniform(BlockRenderLayer::Opaque, 1, [255, 255, 255], false, 0)
+            },
+            PaletteEntry::Runtime(2) => BlockRenderInfo {
+                shape: BlockShape::Pane,
+                ..BlockRenderInfo::uniform(
+                    BlockRenderLayer::Translucent,
+                    2,
+                    [255, 255, 255],
+                    false,
+                    0,
+                )
+            },
+            PaletteEntry::Runtime(3) => {
+                BlockRenderInfo::uniform(BlockRenderLayer::Opaque, 1, [255, 255, 255], false, 0)
+            }
+            _ => BlockRenderInfo::AIR,
+        }
+    }
+
+    #[test]
+    fn isolated_fence_and_pane_emit_center_post_with_full_tile_uv() {
+        let fence = mesh_subchunk(
+            &connected_storage(&[(4, 4, 4, 1)]),
+            SubChunkNeighbors::default(),
+            connected_resolver,
+        );
+        assert_eq!(fence.opaque.indices.len() / 6, 6);
+        for v in &fence.opaque.vertices {
+            let [x, y, z] = v.pos_units();
+            assert!((70..=74).contains(&x), "fence post x {x}");
+            assert!((70..=74).contains(&z), "fence post z {z}");
+            assert!((64..=80).contains(&y), "fence post y {y}");
+            assert_eq!((v.u_crop(), v.v_crop()), (0, 0), "face {:?}", v.face());
+        }
+
+        let pane = mesh_subchunk(
+            &connected_storage(&[(4, 4, 4, 2)]),
+            SubChunkNeighbors::default(),
+            connected_resolver,
+        );
+        assert_eq!(pane.translucent.indices.len() / 6, 6);
+        for v in &pane.translucent.vertices {
+            let [x, y, z] = v.pos_units();
+            assert!((71..=73).contains(&x), "pane post x {x}");
+            assert!((71..=73).contains(&z), "pane post z {z}");
+            assert!((64..=80).contains(&y), "pane post y {y}");
+            assert_eq!((v.u_crop(), v.v_crop()), (0, 0), "face {:?}", v.face());
+        }
+    }
+
+    #[test]
+    fn adjacent_fences_connect_rails_and_cull_shared_boundary() {
+        let mesh = mesh_subchunk(
+            &connected_storage(&[(4, 4, 4, 1), (5, 4, 4, 1)]),
+            SubChunkNeighbors::default(),
+            connected_resolver,
+        );
+        // Each fence: 6 post faces + 2 rails * 5 faces (boundary face dropped).
+        assert_eq!(mesh.opaque.indices.len() / 6, 32);
+        let boundary_east = mesh
+            .opaque
+            .vertices
+            .iter()
+            .filter(|v| v.face() == Face::East && v.pos_units()[0] == 80)
+            .count();
+        let boundary_west = mesh
+            .opaque
+            .vertices
+            .iter()
+            .filter(|v| v.face() == Face::West && v.pos_units()[0] == 80)
+            .count();
+        assert_eq!(boundary_east, 0);
+        assert_eq!(boundary_west, 0);
+        for y in [70u16, 73, 76, 79] {
+            assert!(
+                mesh.opaque.vertices.iter().any(|v| {
+                    matches!(v.face(), Face::Down | Face::Up)
+                        && v.pos_units()[0] == 80
+                        && v.pos_units()[1] == y
+                }),
+                "expected fence rail face at y={y}"
+            );
+        }
+    }
+
+    #[test]
+    fn fences_and_panes_connect_to_opaque_cubes() {
+        let fence_and_cube = mesh_subchunk(
+            &connected_storage(&[(4, 4, 4, 1), (5, 4, 4, 3)]),
+            SubChunkNeighbors::default(),
+            connected_resolver,
+        );
+        // Fence: 6 post + 2 rails * 5 faces = 16; cube keeps all 6 faces.
+        assert_eq!(fence_and_cube.opaque.indices.len() / 6, 22);
+        assert_eq!(
+            fence_and_cube
+                .opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::West && v.pos_units()[0] == 80)
+                .count(),
+            4,
+            "opaque cube west face remains"
+        );
+        assert_eq!(
+            fence_and_cube
+                .opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::East && v.pos_units()[0] == 80)
+                .count(),
+            0,
+            "fence arm boundary face culled against opaque cube"
+        );
+
+        let pane_and_cube = mesh_subchunk(
+            &connected_storage(&[(4, 4, 4, 2), (5, 4, 4, 3)]),
+            SubChunkNeighbors::default(),
+            connected_resolver,
+        );
+        // Pane: 6 post + 5 arm faces = 11; cube keeps all 6 faces.
+        assert_eq!(pane_and_cube.translucent.indices.len() / 6, 11);
+        assert_eq!(pane_and_cube.opaque.indices.len() / 6, 6);
+        assert_eq!(
+            pane_and_cube
+                .translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::East && v.pos_units()[0] == 80)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn adjacent_panes_connect_full_height_and_cull_shared_boundary() {
+        let mesh = mesh_subchunk(
+            &connected_storage(&[(4, 4, 4, 2), (5, 4, 4, 2)]),
+            SubChunkNeighbors::default(),
+            connected_resolver,
+        );
+        // Each pane: 6 post + 5 arm faces = 11.
+        assert_eq!(mesh.translucent.indices.len() / 6, 22);
+        assert_eq!(
+            mesh.translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::East && v.pos_units()[0] == 80)
+                .count(),
+            0
+        );
+        assert_eq!(
+            mesh.translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::West && v.pos_units()[0] == 80)
+                .count(),
+            0
+        );
+        assert!(mesh.translucent.vertices.iter().any(|v| {
+            v.face() == Face::Up
+                && v.pos_units()[0] == 80
+                && v.pos_units()[1] == 80
+                && (71..=73).contains(&v.pos_units()[2])
+        }));
+    }
+
+    #[test]
+    fn fence_connects_to_cross_subchunk_neighbor() {
+        let edge = connected_storage(&[(15, 4, 4, 1)]);
+        let isolated = mesh_subchunk(&edge, SubChunkNeighbors::default(), connected_resolver);
+        assert_eq!(isolated.opaque.indices.len() / 6, 6);
+
+        let east = connected_storage(&[(0, 4, 4, 1)]);
+        let connected = mesh_subchunk(
+            &edge,
+            SubChunkNeighbors {
+                east: Some(&east),
+                ..SubChunkNeighbors::default()
+            },
+            connected_resolver,
+        );
+        // Edge fence: 6 post + 2 east rails * 5 faces = 16.
+        assert_eq!(connected.opaque.indices.len() / 6, 16);
+        assert_eq!(
+            connected
+                .opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::East && v.pos_units()[0] == 256)
+                .count(),
+            0,
+            "boundary face culled toward neighbor fence"
+        );
+        // The neighbor's own fence (at local x=0) is not part of this mesh.
+        assert!(
+            connected
+                .opaque
+                .vertices
+                .iter()
+                .all(|v| v.pos_units()[0] >= 15 * 16)
+        );
     }
 }

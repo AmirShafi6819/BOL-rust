@@ -528,7 +528,7 @@ impl<'a> ServerWorldView<'a> {
             return Vec::new();
         }
         match info.shape {
-            BlockShape::Cube => vec![ModelBox::FULL],
+            BlockShape::Cube | BlockShape::Fence | BlockShape::Pane => vec![ModelBox::FULL],
             BlockShape::Cross => Vec::new(),
             BlockShape::Boxes(model) => model.boxes().to_vec(),
         }
@@ -1272,6 +1272,9 @@ mod tests {
             "minecraft:trapdoor",
             "minecraft:oak_fence_gate",
             "minecraft:cobblestone_wall",
+            "minecraft:oak_fence",
+            "minecraft:glass_pane",
+            "minecraft:iron_bars",
         ] {
             assert!(!is_passable(name), "{name}");
         }
