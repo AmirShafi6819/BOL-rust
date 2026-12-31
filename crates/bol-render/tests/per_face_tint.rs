@@ -277,7 +277,7 @@ fn drive_scenarios(renderer: &mut Renderer, pack_root: &std::path::Path) -> Resu
         atlas.pack_blocks,
         vec!["minecraft:grass_block", "minecraft:grass_block_side"]
     );
-    assert_eq!(atlas.fallback_tile_count(), 9);
+    assert_eq!(atlas.fallback_tile_count(), 10);
     assert_eq!(atlas.tile_pixel(TILE_GRASS_BLOCK, 0, 0), Some(PACK_WHITE));
     assert_eq!(atlas.tile_pixel(TILE_GRASS_SIDE, 0, 0), Some(PACK_RED));
 

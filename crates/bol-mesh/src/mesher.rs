@@ -486,15 +486,46 @@ fn box_face_uv_crops(face: Face, model_box: ModelBox) -> (u8, u8) {
     )
 }
 
-fn neighbor_is_opaque_cube(
-    storage: &PalettedStorage,
-    neighbors: SubChunkNeighbors<'_>,
-    x: i32,
-    y: i32,
-    z: i32,
-    resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+fn box_is_full_column(model_box: ModelBox) -> bool {
+    model_box.min[0] == 0
+        && model_box.min[2] == 0
+        && model_box.max[0] == 16
+        && model_box.max[2] == 16
+}
+
+/// Whether a full-footprint column box in the adjacent cell covers the
+/// touching face of `model_box`. Only same-layer blocks whose touching face
+/// uses the same texture layer cull; a shorter neighbor still culls its own
+/// face against a taller one while the taller side stays visible above it.
+fn box_face_covered_by_column(
+    face: Face,
+    model_box: ModelBox,
+    info: &BlockRenderInfo,
+    neighbor: &BlockRenderInfo,
 ) -> bool {
-    sample_entry(storage, neighbors, x, y, z).is_some_and(|e| resolve(e).is_opaque_cube())
+    if info.layer != neighbor.layer {
+        return false;
+    }
+    if neighbor.texture_layer_for_face(face.opposite()) != info.texture_layer_for_face(face) {
+        return false;
+    }
+    let BlockShape::Boxes(model) = neighbor.shape else {
+        return false;
+    };
+    if model.len() != 1 {
+        return false;
+    }
+    let neighbor_box = model.boxes()[0];
+    if !box_is_full_column(neighbor_box) {
+        return false;
+    }
+    match face {
+        Face::Up => neighbor_box.min[1] == 0,
+        Face::Down => neighbor_box.max[1] == 16,
+        Face::North | Face::South | Face::West | Face::East => {
+            neighbor_box.min[1] <= model_box.min[1] && neighbor_box.max[1] >= model_box.max[1]
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,21 +607,27 @@ fn emit_box_model(
     skip_boundary_faces: [bool; 6],
 ) {
     for model_box in model.boxes() {
+        let current_column = model.len() == 1 && box_is_full_column(*model_box);
         for face in Face::ALL {
             if box_face_on_boundary(face, *model_box) {
                 if skip_boundary_faces[face as usize] {
                     continue;
                 }
                 let off = face.offset();
-                if neighbor_is_opaque_cube(
+                if let Some(entry) = sample_entry(
                     storage,
                     neighbors,
                     block_pos[0] + off[0],
                     block_pos[1] + off[1],
                     block_pos[2] + off[2],
-                    resolve,
                 ) {
-                    continue;
+                    let neighbor = resolve(entry);
+                    if neighbor.is_opaque_cube()
+                        || (current_column
+                            && box_face_covered_by_column(face, *model_box, info, &neighbor))
+                    {
+                        continue;
+                    }
                 }
             }
             let corners = box_face_corners(face, *model_box);
@@ -1749,5 +1786,143 @@ mod tests {
                 .iter()
                 .all(|v| v.flags() & FLAG_TINTED != 0)
         );
+    }
+
+    fn liquid_column_info(height: u8, texture_layer: u16) -> BlockRenderInfo {
+        let mut model = BoxModel::new().with_uv_crop(0, 0);
+        assert!(model.push(ModelBox::from_bounds(0, 0, 0, 16, height, 16)));
+        BlockRenderInfo {
+            shape: BlockShape::Boxes(model),
+            ..BlockRenderInfo::uniform(
+                BlockRenderLayer::Translucent,
+                texture_layer,
+                [44, 110, 200],
+                true,
+                0,
+            )
+        }
+    }
+
+    fn column_storage(cells: &[(usize, usize, usize, u16)]) -> PalettedStorage {
+        let mut indices = vec![0u16; SUBCHUNK_VOLUME];
+        for &(x, y, z, palette_index) in cells {
+            indices[yzx_index(x, y, z)] = palette_index;
+        }
+        PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 3,
+            palette: vec![
+                PaletteEntry::Runtime(0),
+                PaletteEntry::Runtime(1),
+                PaletteEntry::Runtime(2),
+                PaletteEntry::Runtime(3),
+                PaletteEntry::Runtime(4),
+            ],
+            indices,
+        }
+    }
+
+    #[test]
+    fn adjacent_and_stacked_liquid_columns_cull_internal_faces() {
+        // Heights: runtime 1 = 16, 2 = 12, 3 = 6, 4 = 16 but different texture.
+        let resolver = |entry: &PaletteEntry| match entry {
+            PaletteEntry::Runtime(1) => liquid_column_info(16, 2),
+            PaletteEntry::Runtime(2) => liquid_column_info(12, 2),
+            PaletteEntry::Runtime(3) => liquid_column_info(6, 2),
+            PaletteEntry::Runtime(4) => liquid_column_info(16, 7),
+            _ => BlockRenderInfo::AIR,
+        };
+
+        let horizontal = mesh_subchunk(
+            &column_storage(&[(2, 2, 2, 1), (3, 2, 2, 1)]),
+            SubChunkNeighbors::default(),
+            resolver,
+        );
+        assert_eq!(horizontal.translucent.indices.len() / 6, 10);
+        assert!(horizontal.opaque.vertices.is_empty());
+
+        let vertical = mesh_subchunk(
+            &column_storage(&[(2, 2, 2, 1), (2, 3, 2, 1)]),
+            SubChunkNeighbors::default(),
+            resolver,
+        );
+        assert_eq!(vertical.translucent.indices.len() / 6, 10);
+        assert_eq!(
+            vertical
+                .translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Up)
+                .count(),
+            4
+        );
+        assert_eq!(
+            vertical
+                .translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Down)
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn mixed_liquid_heights_keep_taller_exposed_strip_and_full_tile_uv() {
+        let resolver = |entry: &PaletteEntry| match entry {
+            PaletteEntry::Runtime(1) => liquid_column_info(16, 2),
+            PaletteEntry::Runtime(2) => liquid_column_info(12, 2),
+            PaletteEntry::Runtime(3) => liquid_column_info(6, 2),
+            PaletteEntry::Runtime(4) => liquid_column_info(16, 7),
+            _ => BlockRenderInfo::AIR,
+        };
+
+        let tall_short = mesh_subchunk(
+            &column_storage(&[(2, 2, 2, 1), (3, 2, 2, 2)]),
+            SubChunkNeighbors::default(),
+            resolver,
+        );
+        // Tall column keeps its 6 faces (the shared east face remains visible
+        // above the short surface); the short column drops its covered west
+        // face -> 11 quads.
+        assert_eq!(tall_short.translucent.indices.len() / 6, 11);
+        assert!(
+            tall_short
+                .translucent
+                .vertices
+                .iter()
+                .any(|v| v.face() == Face::East)
+        );
+        assert!(
+            tall_short
+                .translucent
+                .vertices
+                .iter()
+                .all(|v| (v.u_crop(), v.v_crop()) == (0, 0))
+        );
+
+        let short_tall = mesh_subchunk(
+            &column_storage(&[(2, 2, 2, 2), (3, 2, 2, 1)]),
+            SubChunkNeighbors::default(),
+            resolver,
+        );
+        assert_eq!(short_tall.translucent.indices.len() / 6, 11);
+
+        let different_material = mesh_subchunk(
+            &column_storage(&[(2, 2, 2, 1), (3, 2, 2, 4)]),
+            SubChunkNeighbors::default(),
+            resolver,
+        );
+        assert_eq!(different_material.translucent.indices.len() / 6, 12);
+
+        let stepped = mesh_subchunk(
+            &column_storage(&[(2, 2, 2, 3), (3, 2, 2, 2)]),
+            SubChunkNeighbors::default(),
+            resolver,
+        );
+        // Short (6) drops its covered side against taller (12); taller (12)
+        // keeps its side because the shorter neighbor does not reach its top
+        // -> 11 quads.
+        assert_eq!(stepped.translucent.indices.len() / 6, 11);
     }
 }

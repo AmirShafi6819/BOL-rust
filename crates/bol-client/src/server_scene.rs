@@ -1088,6 +1088,68 @@ mod tests {
     }
 
     #[test]
+    fn server_scene_meshes_liquid_depth_surface_heights_and_lava_layer() {
+        use bol_mesh::vertex::Face;
+
+        let visuals = visuals();
+        let mesh_at = |runtime_id: i32| {
+            let mut store = ServerChunkStore::new();
+            store.insert(
+                [0, 0],
+                column_with_storage(0, 0, 4, storage_with_block(0, 0, 0, runtime_id)),
+            );
+            let scene = store.mesh_scene(&visuals, [0.0, 65.0, 0.0]);
+            assert_eq!(scene.entries.len(), 1);
+            scene.entries.into_iter().next().unwrap().mesh
+        };
+
+        // Runtime IDs 8785..=8800 are water liquid_depth 0..=15.
+        let source = mesh_at(VANILLA_WATER);
+        assert_eq!(source.translucent.vertices.len(), 24);
+        assert!(
+            source
+                .translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Up)
+                .all(|v| v.pos_units()[1] == 16)
+        );
+
+        let depth1 = mesh_at(8_786);
+        assert_eq!(depth1.translucent.vertices.len(), 24);
+        assert!(
+            depth1
+                .translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Up)
+                .all(|v| v.pos_units()[1] == 14)
+        );
+
+        let falling = mesh_at(8_793);
+        assert!(
+            falling
+                .translucent
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Up)
+                .all(|v| v.pos_units()[1] == 16)
+        );
+
+        // Runtime ID 5131 is lava with liquid_depth=4 (height 8/16).
+        let lava = mesh_at(5_131);
+        assert_eq!(lava.opaque.vertices.len(), 24);
+        assert!(lava.translucent.vertices.is_empty());
+        assert!(
+            lava.opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Up)
+                .all(|v| v.pos_units()[1] == 8)
+        );
+    }
+
+    #[test]
     fn mesh_scene_bounds_camera_window_and_mesh_byte_budget() {
         let visuals = visuals();
         let mut store = ServerChunkStore::new();

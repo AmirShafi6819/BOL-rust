@@ -553,6 +553,9 @@ fn mirror_box(model_box: ModelBox, axis: usize) -> ModelBox {
 }
 
 fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShape {
+    if matches!(short, "water" | "flowing_water" | "lava" | "flowing_lava") {
+        return liquid_shape(states);
+    }
     if short.ends_with("_double_slab") || short.ends_with("double_cut_copper_slab") {
         return BlockShape::Cube;
     }
@@ -668,6 +671,26 @@ fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShap
         });
     }
     BlockShape::Cube
+}
+
+/// Clean-room fluid surface box from Bedrock `liquid_depth` (`M2-013`).
+///
+/// The high bit (`0x8`) marks falling fluid and renders full height. The low
+/// three bits (`0..=7`) are the fluid level: `0` is full height and each
+/// level lowers the surface by `2/16` (levels `0..=7` -> `16, 14, 12, 10, 8,
+/// 6, 4, 2` in `1/16`-block units). Fluids always use full-tile UVs so
+/// partial heights do not crop the texture.
+fn liquid_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let depth = state_u8_any(states, "liquid_depth").unwrap_or(0);
+    let height = if depth & 0x08 != 0 {
+        16
+    } else {
+        16u8.saturating_sub((depth & 0x07).saturating_mul(2))
+    };
+    boxes_shape_with_uv_crop(
+        [ModelBox::from_bounds(0, 0, 0, 16, height, 16)],
+        Some((0, 0)),
+    )
 }
 
 fn is_torch_block(short: &str) -> bool {
@@ -1232,6 +1255,7 @@ fn fallback_face_tiles(short: &str) -> [u16; 6] {
         "planks" | "oak_planks" => "minecraft:oak_planks",
         "pale_oak_planks" => "minecraft:pale_oak_planks",
         "water" | "flowing_water" => "minecraft:water",
+        "lava" | "flowing_lava" => "minecraft:lava",
         "sand" => "minecraft:sand",
         "bedrock" => "minecraft:bedrock",
         "leaves" | "oak_leaves" => "minecraft:oak_leaves",
@@ -1681,6 +1705,53 @@ mod tests {
         let snow7 =
             resolve_block_info("minecraft:snow_layer", &state_map(&[("height", "7")]), None).0;
         assert_eq!(snow7.shape, BlockShape::Cube);
+    }
+
+    #[test]
+    fn liquid_shapes_follow_liquid_depth_and_lava_uses_fallback_tile() {
+        for name in ["minecraft:water", "minecraft:flowing_water"] {
+            for (depth, height) in [
+                ("0", 16u8),
+                ("1", 14),
+                ("2", 12),
+                ("4", 8),
+                ("7", 2),
+                ("8", 16),
+                ("12", 16),
+                ("15", 16),
+            ] {
+                let info = resolve_block_info(name, &state_map(&[("liquid_depth", depth)]), None).0;
+                assert_eq!(
+                    info.layer,
+                    BlockRenderLayer::Translucent,
+                    "{name} depth {depth}"
+                );
+                assert!(info.tinted, "{name} depth {depth}");
+                assert_eq!(
+                    box_bounds(&info),
+                    vec![([0, 0, 0], [16, height, 16])],
+                    "{name} depth {depth}"
+                );
+                let BlockShape::Boxes(model) = info.shape else {
+                    panic!("liquid must use a column box");
+                };
+                assert_eq!(model.len(), 1);
+                assert_eq!(model.uv_crop(), Some((0, 0)), "{name} depth {depth}");
+            }
+        }
+        for name in ["minecraft:lava", "minecraft:flowing_lava"] {
+            let info = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(info.layer, BlockRenderLayer::Opaque, "{name}");
+            assert!(!info.tinted, "{name}");
+            assert_eq!(
+                info.face_texture_layers,
+                [bol_render::atlas::TILE_LAVA; 6],
+                "{name}"
+            );
+            assert_eq!(box_bounds(&info), vec![([0, 0, 0], [16, 16, 16])]);
+            let flowing = resolve_block_info(name, &state_map(&[("liquid_depth", "4")]), None).0;
+            assert_eq!(box_bounds(&flowing), vec![([0, 0, 0], [16, 8, 16])]);
+        }
     }
 
     #[test]
@@ -2274,6 +2345,55 @@ mod tests {
         assert!(
             unresolved.is_empty(),
             "unresolved fixture tiles: {unresolved:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Bedrock game data (set BOL_GAME_DATA_DIR or install game files)"]
+    fn local_game_data_resolves_liquid_depth_shapes_and_tiles() {
+        let dir = bol_assets::discover_game_data_dir().expect("local Bedrock game data directory");
+        let assets = GameTerrainAssets::load(&dir).expect("load local Bedrock game data");
+        let missing = assets.atlas.missing_tile_index();
+        let mut total = 0usize;
+        let mut unresolved = Vec::new();
+        for entry in vanilla_palette().entries() {
+            let short = entry.name;
+            if !matches!(short, "water" | "flowing_water" | "lava" | "flowing_lava") {
+                continue;
+            }
+            total += 1;
+            let full_name = format!("minecraft:{short}");
+            let states = parse_state_text(entry.states);
+            let (info, from_game_data) = resolve_block_info(&full_name, &states, Some(&assets));
+            let has_missing = info.face_texture_layers.contains(&missing);
+            let depth = state_u8_any(&states, "liquid_depth").unwrap_or(0);
+            let height = if depth & 0x08 != 0 {
+                16
+            } else {
+                16u8.saturating_sub((depth & 0x07).saturating_mul(2))
+            };
+            let ok = from_game_data
+                && !has_missing
+                && box_bounds(&info) == vec![([0, 0, 0], [16, height, 16])];
+            if !ok {
+                unresolved.push((
+                    full_name,
+                    entry.states,
+                    from_game_data,
+                    has_missing,
+                    info.face_texture_layers,
+                    box_bounds(&info),
+                ));
+            }
+        }
+        println!(
+            "liquid local tiles: resolved={}/{total} unresolved={unresolved:?}",
+            total
+        );
+        assert_eq!(total, 64);
+        assert!(
+            unresolved.is_empty(),
+            "unresolved liquid tiles: {unresolved:?}"
         );
     }
 
