@@ -95,6 +95,8 @@ impl PlayerController {
     /// Replaces the predicted state directly (for example after a teleport).
     pub fn set_state(&mut self, state: PlayerState) {
         self.state = state;
+        self.in_water = false;
+        self.climbing = false;
     }
 
     /// Whether the last tick touched a climbable block.
@@ -245,6 +247,8 @@ impl PlayerController {
         if !position_valid || !velocity_valid {
             return false;
         }
+        self.in_water = false;
+        self.climbing = false;
         self.state.pos = Vec3f::new(position[0], position[1], position[2]);
         self.state.vel = Vec3f::new(velocity[0], velocity[1], velocity[2]);
         self.state.on_ground = on_ground;
@@ -311,6 +315,24 @@ mod tests {
         fn is_climbable(&self, _position: Vec3f) -> bool {
             self.climbable
         }
+    }
+
+    #[test]
+    fn relocation_invalidates_only_accepted_environment_samples() {
+        let mut c = PlayerController::new(PlayerState::default());
+        let w = TestWorld {
+            water: true,
+            climbable: true,
+            floor: false,
+        };
+        c.step(StepInput::default(), &w);
+        assert!(!c.apply_server_correction([f32::NAN; 3], [0.; 3], false));
+        assert!(c.is_in_water() && c.is_climbing());
+        assert!(c.apply_server_correction([1.; 3], [0.; 3], false));
+        assert!(!c.is_in_water() && !c.is_climbing());
+        c.step(StepInput::default(), &w);
+        c.set_state(PlayerState::default());
+        assert!(!c.is_in_water() && !c.is_climbing());
     }
 
     #[test]
