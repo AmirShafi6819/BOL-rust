@@ -170,6 +170,9 @@ impl ServerChunkStore {
 
     pub(crate) fn insert(&mut self, position: [i32; 2], column: ChunkColumn) {
         let column_bytes = column.estimated_bytes();
+        if self.max_columns == 0 || column_bytes > self.max_bytes {
+            return;
+        }
         if let Some(previous) = self.columns.remove(&position) {
             self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
             self.order.retain(|entry| *entry != position);
@@ -902,6 +905,22 @@ mod tests {
             )
             .unwrap();
         column
+    }
+
+    #[test]
+    fn unstoreable_columns_do_not_evict_loaded_terrain() {
+        let size = test_column(0, 0).estimated_bytes();
+        let mut store = ServerChunkStore::with_limits(1, size);
+        store.insert([0, 0], test_column(0, 0));
+        store.insert(
+            [1, 0],
+            column_with_storage(1, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE)),
+        );
+        assert!(store.has_column_at(0, 0));
+        assert_eq!(store.bytes(), size);
+        let mut disabled = ServerChunkStore::with_limits(0, size);
+        disabled.insert([0, 0], test_column(0, 0));
+        assert!(disabled.is_empty());
     }
 
     #[test]
