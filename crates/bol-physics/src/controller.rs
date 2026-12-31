@@ -259,8 +259,14 @@ impl PlayerController {
     }
 
     /// Resets the prediction to a spawn position/orientation, clearing
-    /// velocity and cached liquid/climb state.
+    /// velocity and cached liquid/climb state. Invalid positions leave prediction intact.
     pub fn reset_to_spawn(&mut self, position: [f32; 3], yaw_deg: f32, pitch_deg: f32) {
+        if !position
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_CORRECTION_COORDINATE)
+        {
+            return;
+        }
         let yaw_deg = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
         let pitch_deg = if pitch_deg.is_finite() {
             pitch_deg
@@ -314,6 +320,17 @@ mod tests {
 
         fn is_climbable(&self, _position: Vec3f) -> bool {
             self.climbable
+        }
+    }
+
+    #[test]
+    fn invalid_spawn_position_does_not_replace_a_valid_player() {
+        let mut c = PlayerController::new(PlayerState::default());
+        c.reset_to_spawn([2., 64., 4.], 30., 25.);
+        let before = c.clone();
+        for v in [f32::NAN, f32::INFINITY, MAX_CORRECTION_COORDINATE * 2.] {
+            c.reset_to_spawn([v, 0., 0.], 0., 0.);
+            assert_eq!(c, before);
         }
     }
 
