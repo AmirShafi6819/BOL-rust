@@ -85,8 +85,8 @@ impl PackArchive {
         let cd_end = cd_start
             .checked_add(cd_len)
             .ok_or_else(|| archive_err("central directory range overflow"))?;
-        if cd_end > bytes.len() {
-            return Err(archive_err("central directory extends past archive end"));
+        if cd_end > eocd {
+            return Err(archive_err("central directory overlaps end record"));
         }
 
         let mut entries = BTreeMap::new();
@@ -258,6 +258,9 @@ impl PackArchive {
             entries.insert(normalized, data);
         }
 
+        if cursor != cd_end {
+            return Err(archive_err("central directory count and size disagree"));
+        }
         Ok(Self { entries })
     }
 
@@ -468,6 +471,14 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out
+    }
+
+    #[test]
+    fn directory_records_cannot_be_hidden_by_a_short_count() {
+        let mut bytes = build_zip(&[("a", b"a", false), ("b", b"b", false)]);
+        let e = find_eocd(&bytes).unwrap();
+        bytes[e + 8..e + 12].copy_from_slice(&[1, 0, 1, 0]);
+        assert!(PackArchive::parse(&bytes).is_err());
     }
 
     #[test]
