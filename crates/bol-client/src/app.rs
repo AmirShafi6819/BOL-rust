@@ -1337,6 +1337,9 @@ impl ClientApp {
     }
 
     fn open_chat(&mut self) {
+        if self.gameplay.block_break.held {
+            self.stop_break_block();
+        }
         self.chat_open = true;
         self.chat_input.clear();
         self.controller.clear_keys();
