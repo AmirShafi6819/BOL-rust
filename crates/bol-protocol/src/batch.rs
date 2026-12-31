@@ -75,11 +75,22 @@ impl BatchCodec {
             }
             .into());
         }
+        let mut total = 0usize;
         for packet in packets {
             if packet.len() > DEFAULT_MAX_PACKET_BYTES {
                 return Err(bol_codec::CodecError::LengthLimitExceeded {
                     actual: packet.len(),
                     limit: DEFAULT_MAX_PACKET_BYTES,
+                }
+                .into());
+            }
+            let bits = usize::BITS - packet.len().leading_zeros();
+            let prefix = bits.max(1).div_ceil(7) as usize;
+            total = total.saturating_add(prefix + packet.len());
+            if total > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                return Err(bol_codec::CodecError::LengthLimitExceeded {
+                    actual: total,
+                    limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
                 }
                 .into());
             }
@@ -147,6 +158,12 @@ mod tests {
     use super::*;
     use crate::packets::{ClientToServerHandshake, Login, NetworkSettings, RequestNetworkSettings};
     use zeroize::Zeroizing;
+
+    #[test]
+    fn aggregate_limit_includes_framing() {
+        let packet = vec![1; DEFAULT_MAX_DECOMPRESSED_BYTES / 2];
+        assert!(BatchCodec::new().encode_batch(&[&packet, &packet]).is_err());
+    }
 
     #[test]
     fn sender_and_receiver_share_packet_limits() {
