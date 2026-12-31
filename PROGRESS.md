@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-009: PNG low-bit-depth, 16-bit, and Adam7 decoding
+
+- **Decoder:** `bol-assets::png` accepts grayscale 1/2/4/8/16-bit, indexed palette 1/2/4/8-bit, RGB/GA/RGBA 8/16-bit; all five row filters with `bpp = ceil(bits_per_pixel/8)`; exact-bit-depth `tRNS` validation/comparison; palette alpha; Adam7 seven-pass interlacing including sub-byte padding; 16-bit high-byte reduction; bounded `MAX_PNG_DECOMPRESSED_BYTES = 64 MiB` scanline read via `take(expected+1)`; invalid color-type/bit-depth combos and unknown interlace methods rejected.
+- **Local game-data result:** `1.21.51.1` atlas grows 1,115 tiles / 1,024x288 / 50 issues -> 1,162 tiles / 1,024x304 / 3 issues; all 47 low-bit-depth/interlaced PNG fallback references resolve; remaining 3 issues are genuinely absent `cake.png` and `hanging_pale_moss_middle/tip.png`; ignored local `bol-client` non-cube tile test remains 40/40.
+- **Tests:** `bol-assets` 56 passed + 1 ignored local; 3 new PNG tests (low-bit-depth grayscale/palette/filters/tRNS, 16-bit RGBA/RGB/GA/grayscale exact tRNS, Adam7 RGBA + sub-byte palette) + invalid combo/rejection coverage.
+- **Docs/evidence:** `EV-070`, task `M2-009` (`IN_PROGRESS` until merge), parity `SYS-08`/`SYS-09`, roadmap, README, HANDOVER.
+- **Verification:** full 11-stage `tools/verify.sh` passed in 342s (`VERIFY_EXIT=0`, `/tmp/opencode/verify-m2-009.log`): 447 workspace tests passed (2 ignored local game-data tests, 0 failed) + 70 `bol-world --features leveldb-storage` tests passed; fmt, both clippy lints, layer/public-tree guards, locked builds, and hardware-GL 5-frame smoke. PR/merge pending.
+
 ## 2026-12-31 — M2-008: bounded TGA terrain texture decoding
 
 - **Decoder:** new `bol-assets::tga` bounded pure-Rust decoder (`MAX_TGA_BYTES` 8 MiB, `MAX_TGA_DIMENSION` 2048, `AssetError::Tga`): uncompressed/RLE true-color 16/24/32bpp and grayscale 8/16bpp, BGRA->RGBA, alpha-bit handling, bottom-left/top-left and horizontal origin flips, ID-field skip, optional trailing footer; rejects colormapped/unsupported types or depths, zero/oversized dimensions, and truncated/overrunning RLE.

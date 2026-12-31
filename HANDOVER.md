@@ -1,11 +1,19 @@
-# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-008` (`M2-001`..`M2-008` merged); PR #68 M3/M4 integration on `feat/pr68-integration`
+# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-008` (PR #81), `M2-009` in progress; PR #68 M3/M4 merged
 
 **Date:** 2026-12-31
-**Main verified at:** `527b9b6` (M2-008 merge, PR #81)
+**Main verified at:** `96b24fe` (PR #68 merge; prior `527b9b6` M2-008 merge, PR #81)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `feat/pr68-integration` (PR #68 integration based on `origin/main@527b9b6`; commit/push/PR update pending final verification and merge).
+**Active branch:** `feat/m2-009-png-edge-cases` (based on `origin/main@96b24fe`; full 11-stage verify passed, PR/merge pending).
 
-## 0. Latest: PR #68 M3/M4 integration (branch `feat/pr68-integration`)
+## 0. Latest: M2-009 PNG low-bit-depth, 16-bit, and Adam7 decoding (branch `feat/m2-009-png-edge-cases`)
+
+- **Decoder:** `bol-assets::png` now supports every valid texture-relevant PNG color-type/bit-depth combination: grayscale 1/2/4/8/16-bit, indexed palette 1/2/4/8-bit (PLTE/tRNS), RGB/gray+alpha/RGBA 8/16-bit; all five row filters with `bpp = ceil(bits_per_pixel/8)`; exact-bit-depth `tRNS` key validation/comparison (16-bit grayscale/RGB keys compared at full precision); palette alpha; and Adam7 seven-pass interlacing including sub-byte pass padding. 16-bit samples reduce to RGBA8 via their high byte. Decompressed scanline reads are bounded by `MAX_PNG_DECOMPRESSED_BYTES = 64 MiB` with `take(expected + 1)` so zlib bombs fail with a size-mismatch error; invalid color-type/bit-depth combinations and interlace methods >1 are rejected.
+- **Tests:** `bol-assets` 56 lib passed (+1 ignored local; +3 tests: 1/2/4-bit grayscale/palette with filters/tRNS, 16-bit RGBA/RGB/GA/grayscale exact tRNS, Adam7 RGBA 9x9 + 2-bit palette 5x3; rejection cases for invalid combinations/interlace/extra scanlines). Local `1.21.51.1` ignored atlas test now reports 1,162 tiles / 1,024x304 with only 3 issues (absent `cake.png`, `hanging_pale_moss_middle.png`, `hanging_pale_moss_tip.png`), resolving all 47 formerly failing low-bit-depth/interlaced PNG references (was 1,115 tiles / 1,024x288 / 50 issues); ignored local `bol-client` non-cube tile test still resolves 40/40.
+- **Verification:** full 11-stage `tools/verify.sh` passed in 342s (`VERIFY_EXIT=0`, `/tmp/opencode/verify-m2-009.log`): 447 workspace tests passed (2 ignored local game-data tests, 0 failed) + 70 `bol-world --features leveldb-storage` tests passed; fmt, both clippy lints, layer/public-tree guards, locked builds, and hardware-GL 5-frame smoke all pass.
+- **Docs/evidence:** `EV-070`, task-registry `M2-009`, parity `SYS-08`/`SYS-09`, roadmap/README/`PROGRESS.md`.
+- **Limitations / next:** no official-client visual comparison; PR/merge pending. Next M2 work: fixture blocks (torches/buttons/levers/ladders/fence gates), connected fences/walls/panes, biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`). Next M2 work: fixture blocks (torches/buttons/levers/ladders/fence gates), connected fences/walls/panes, biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`).
+
+## 0a. PR #68 M3/M4 integration (merged as `96b24fe`, `feat/pr68-integration` was rebased onto fork branch)
 
 - **What changed:** Ported only PR #68's unique M3/M4 capabilities onto latest `main` rather than merging PR #68 as-is. Kept main's `M1-005` online auth, `M2-001` network chunk pipeline, `M2-002` game-data atlas, `M2-003`/`M2-004` server scene/block visuals, `M2-005`..`M2-008` rendering, plus main's `bol-protocol` inventory/recipes/gameplay-UI codecs. Did **not** merge PR #68's duplicate `server_world.rs`, duplicate inventory/recipe types, duplicate session `LevelChunk` event, or its older auth implementation.
 - **Protocol (`bol-protocol`):** new `inventory_transaction.rs` (`InventoryTransaction` `0x1E`: legacy request slots, action source variants, Normal/Mismatch/UseItem/UseItemOnEntity/ReleaseItem data, `ItemInstance` via main `ItemStackWrapper`, finite/bounds checks) and `command.rs` (`CommandRequest` `0x4D`, `CommandOutput` `0x4F`, `CommandOrigin` `0..15`) pinned to `gophertunnel@e181313e71`. `bol-protocol` 42 unit + 5 integration tests.
