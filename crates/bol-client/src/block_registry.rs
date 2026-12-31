@@ -139,6 +139,9 @@ impl BlockVisuals {
                 let name_hash = fnv1_64_block_name(&state.name);
                 merged.push((state.name, state.states, state.network_hash, name_hash));
             }
+            // Geyser BlockRegistryPopulator appends custom states and sorts the
+            // merged list by unsigned FNV-1 64-bit name hash (EV-062), matching
+            // the protocol-766 client/server runtime-ID ordering.
             merged.sort_by_key(|entry| entry.3);
             for (index, (name, states, network_hash, _)) in merged.iter().enumerate() {
                 let (info, from_game_data) = resolve_block_info(name, states, assets);

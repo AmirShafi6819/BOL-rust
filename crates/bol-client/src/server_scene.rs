@@ -7,9 +7,11 @@
 //! window of stored columns into world-placed, neighbor-aware
 //! [`PlacedSubChunk`] meshes using the runtime [`BlockVisuals`]. Both meshing
 //! work and generated mesh bytes are budgeted so hostile or dense chunks cannot
-//! exhaust memory.
+//! exhaust memory, and the renderer advances scene meshing through bounded
+//! per-frame [`SceneMeshJob`] steps.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use bol_mesh::PackedChunkVertex;
 use bol_mesh::mesher::{SubChunkMesh, SubChunkNeighbors, mesh_subchunk};
@@ -29,6 +31,10 @@ pub(crate) const MAX_SCENE_HORIZONTAL_RADIUS_CHUNKS: i32 = 4;
 pub(crate) const MAX_SCENE_VERTICAL_RADIUS_SECTIONS: i32 = 4;
 /// Maximum estimated CPU/GPU mesh bytes generated for one server scene upload.
 pub(crate) const MAX_SCENE_MESH_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum candidate subchunks scanned per scene rebuild.
+pub(crate) const MAX_SCENE_CANDIDATES: usize = 256;
+/// Maximum non-empty subchunks emitted per scene rebuild.
+pub(crate) const MAX_SCENE_SUBCHUNKS: usize = 64;
 
 /// Budgets applied while meshing a server scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +42,8 @@ pub(crate) struct SceneMeshLimits {
     pub(crate) horizontal_radius_chunks: i32,
     pub(crate) vertical_radius_sections: i32,
     pub(crate) max_mesh_bytes: usize,
+    pub(crate) max_candidates: usize,
+    pub(crate) max_subchunks: usize,
 }
 
 impl Default for SceneMeshLimits {
@@ -44,8 +52,19 @@ impl Default for SceneMeshLimits {
             horizontal_radius_chunks: MAX_SCENE_HORIZONTAL_RADIUS_CHUNKS,
             vertical_radius_sections: MAX_SCENE_VERTICAL_RADIUS_SECTIONS,
             max_mesh_bytes: MAX_SCENE_MESH_BYTES,
+            max_candidates: MAX_SCENE_CANDIDATES,
+            max_subchunks: MAX_SCENE_SUBCHUNKS,
         }
     }
+}
+
+/// One subchunk selected for scene meshing, ordered nearest-first.
+#[derive(Debug, Clone, Copy)]
+struct SceneCandidate {
+    cx: i32,
+    cz: i32,
+    sy: i8,
+    distance_sq: f64,
 }
 
 /// Result of meshing the bounded camera-centered server scene window.
@@ -57,8 +76,41 @@ pub(crate) struct MeshedServerScene {
     pub(crate) mesh_bytes: usize,
     /// Number of stored subchunks inside the camera-centered window.
     pub(crate) candidate_subchunks: usize,
-    /// Whether the mesh byte budget stopped meshing before the window finished.
+    /// Number of candidate subchunks processed before stopping.
+    pub(crate) processed_candidates: usize,
+    /// Whether a candidate/subchunk/byte budget stopped meshing early.
     pub(crate) truncated: bool,
+}
+
+/// Resumable scene meshing state advanced by
+/// [`ServerChunkStore::step_scene_mesh`].
+#[derive(Debug)]
+pub(crate) struct SceneMeshJob {
+    candidates: Vec<SceneCandidate>,
+    next: usize,
+    entries: Vec<PlacedSubChunk>,
+    mesh_bytes: usize,
+    processed_candidates: usize,
+    truncated: bool,
+    limits: SceneMeshLimits,
+}
+
+impl SceneMeshJob {
+    /// Whether the job has finished (completed or stopped at a budget).
+    pub(crate) fn is_done(&self) -> bool {
+        self.next >= self.candidates.len() || self.truncated
+    }
+
+    /// Consumes the job into its meshed scene result.
+    pub(crate) fn into_result(self) -> MeshedServerScene {
+        MeshedServerScene {
+            entries: self.entries,
+            mesh_bytes: self.mesh_bytes,
+            candidate_subchunks: self.candidates.len(),
+            processed_candidates: self.processed_candidates,
+            truncated: self.truncated,
+        }
+    }
 }
 
 impl MeshedServerScene {
@@ -155,9 +207,11 @@ impl ServerChunkStore {
     ///
     /// Candidates are limited to `horizontal_radius_chunks` columns and
     /// `vertical_radius_sections` sections around the camera section and
-    /// visited nearest-first. Generated vertex + index bytes are capped at
-    /// `max_mesh_bytes`; once the next subchunk would exceed the budget meshing
-    /// stops and marks the result truncated.
+    /// visited nearest-first. Processing stops at `max_candidates`, at
+    /// `max_subchunks` emitted non-empty subchunks, or when the next mesh would
+    /// exceed `max_mesh_bytes`; the result marks truncation when a budget
+    /// stopped before the window finished.
+    #[cfg(test)]
     pub(crate) fn mesh_scene(
         &self,
         visuals: &BlockVisuals,
@@ -166,12 +220,85 @@ impl ServerChunkStore {
         self.mesh_scene_with_limits(visuals, camera_position, SceneMeshLimits::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn mesh_scene_with_limits(
         &self,
         visuals: &BlockVisuals,
         camera_position: [f32; 3],
         limits: SceneMeshLimits,
     ) -> MeshedServerScene {
+        let mut job = self.start_scene_mesh(camera_position, limits);
+        self.step_scene_mesh(visuals, &mut job, usize::MAX, Duration::from_secs(86_400));
+        job.into_result()
+    }
+
+    /// Creates a resumable meshing job for the current camera-centered window.
+    pub(crate) fn start_scene_mesh(
+        &self,
+        camera_position: [f32; 3],
+        limits: SceneMeshLimits,
+    ) -> SceneMeshJob {
+        let candidates = self.collect_scene_candidates(camera_position, limits);
+        SceneMeshJob {
+            candidates,
+            next: 0,
+            entries: Vec::new(),
+            mesh_bytes: 0,
+            processed_candidates: 0,
+            truncated: false,
+            limits,
+        }
+    }
+
+    /// Advances `job` by at most `max_candidates` candidates and roughly
+    /// `max_duration` (always processing at least one candidate per call).
+    /// Returns `true` when the job is complete or stopped at a budget.
+    pub(crate) fn step_scene_mesh(
+        &self,
+        visuals: &BlockVisuals,
+        job: &mut SceneMeshJob,
+        max_candidates: usize,
+        max_duration: Duration,
+    ) -> bool {
+        let started = Instant::now();
+        let mut processed_this_call = 0usize;
+        while !job.is_done() {
+            if job.entries.len() >= job.limits.max_subchunks
+                || job.processed_candidates >= job.limits.max_candidates
+            {
+                job.truncated = job.next < job.candidates.len();
+                break;
+            }
+            if processed_this_call > 0
+                && (started.elapsed() >= max_duration || processed_this_call >= max_candidates)
+            {
+                break;
+            }
+            let candidate = job.candidates[job.next];
+            job.next += 1;
+            job.processed_candidates += 1;
+            processed_this_call += 1;
+            let Some(placed) =
+                self.mesh_scene_candidate(visuals, candidate.cx, candidate.cz, candidate.sy)
+            else {
+                continue;
+            };
+            let bytes = MeshedServerScene::mesh_bytes(&placed.mesh);
+            if job.mesh_bytes.saturating_add(bytes) > job.limits.max_mesh_bytes {
+                job.truncated = true;
+                break;
+            }
+            job.mesh_bytes += bytes;
+            job.entries.push(placed);
+        }
+        job.is_done()
+    }
+
+    fn collect_scene_candidates(
+        &self,
+        camera_position: [f32; 3],
+        limits: SceneMeshLimits,
+    ) -> Vec<SceneCandidate> {
         let camera_position = if camera_position
             .iter()
             .all(|coordinate| coordinate.is_finite())
@@ -204,65 +331,63 @@ impl ServerChunkStore {
                 let offset_y = center_y - f64::from(camera_position[1]);
                 let offset_z = center_z - f64::from(camera_position[2]);
                 let distance_sq = offset_x * offset_x + offset_y * offset_y + offset_z * offset_z;
-                candidates.push((distance_sq, cx, cz, sy));
+                candidates.push(SceneCandidate {
+                    cx,
+                    cz,
+                    sy,
+                    distance_sq,
+                });
             }
         }
         candidates.sort_by(|left, right| {
-            left.0
-                .total_cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.cmp(&right.2))
-                .then_with(|| left.3.cmp(&right.3))
+            left.distance_sq
+                .total_cmp(&right.distance_sq)
+                .then_with(|| left.cx.cmp(&right.cx))
+                .then_with(|| left.cz.cmp(&right.cz))
+                .then_with(|| left.sy.cmp(&right.sy))
         });
-        let candidate_subchunks = candidates.len();
-        let mut entries = Vec::new();
-        let mut mesh_bytes = 0usize;
-        let mut truncated = false;
-        for (_, cx, cz, sy) in candidates {
-            let Some(storage) = self.storage_at(cx, cz, sy) else {
-                continue;
-            };
-            let neighbors = SubChunkNeighbors {
-                down: sy
-                    .checked_sub(1)
-                    .and_then(|neighbor_y| self.storage_at(cx, cz, neighbor_y)),
-                up: sy
-                    .checked_add(1)
-                    .and_then(|neighbor_y| self.storage_at(cx, cz, neighbor_y)),
-                north: cz
-                    .checked_sub(1)
-                    .and_then(|neighbor_z| self.storage_at(cx, neighbor_z, sy)),
-                south: cz
-                    .checked_add(1)
-                    .and_then(|neighbor_z| self.storage_at(cx, neighbor_z, sy)),
-                west: cx
-                    .checked_sub(1)
-                    .and_then(|neighbor_x| self.storage_at(neighbor_x, cz, sy)),
-                east: cx
-                    .checked_add(1)
-                    .and_then(|neighbor_x| self.storage_at(neighbor_x, cz, sy)),
-            };
-            let mesh = mesh_subchunk(storage, neighbors, |entry| visuals.resolve(entry));
-            let bytes = MeshedServerScene::mesh_bytes(&mesh);
-            if bytes == 0 {
-                continue;
-            }
-            if mesh_bytes.saturating_add(bytes) > limits.max_mesh_bytes {
-                truncated = true;
-                break;
-            }
-            mesh_bytes += bytes;
-            entries.push(PlacedSubChunk {
-                origin: [cx as f32 * 16.0, sy as f32 * 16.0, cz as f32 * 16.0],
-                mesh,
-            });
+        candidates
+    }
+
+    fn mesh_scene_candidate(
+        &self,
+        visuals: &BlockVisuals,
+        cx: i32,
+        cz: i32,
+        sy: i8,
+    ) -> Option<PlacedSubChunk> {
+        let storage = self.storage_at(cx, cz, sy)?;
+        let neighbors = SubChunkNeighbors {
+            down: sy
+                .checked_sub(1)
+                .and_then(|neighbor_y| self.storage_at(cx, cz, neighbor_y)),
+            up: sy
+                .checked_add(1)
+                .and_then(|neighbor_y| self.storage_at(cx, cz, neighbor_y)),
+            north: cz
+                .checked_sub(1)
+                .and_then(|neighbor_z| self.storage_at(cx, neighbor_z, sy)),
+            south: cz
+                .checked_add(1)
+                .and_then(|neighbor_z| self.storage_at(cx, neighbor_z, sy)),
+            west: cx
+                .checked_sub(1)
+                .and_then(|neighbor_x| self.storage_at(neighbor_x, cz, sy)),
+            east: cx
+                .checked_add(1)
+                .and_then(|neighbor_x| self.storage_at(neighbor_x, cz, sy)),
+        };
+        let mesh = mesh_subchunk(storage, neighbors, |entry| visuals.resolve(entry));
+        if mesh.opaque.vertices.is_empty()
+            && mesh.cutout.vertices.is_empty()
+            && mesh.translucent.vertices.is_empty()
+        {
+            return None;
         }
-        MeshedServerScene {
-            entries,
-            mesh_bytes,
-            candidate_subchunks,
-            truncated,
-        }
+        Some(PlacedSubChunk {
+            origin: [cx as f32 * 16.0, sy as f32 * 16.0, cz as f32 * 16.0],
+            mesh,
+        })
     }
 }
 
@@ -439,9 +564,8 @@ mod tests {
             &visuals,
             [0.0, 65.0, 0.0],
             SceneMeshLimits {
-                horizontal_radius_chunks: 4,
-                vertical_radius_sections: 4,
                 max_mesh_bytes: single_bytes,
+                ..SceneMeshLimits::default()
             },
         );
         assert!(limited.truncated);
@@ -453,9 +577,8 @@ mod tests {
             &visuals,
             [0.0, 65.0, 0.0],
             SceneMeshLimits {
-                horizontal_radius_chunks: 4,
-                vertical_radius_sections: 4,
                 max_mesh_bytes: single_bytes - 1,
+                ..SceneMeshLimits::default()
             },
         );
         assert!(too_small.truncated);
@@ -478,12 +601,52 @@ mod tests {
             &visuals,
             [0.0, 65.0, 0.0],
             SceneMeshLimits {
-                horizontal_radius_chunks: 4,
-                vertical_radius_sections: 4,
                 max_mesh_bytes: 1,
+                ..SceneMeshLimits::default()
             },
         );
         assert!(dense_scene.truncated);
         assert!(dense_scene.entries.is_empty());
+    }
+
+    #[test]
+    fn progressive_scene_mesh_bounds_work_per_step_and_caps_candidates() {
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        for cx in 0..4 {
+            store.insert(
+                [cx, 0],
+                column_with_storage(cx, 0, 4, storage_with_block(0, 0, 0, VANILLA_STONE)),
+            );
+        }
+        let limits = SceneMeshLimits {
+            max_candidates: 2,
+            max_subchunks: 64,
+            ..SceneMeshLimits::default()
+        };
+        let mut job = store.start_scene_mesh([0.0, 65.0, 0.0], limits);
+        assert!(!store.step_scene_mesh(&visuals, &mut job, 1, Duration::from_secs(60)));
+        assert_eq!(job.processed_candidates, 1);
+        assert!(store.step_scene_mesh(&visuals, &mut job, 1, Duration::from_secs(60)));
+        assert_eq!(job.processed_candidates, 2);
+        let scene = job.into_result();
+        assert!(scene.truncated);
+        assert_eq!(scene.candidate_subchunks, 4);
+        assert_eq!(scene.processed_candidates, 2);
+        assert_eq!(scene.entries.len(), 2);
+
+        let mut job = store.start_scene_mesh(
+            [0.0, 65.0, 0.0],
+            SceneMeshLimits {
+                max_candidates: 4,
+                max_subchunks: 1,
+                ..SceneMeshLimits::default()
+            },
+        );
+        assert!(store.step_scene_mesh(&visuals, &mut job, 4, Duration::from_secs(60)));
+        let scene = job.into_result();
+        assert!(scene.truncated);
+        assert_eq!(scene.entries.len(), 1);
+        assert_eq!(scene.processed_candidates, 1);
     }
 }

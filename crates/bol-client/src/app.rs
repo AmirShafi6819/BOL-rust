@@ -44,7 +44,7 @@ use crate::block_registry::BlockVisuals;
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
 use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
-use crate::server_scene::ServerChunkStore;
+use crate::server_scene::{SceneMeshJob, SceneMeshLimits, ServerChunkStore};
 use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS, StreamUpdate};
 
 /// Default inner window width in logical pixels.
@@ -61,6 +61,10 @@ pub const INITIAL_CAMERA_PITCH: f32 = -0.38;
 pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
+/// Per-frame time budget for incremental server scene meshing.
+const SCENE_MESH_STEP_TIME_BUDGET: Duration = Duration::from_millis(4);
+/// Maximum candidate subchunks meshed per frame during scene rebuilding.
+const SCENE_MESH_STEP_CANDIDATES: usize = 8;
 /// Default offline-mode username used with `--server` when `--username` is absent.
 pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
 /// `resource_pack_type::RESOURCES` from protocol 766 (`ResourcePackDataInfo`).
@@ -491,6 +495,7 @@ struct ClientApp {
     block_visuals: Option<BlockVisuals>,
     server_scene_dirty: bool,
     server_scene_center: Option<[i32; 3]>,
+    server_scene_job: Option<(SceneMeshJob, [i32; 3])>,
     pending_spawn_view: Option<([f32; 3], f32, f32)>,
 }
 
@@ -524,6 +529,7 @@ impl ClientApp {
             block_visuals: None,
             server_scene_dirty: false,
             server_scene_center: None,
+            server_scene_job: None,
             pending_spawn_view: None,
         }
     }
@@ -607,6 +613,7 @@ impl ClientApp {
         self.received_chunks.clear();
         self.block_visuals = None;
         self.server_scene_center = None;
+        self.server_scene_job = None;
         self.pending_spawn_view = None;
         self.server_scene_dirty = false;
         self.mesh_count = 0;
@@ -628,6 +635,7 @@ impl ClientApp {
         self.block_visuals = Some(visuals);
         self.server_scene_dirty = false;
         self.server_scene_center = None;
+        self.server_scene_job = None;
         self.pending_spawn_view =
             Some((start_game.player_position, start_game.yaw, start_game.pitch));
     }
@@ -918,14 +926,41 @@ impl ClientApp {
                 (camera.position.y / 16.0).floor() as i32,
                 (camera.position.z / 16.0).floor() as i32,
             ];
+            let camera_position = [camera.position.x, camera.position.y, camera.position.z];
             let scene_center_changed = self.server_scene_center != Some(camera_section);
-            if (self.server_scene_dirty || scene_center_changed)
+            let job_matches_center = self
+                .server_scene_job
+                .as_ref()
+                .is_some_and(|(_, center)| *center == camera_section);
+            if !self.received_chunks.is_empty()
+                && (self.server_scene_dirty || (scene_center_changed && !job_matches_center))
+                && let Some(_visuals) = &self.block_visuals
+            {
+                self.server_scene_job = Some((
+                    self.received_chunks
+                        .start_scene_mesh(camera_position, SceneMeshLimits::default()),
+                    camera_section,
+                ));
+                self.server_scene_dirty = false;
+            }
+            let mut completed_center = None;
+            if let Some((job, job_center)) = self.server_scene_job.as_mut()
                 && let Some(visuals) = &self.block_visuals
             {
-                let scene = self.received_chunks.mesh_scene(
+                let done = self.received_chunks.step_scene_mesh(
                     visuals,
-                    [camera.position.x, camera.position.y, camera.position.z],
+                    job,
+                    SCENE_MESH_STEP_CANDIDATES,
+                    SCENE_MESH_STEP_TIME_BUDGET,
                 );
+                if done {
+                    completed_center = Some(*job_center);
+                }
+            }
+            if let Some(center) = completed_center
+                && let Some((job, _)) = self.server_scene_job.take()
+            {
+                let scene = job.into_result();
                 let subchunk_count = scene.entries.len();
                 let mesh_count = match renderer.upload_subchunk_meshes_placed(&scene.entries) {
                     Ok(count) => count,
@@ -936,13 +971,14 @@ impl ClientApp {
                     }
                 };
                 println!(
-                    "bol-client: server scene: {} subchunk(s), {} mesh bucket(s) (opaque={} cutout={} translucent={}) [{} mesh bytes, {} candidate(s) in window{}]",
+                    "bol-client: server scene: {} subchunk(s), {} mesh bucket(s) (opaque={} cutout={} translucent={}) [{} mesh bytes, {}/{} candidate(s) processed/in window{}]",
                     subchunk_count,
                     mesh_count,
                     renderer.mesh_count_for_pass(MaterialPass::Opaque),
                     renderer.mesh_count_for_pass(MaterialPass::Cutout),
                     renderer.mesh_count_for_pass(MaterialPass::Translucent),
                     scene.mesh_bytes,
+                    scene.processed_candidates,
                     scene.candidate_subchunks,
                     if scene.truncated {
                         ", budget truncated"
@@ -953,7 +989,7 @@ impl ClientApp {
                 self.mesh_count = mesh_count;
                 self.subchunk_count = subchunk_count;
                 self.server_scene_dirty = false;
-                self.server_scene_center = Some(camera_section);
+                self.server_scene_center = Some(center);
             }
         } else if let Some(streamer) = self.streamer.as_mut()
             && let Some(update) =
