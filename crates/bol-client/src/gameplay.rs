@@ -663,7 +663,14 @@ impl CraftingBook {
             if rw != width || usize::from(rw) * usize::from(rh) != items.len() {
                 return false;
             }
-            recipe.ingredients.as_slice() == items
+            recipe.ingredients.len() == items.len()
+                && recipe
+                    .ingredients
+                    .iter()
+                    .zip(items)
+                    .all(|(&(id, meta), &(actual, value))| {
+                        id == actual && (meta == value || meta == 0x7fff)
+                    })
         })
     }
 
@@ -1096,6 +1103,19 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn shaped_metadata_wildcard_still_checks_item_identity() {
+        let mut book = CraftingBook::default();
+        book.insert(CraftRecipe {
+            network_id: 3,
+            ingredients: vec![(5, 0x7fff)],
+            output: (8, 0, 1),
+            grid: Some((1, 1)),
+        });
+        assert!(book.match_shaped(1, &[(5, 4)]).is_some());
+        assert!(book.match_shaped(1, &[(4, 4)]).is_none());
     }
 
     #[test]
