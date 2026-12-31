@@ -24,7 +24,7 @@ registered `bol-render` (`L4`) -> `bol-mesh` (`L3`) and `IMPL-013` added
 | 3 | `bol-mesh` | `bol-world` |
 | 3 | `bol-cli` | `bol-core`, `bol-raknet` |
 | 4 | `bol-render` | `bol-core`, `bol-mesh`, `bol-assets` |
-| 5 | `bol-client` | `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core`, `bol-session` |
+| 5 | `bol-client` | `bol-render`, `bol-mesh`, `bol-world`, `bol-assets`, `bol-core`, `bol-session`, `bol-physics`, `bol-protocol`, `bol-nbt` (+ `serde_json` external, ADR-0010) |
 
 Planned crates not yet in the registry: `bol-audio`, `bol-ui` (future platform
 layers). `bol-game` (layer 3) hosts server-authoritative gameplay state
@@ -43,9 +43,12 @@ layers). `bol-game` (layer 3) hosts server-authoritative gameplay state
   `winit 0.30`), isolated so changes in protocol/world/physics never recompile
   `wgpu`/`winit`.
 - **Layer 5 (`bol-client`):** depends on `bol-render`, `bol-mesh`,
-  `bol-world`, `bol-assets`, and (since ADR-0009) `bol-session` to host the
-  persistent main-thread winit run loop while networking runs on a background
-  worker (plus future game state).
+  `bol-world`, `bol-assets`, (since ADR-0009) `bol-session`, and (since
+  ADR-0010) `bol-physics`, `bol-protocol`, `bol-nbt`, plus `serde_json` for
+  modal forms, to host the persistent main-thread winit run loop while
+  networking runs on a background worker, with client-side movement/collision
+  queries and gameplay state (HUD/chat/inventory/forms state is not yet
+  rendered natively).
 
 ## Low-RAM Build Strategy
 

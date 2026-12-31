@@ -6,11 +6,17 @@
 //! - Bounded `PlayerAuthInput` rewind-and-replay history buffer
 
 pub mod aabb;
+pub mod controller;
 pub mod mining;
 pub mod movement;
 pub mod rewind;
 
 pub use aabb::{Aabb, MoveCollisionResult, Vec3f, move_with_auto_step};
+pub use controller::{
+    BlockWorld, CLIMB_DOWN_VELOCITY, CLIMB_UP_VELOCITY, ControllerStep, MAX_CORRECTION_COORDINATE,
+    MAX_CORRECTION_VELOCITY, MAX_SWIM_VERTICAL_SPEED, PlayerController, SWIM_DOWN_VELOCITY,
+    SWIM_UP_VELOCITY, WATER_DRAG,
+};
 pub use mining::{MiningContext, MiningOutcome, compute_mining_ticks};
 pub use movement::{PlayerPose, PlayerState, StepInput, step_player};
 pub use rewind::{HistoryFrame, RewindBuffer};

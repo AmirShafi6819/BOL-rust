@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use bol_mesh::PackedChunkVertex;
-use bol_mesh::mesher::{SubChunkMesh, SubChunkNeighbors, mesh_subchunk};
+use bol_mesh::mesher::{BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk};
+use bol_protocol::{UBlockPos, UpdateBlock};
 use bol_render::renderer::PlacedSubChunk;
 use bol_world::ChunkColumn;
-use bol_world::subchunk::PalettedStorage;
+use bol_world::subchunk::{PaletteEntry, PalettedStorage, SUBCHUNK_VOLUME, yzx_index};
 
 use crate::block_registry::BlockVisuals;
 
@@ -192,6 +193,83 @@ impl ServerChunkStore {
             .get(&sy)?
             .layers
             .first()
+    }
+
+    /// Returns the layer-0 palette entry at world block coordinates.
+    pub(crate) fn block_entry(&self, x: i32, y: i32, z: i32) -> Option<&PaletteEntry> {
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        let sy = i8::try_from(y.div_euclid(16)).ok()?;
+        let storage = self.storage_at(cx, cz, sy)?;
+        storage.get(
+            x.rem_euclid(16) as usize,
+            y.rem_euclid(16) as usize,
+            z.rem_euclid(16) as usize,
+        )
+    }
+
+    /// Returns the network runtime ID at world block coordinates, when a
+    /// loaded runtime palette entry exists there.
+    pub(crate) fn block_runtime_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        match self.block_entry(x, y, z)? {
+            PaletteEntry::Runtime(id) => Some(*id as u32),
+            PaletteEntry::Persistent(_) => None,
+        }
+    }
+
+    /// Applies one `UpdateBlock` packet to the stored chunks.
+    ///
+    /// Returns `Ok(false)` when the target chunk/section/layer is not loaded
+    /// and an error when the packet asks for an unsupported layer.
+    pub(crate) fn apply_update_block(
+        &mut self,
+        packet: &UpdateBlock,
+    ) -> Result<bool, &'static str> {
+        let layer = usize::try_from(packet.layer).map_err(|_| "update layer out of range")?;
+        if layer > 1 {
+            return Err("update layer out of range");
+        }
+        self.set_block(
+            packet.position.x,
+            packet.position.y,
+            packet.position.z,
+            layer,
+            packet.new_block_runtime_id as i32,
+        )
+    }
+
+    /// Sets a runtime block state in a loaded chunk layer. Returns `Ok(false)`
+    /// when the target chunk, section, or layer is not loaded.
+    pub(crate) fn set_block(
+        &mut self,
+        world_x: i32,
+        world_y: i32,
+        world_z: i32,
+        layer: usize,
+        runtime_id: i32,
+    ) -> Result<bool, &'static str> {
+        let cx = world_x.div_euclid(16);
+        let cz = world_z.div_euclid(16);
+        let Ok(sy) = i8::try_from(world_y.div_euclid(16)) else {
+            return Ok(false);
+        };
+        let Some(column) = self.columns.get_mut(&[cx, cz]) else {
+            return Ok(false);
+        };
+        let Some(subchunk) = column.subchunks.get_mut(&sy) else {
+            return Ok(false);
+        };
+        let Some(storage) = subchunk.layers.get_mut(layer) else {
+            return Ok(false);
+        };
+        set_storage_runtime_block(
+            storage,
+            world_x.rem_euclid(16) as usize,
+            world_y.rem_euclid(16) as usize,
+            world_z.rem_euclid(16) as usize,
+            runtime_id,
+        )?;
+        Ok(true)
     }
 
     /// Meshes a bounded, camera-centered window of stored subchunks with all
@@ -376,6 +454,301 @@ impl ServerChunkStore {
     }
 }
 
+/// Read-only world view over the bounded server chunk store and active block
+/// visuals, providing block queries, raycasting, and collision sampling for
+/// player physics and block interaction.
+pub(crate) struct ServerWorldView<'a> {
+    store: &'a ServerChunkStore,
+    visuals: &'a BlockVisuals,
+}
+
+impl<'a> ServerWorldView<'a> {
+    pub(crate) fn new(store: &'a ServerChunkStore, visuals: &'a BlockVisuals) -> Self {
+        Self { store, visuals }
+    }
+
+    /// Block identifier name at world coordinates, when loaded.
+    pub(crate) fn block_name(&self, x: i32, y: i32, z: i32) -> Option<&str> {
+        let entry = self.store.block_entry(x, y, z)?;
+        self.visuals.block_name(entry)
+    }
+
+    /// Network runtime ID at world coordinates, when a runtime entry exists.
+    pub(crate) fn block_runtime_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        self.store.block_runtime_id(x, y, z)
+    }
+
+    /// Whether the block at world coordinates is solid for collision and
+    /// raycast targeting.
+    pub(crate) fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        let Some(entry) = self.store.block_entry(x, y, z) else {
+            return false;
+        };
+        matches!(
+            self.visuals.resolve(entry).layer,
+            BlockRenderLayer::Opaque | BlockRenderLayer::Cutout
+        )
+    }
+
+    /// Whether the block at world coordinates is air (including air variants).
+    pub(crate) fn is_air(&self, x: i32, y: i32, z: i32) -> bool {
+        let Some(entry) = self.store.block_entry(x, y, z) else {
+            return false;
+        };
+        self.visuals.is_air(entry)
+    }
+
+    /// Whether the block at world coordinates is water.
+    pub(crate) fn is_water_at(&self, x: i32, y: i32, z: i32) -> bool {
+        matches!(
+            self.block_name(x, y, z)
+                .map(|name| name.strip_prefix("minecraft:").unwrap_or(name)),
+            Some("water" | "flowing_water" | "bubble_column")
+        )
+    }
+
+    /// Whether the block at world coordinates is climbable (ladder/vine/scaffolding).
+    pub(crate) fn is_climbable_at(&self, x: i32, y: i32, z: i32) -> bool {
+        let Some(name) = self.block_name(x, y, z) else {
+            return false;
+        };
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        short == "ladder" || short == "vine" || short == "scaffolding" || short.ends_with("_vine")
+    }
+
+    /// Returns full-cube collision AABBs intersecting the broadphase box.
+    pub(crate) fn collision_aabbs(
+        &self,
+        min: bol_physics::Vec3f,
+        max: bol_physics::Vec3f,
+    ) -> Vec<bol_physics::Aabb> {
+        if ![min.x, min.y, min.z, max.x, max.y, max.z]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Vec::new();
+        }
+        let x0 = min.x.floor() as i32;
+        let x1 = max.x.ceil() as i32;
+        let y0 = min.y.floor() as i32;
+        let y1 = max.y.ceil() as i32;
+        let z0 = min.z.floor() as i32;
+        let z1 = max.z.ceil() as i32;
+        let mut out = Vec::new();
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    if self.is_solid(x, y, z) {
+                        out.push(bol_physics::Aabb::new(
+                            bol_physics::Vec3f::new(x as f32, y as f32, z as f32),
+                            bol_physics::Vec3f::new((x + 1) as f32, (y + 1) as f32, (z + 1) as f32),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Casts a ray from `origin` in the Bedrock look direction described by
+    /// `yaw_deg` and `pitch_deg` (Bedrock degrees: yaw `0` faces `+Z` and
+    /// positive pitch looks down) and returns the first solid block hit within
+    /// `max_distance`, together with the hit face (`0` down, `1` up, `2`
+    /// north, `3` south, `4` west, `5` east) and runtime ID.
+    pub(crate) fn raycast_block(
+        &self,
+        origin: [f32; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        max_distance: f32,
+    ) -> Option<(UBlockPos, i32, u32)> {
+        if !origin.iter().all(|value| value.is_finite())
+            || !yaw_deg.is_finite()
+            || !pitch_deg.is_finite()
+            || !max_distance.is_finite()
+            || max_distance < 0.0
+        {
+            return None;
+        }
+        let yaw = yaw_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = pitch.sin_cos();
+        let dir = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch];
+        if dir.iter().all(|value| value.abs() < f32::EPSILON) {
+            return None;
+        }
+
+        let mut x = origin[0].floor() as i32;
+        let mut y = origin[1].floor() as i32;
+        let mut z = origin[2].floor() as i32;
+
+        let step_x = if dir[0] > 0.0 { 1 } else { -1 };
+        let step_y = if dir[1] > 0.0 { 1 } else { -1 };
+        let step_z = if dir[2] > 0.0 { 1 } else { -1 };
+
+        let t_delta_x = if dir[0].abs() < f32::EPSILON {
+            f32::INFINITY
+        } else {
+            (1.0 / dir[0]).abs()
+        };
+        let t_delta_y = if dir[1].abs() < f32::EPSILON {
+            f32::INFINITY
+        } else {
+            (1.0 / dir[1]).abs()
+        };
+        let t_delta_z = if dir[2].abs() < f32::EPSILON {
+            f32::INFINITY
+        } else {
+            (1.0 / dir[2]).abs()
+        };
+
+        let mut t_max_x = if dir[0] > 0.0 {
+            ((x + 1) as f32 - origin[0]) / dir[0]
+        } else if dir[0] < 0.0 {
+            (origin[0] - x as f32) / -dir[0]
+        } else {
+            f32::INFINITY
+        };
+        let mut t_max_y = if dir[1] > 0.0 {
+            ((y + 1) as f32 - origin[1]) / dir[1]
+        } else if dir[1] < 0.0 {
+            (origin[1] - y as f32) / -dir[1]
+        } else {
+            f32::INFINITY
+        };
+        let mut t_max_z = if dir[2] > 0.0 {
+            ((z + 1) as f32 - origin[2]) / dir[2]
+        } else if dir[2] < 0.0 {
+            (origin[2] - z as f32) / -dir[2]
+        } else {
+            f32::INFINITY
+        };
+
+        let mut distance = 0.0_f32;
+        let mut last_face = 1;
+        loop {
+            if distance > max_distance {
+                return None;
+            }
+            if self.is_solid(x, y, z) {
+                let runtime_id = self.block_runtime_id(x, y, z).unwrap_or(0);
+                return Some((UBlockPos::new(x, y, z), last_face, runtime_id));
+            }
+            if t_max_x <= t_max_y && t_max_x <= t_max_z {
+                x = x.saturating_add(step_x);
+                distance = t_max_x;
+                t_max_x += t_delta_x;
+                last_face = if step_x > 0 { 4 } else { 5 };
+            } else if t_max_y <= t_max_z {
+                y = y.saturating_add(step_y);
+                distance = t_max_y;
+                t_max_y += t_delta_y;
+                last_face = if step_y > 0 { 0 } else { 1 };
+            } else {
+                z = z.saturating_add(step_z);
+                distance = t_max_z;
+                t_max_z += t_delta_z;
+                last_face = if step_z > 0 { 2 } else { 3 };
+            }
+            if !distance.is_finite() {
+                return None;
+            }
+        }
+    }
+}
+
+impl bol_physics::BlockWorld for ServerWorldView<'_> {
+    fn colliders(
+        &self,
+        min: bol_physics::Vec3f,
+        max: bol_physics::Vec3f,
+    ) -> Vec<bol_physics::Aabb> {
+        self.collision_aabbs(min, max)
+    }
+
+    fn is_in_water(&self, position: bol_physics::Vec3f) -> bool {
+        self.is_water_at(
+            position.x.floor() as i32,
+            position.y.floor() as i32,
+            position.z.floor() as i32,
+        )
+    }
+
+    fn is_climbable(&self, position: bol_physics::Vec3f) -> bool {
+        self.is_climbable_at(
+            position.x.floor() as i32,
+            position.y.floor() as i32,
+            position.z.floor() as i32,
+        )
+    }
+}
+
+/// Updates one block inside a runtime paletted storage, growing the palette
+/// and widening `bits_per_block` when needed. Returns an error for malformed
+/// storage or persistent (non-runtime) layers.
+pub(crate) fn set_storage_runtime_block(
+    storage: &mut PalettedStorage,
+    x: usize,
+    y: usize,
+    z: usize,
+    runtime_id: i32,
+) -> Result<(), &'static str> {
+    if x >= 16 || y >= 16 || z >= 16 {
+        return Err("local block coordinate out of range");
+    }
+    if !storage.is_runtime {
+        return Err("persistent storage layer cannot store runtime ids");
+    }
+    if storage.indices.len() != SUBCHUNK_VOLUME {
+        return Err("storage index count is not 4096");
+    }
+    let palette_index = match storage
+        .palette
+        .iter()
+        .position(|entry| matches!(entry, PaletteEntry::Runtime(id) if *id == runtime_id))
+    {
+        Some(index) => index,
+        None => {
+            if storage.palette.len() >= SUBCHUNK_VOLUME {
+                return Err("palette is full");
+            }
+            storage.palette.push(PaletteEntry::Runtime(runtime_id));
+            storage.palette.len() - 1
+        }
+    };
+    let required_bpb = bits_for_palette_len(storage.palette.len());
+    if required_bpb > storage.bits_per_block {
+        storage.bits_per_block = required_bpb;
+    }
+    let feature_index = yzx_index(x, y, z);
+    storage.indices[feature_index] =
+        u16::try_from(palette_index).map_err(|_| "palette index overflow")?;
+    Ok(())
+}
+
+fn bits_for_palette_len(len: usize) -> u8 {
+    if len <= 1 {
+        0
+    } else if len == 2 {
+        1
+    } else if len <= 4 {
+        2
+    } else if len <= 8 {
+        3
+    } else if len <= 16 {
+        4
+    } else if len <= 32 {
+        5
+    } else if len <= 64 {
+        6
+    } else if len <= 256 {
+        8
+    } else {
+        16
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +760,7 @@ mod tests {
     const VANILLA_AIR: i32 = 11_996;
     const VANILLA_STONE: i32 = 2_403;
     const VANILLA_LEAVES: i32 = 2_623;
+    const VANILLA_WATER: i32 = 8_785;
 
     fn test_column(x: i32, z: i32) -> ChunkColumn {
         ChunkColumn::new(
@@ -592,6 +966,169 @@ mod tests {
         );
         assert!(dense_scene.truncated);
         assert!(dense_scene.entries.is_empty());
+    }
+
+    #[test]
+    fn world_view_queries_names_updates_raycast_and_collisions() {
+        use bol_physics::BlockWorld as _;
+
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE)),
+        );
+        let view = ServerWorldView::new(&store, &visuals);
+        assert_eq!(view.block_name(0, 0, 0), Some("minecraft:stone"));
+        assert_eq!(view.block_runtime_id(0, 0, 0), Some(VANILLA_STONE as u32));
+        assert!(view.is_solid(0, 0, 0));
+        assert!(!view.is_air(0, 0, 0));
+        assert!(!view.is_solid(1, 0, 0));
+        assert!(view.is_air(1, 0, 0));
+
+        // 0.5 block-relative-in-cell origin above the block, straight down.
+        let raycast_origin = [0.5, 2.5, 0.5];
+        assert_eq!(
+            view.raycast_block(raycast_origin, 0.0, 90.0, 6.0),
+            Some((UBlockPos::new(0, 0, 0), 1, VANILLA_STONE as u32))
+        );
+        assert_eq!(view.raycast_block(raycast_origin, 0.0, 90.0, 1.0), None);
+        assert_eq!(view.raycast_block(raycast_origin, 0.0, 0.0, 6.0), None);
+
+        let colliders = view.colliders(
+            bol_physics::Vec3f::new(-1.0, -1.0, -1.0),
+            bol_physics::Vec3f::new(2.0, 2.0, 2.0),
+        );
+        assert_eq!(colliders.len(), 1);
+        assert_eq!(colliders[0].min.x, 0.0);
+        assert_eq!(colliders[0].max.y, 1.0);
+
+        // Local edits and authoritative updates share the same storage path.
+        assert_eq!(store.set_block(0, 0, 0, 0, VANILLA_AIR), Ok(true));
+        assert_eq!(store.block_runtime_id(0, 0, 0), Some(VANILLA_AIR as u32));
+        let view = ServerWorldView::new(&store, &visuals);
+        assert!(view.is_air(0, 0, 0));
+        assert!(view.block_name(0, 0, 0) == Some("minecraft:air"));
+        let update = UpdateBlock {
+            position: UBlockPos::new(0, 0, 0),
+            new_block_runtime_id: VANILLA_STONE as u32,
+            flags: 0,
+            layer: 0,
+        };
+        assert_eq!(store.apply_update_block(&update), Ok(true));
+        assert_eq!(store.block_runtime_id(0, 0, 0), Some(VANILLA_STONE as u32));
+        assert_eq!(
+            store.apply_update_block(&UpdateBlock {
+                position: UBlockPos::new(100, 0, 0),
+                new_block_runtime_id: VANILLA_STONE as u32,
+                flags: 0,
+                layer: 0,
+            }),
+            Ok(false)
+        );
+        assert!(
+            store
+                .apply_update_block(&UpdateBlock {
+                    position: UBlockPos::new(0, 0, 0),
+                    new_block_runtime_id: VANILLA_STONE as u32,
+                    flags: 0,
+                    layer: 2,
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn world_view_detects_water_and_persistent_climbables() {
+        use bol_nbt::Tag;
+        use bol_physics::BlockWorld as _;
+
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(0, 0, 0, VANILLA_WATER)),
+        );
+        let view = ServerWorldView::new(&store, &visuals);
+        assert_eq!(view.block_name(0, 0, 0), Some("minecraft:water"));
+        assert!(view.is_water_at(0, 0, 0));
+        assert!(!view.is_solid(0, 0, 0));
+        assert!(view.is_in_water(bol_physics::Vec3f::new(0.5, 0.5, 0.5)));
+
+        let mut indices = vec![0u16; SUBCHUNK_VOLUME];
+        indices[yzx_index(1, 0, 0)] = 1;
+        let persistent = PalettedStorage {
+            is_runtime: false,
+            bits_per_block: 1,
+            palette: vec![
+                PaletteEntry::Persistent(BTreeMap::from([(
+                    "name".to_owned(),
+                    Tag::String("minecraft:air".to_owned()),
+                )])),
+                PaletteEntry::Persistent(BTreeMap::from([(
+                    "name".to_owned(),
+                    Tag::String("minecraft:ladder".to_owned()),
+                )])),
+            ],
+            indices,
+        };
+        let mut column = test_column(0, 0);
+        column
+            .set_subchunk(
+                0,
+                SubChunk {
+                    version: 8,
+                    subchunk_y: None,
+                    layers: vec![persistent],
+                },
+            )
+            .unwrap();
+        let mut store = ServerChunkStore::new();
+        store.insert([0, 0], column);
+        let view = ServerWorldView::new(&store, &visuals);
+        assert_eq!(view.block_name(1, 0, 0), Some("minecraft:ladder"));
+        assert!(view.is_climbable_at(1, 0, 0));
+        assert!(!view.is_climbable_at(0, 0, 0));
+        assert!(view.is_climbable(bol_physics::Vec3f::new(1.5, 0.5, 0.5)));
+        assert!(store.set_block(1, 0, 0, 0, VANILLA_AIR).is_err());
+    }
+
+    #[test]
+    fn storage_palette_growth_widens_bits_and_rejects_invalid_writes() {
+        let mut storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 0,
+            palette: vec![PaletteEntry::Runtime(VANILLA_AIR)],
+            indices: vec![0; SUBCHUNK_VOLUME],
+        };
+        assert!(set_storage_runtime_block(&mut storage, 0, 0, 0, 1).is_ok());
+        assert_eq!(storage.bits_per_block, 1);
+        assert!(set_storage_runtime_block(&mut storage, 1, 0, 0, 2).is_ok());
+        assert_eq!(storage.bits_per_block, 2);
+        assert!(set_storage_runtime_block(&mut storage, 2, 0, 0, 3).is_ok());
+        assert_eq!(storage.bits_per_block, 2);
+        assert!(set_storage_runtime_block(&mut storage, 3, 0, 0, 4).is_ok());
+        assert_eq!(storage.bits_per_block, 3);
+        assert_eq!(storage.palette.len(), 5);
+        assert_eq!(storage.indices[yzx_index(3, 0, 0)], 4);
+        assert!(set_storage_runtime_block(&mut storage, 16, 0, 0, 1).is_err());
+        assert!(set_storage_runtime_block(&mut storage, 0, 16, 0, 1).is_err());
+        assert!(set_storage_runtime_block(&mut storage, 0, 0, 16, 1).is_err());
+
+        let mut persistent = PalettedStorage {
+            is_runtime: false,
+            bits_per_block: 0,
+            palette: vec![PaletteEntry::Runtime(VANILLA_AIR)],
+            indices: vec![0; SUBCHUNK_VOLUME],
+        };
+        assert!(set_storage_runtime_block(&mut persistent, 0, 0, 0, 1).is_err());
+        let mut malformed = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 0,
+            palette: vec![PaletteEntry::Runtime(VANILLA_AIR)],
+            indices: vec![0; 10],
+        };
+        assert!(set_storage_runtime_block(&mut malformed, 0, 0, 0, 1).is_err());
     }
 
     #[test]

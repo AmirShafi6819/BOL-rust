@@ -114,6 +114,30 @@ impl CameraController {
         self.pressed.clear();
     }
 
+    /// Returns held movement axes as `(strafe, forward, jump, sneak)` for the
+    /// server movement controller (`M3-001`). Positive strafe is left, positive
+    /// forward is forward (W), jump is Space, and sneak is Shift.
+    #[must_use]
+    pub fn movement_axes(&self) -> (f32, f32, bool, bool) {
+        let axis = |positive: &[KeyCode], negative: &[KeyCode]| -> f32 {
+            let pos = positive.iter().any(|key| self.pressed.contains(key));
+            let neg = negative.iter().any(|key| self.pressed.contains(key));
+            f32::from(u8::from(pos)) - f32::from(u8::from(neg))
+        };
+        let forward = axis(
+            &[KeyCode::KeyW, KeyCode::ArrowUp],
+            &[KeyCode::KeyS, KeyCode::ArrowDown],
+        );
+        let right = axis(
+            &[KeyCode::KeyD, KeyCode::ArrowRight],
+            &[KeyCode::KeyA, KeyCode::ArrowLeft],
+        );
+        let jump = self.pressed.contains(&KeyCode::Space);
+        let sneak = self.pressed.contains(&KeyCode::ShiftLeft)
+            || self.pressed.contains(&KeyCode::ShiftRight);
+        (-right, forward, jump, sneak)
+    }
+
     /// Applies a raw mouse motion delta (in device counts) to `camera`'s yaw
     /// and pitch.
     ///
@@ -389,6 +413,22 @@ mod tests {
         controller.apply_mouse_delta(&mut camera, 0.0, f64::INFINITY);
         assert_eq!(camera.yaw, 0.0);
         assert_eq!(camera.pitch, 0.0);
+    }
+
+    #[test]
+    fn movement_axes_report_left_strafe_forward_jump_and_sneak() {
+        let mut controller = CameraController::new();
+        assert_eq!(controller.movement_axes(), (0.0, 0.0, false, false));
+        controller.set_key(KeyCode::KeyA, true);
+        controller.set_key(KeyCode::KeyW, true);
+        controller.set_key(KeyCode::Space, true);
+        controller.set_key(KeyCode::ShiftLeft, true);
+        assert_eq!(controller.movement_axes(), (1.0, 1.0, true, true));
+        controller.clear_keys();
+        controller.set_key(KeyCode::KeyD, true);
+        controller.set_key(KeyCode::KeyS, true);
+        controller.set_key(KeyCode::ShiftRight, true);
+        assert_eq!(controller.movement_axes(), (-1.0, -1.0, false, true));
     }
 
     #[test]

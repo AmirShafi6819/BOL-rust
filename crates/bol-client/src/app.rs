@@ -25,6 +25,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bol_core::{ChunkPos, DimensionId};
+use bol_physics::{PlayerController, PlayerState, StepInput};
+use bol_protocol::{
+    InputFlags65, InventoryTransaction, InventoryTransactionData, ItemStack, ItemStackWrapper,
+    PlayerAction, PlayerAuthInput, UBlockPos, input_flag, item_use_action, player_action,
+    predicted_result, trigger_type,
+};
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{CapturedFrame, Renderer, RendererError, SKY_CLEAR_COLOR, SkySettings};
@@ -35,7 +41,9 @@ use bol_session::{
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
@@ -43,8 +51,11 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 use crate::block_registry::BlockVisuals;
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
+use crate::gameplay::{
+    BlockBreakReconciliation, ChatInput, GameplayState, WINDOW_ID_INVENTORY, parse_chat_input,
+};
 use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
-use crate::server_scene::{SceneMeshJob, SceneMeshLimits, ServerChunkStore};
+use crate::server_scene::{SceneMeshJob, SceneMeshLimits, ServerChunkStore, ServerWorldView};
 use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS, StreamUpdate};
 
 /// Default inner window width in logical pixels.
@@ -69,6 +80,23 @@ const SKY_FOG_START: f32 = 48.0;
 const SKY_FOG_END: f32 = 160.0;
 /// Maximum candidate subchunks meshed per frame during scene rebuilding.
 const SCENE_MESH_STEP_CANDIDATES: usize = 8;
+/// Player eye height above the feet, in blocks.
+const PLAYER_EYE_HEIGHT: f32 = 1.62;
+/// Bedrock server simulation tick rate (`20` TPS).
+const SIMULATION_TICKS_PER_SECOND: f32 = 20.0;
+/// Maximum player simulation ticks advanced in one rendered frame.
+const MAX_TICKS_PER_FRAME: u32 = 4;
+/// Maximum block interaction reach distance, in blocks.
+const REACH_DISTANCE: f32 = 6.0;
+/// Maximum characters accepted by the chat bar.
+const MAX_CHAT_INPUT_CHARS: usize = 256;
+/// `PlayerAuthInput` input mode for mouse/keyboard (`InputModeMouse`).
+const INPUT_MODE_MOUSE: u32 = 1;
+/// `PlayerAuthInput` play mode for normal gameplay (`PlayModeNormal`).
+const PLAY_MODE_NORMAL: u32 = 0;
+/// `PlayerAuthInput` interaction model for desktop keyboard/mouse
+/// (`InteractionModelClassic`).
+const INTERACTION_MODEL_CLASSIC: u32 = 2;
 /// Default offline-mode username used with `--server` when `--username` is absent.
 pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
 /// `resource_pack_type::RESOURCES` from protocol 766 (`ResourcePackDataInfo`).
@@ -111,7 +139,9 @@ pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--wid
     username login (online-mode=false servers only); with --online, sign-in\n\
     uses your legitimate Microsoft account and never silently falls back to\n\
     offline mode.\n\n\
-    Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
+    Controls: WASD/arrows move, Space/Shift jump/sneak, mouse looks, T or Enter opens \
+    chat/commands, 1-9 or wheel selects the hotbar slot, left mouse breaks, right mouse \
+    or P places, Esc exits (or closes chat while typing).";
 
 /// One user-supplied resource-pack layer source from the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +535,15 @@ struct ClientApp {
     server_scene_center: Option<[i32; 3]>,
     server_scene_job: Option<(SceneMeshJob, [i32; 3])>,
     pending_spawn_view: Option<([f32; 3], f32, f32)>,
+    gameplay: GameplayState,
+    player: Option<PlayerController>,
+    player_runtime_id: u64,
+    session_playing: bool,
+    server_tick: u64,
+    tick_accumulator: f32,
+    chat_open: bool,
+    chat_input: String,
+    chat_request_counter: u32,
 }
 
 impl ClientApp {
@@ -543,6 +582,15 @@ impl ClientApp {
             server_scene_center: None,
             server_scene_job: None,
             pending_spawn_view: None,
+            gameplay: GameplayState::default(),
+            player: None,
+            player_runtime_id: 0,
+            session_playing: false,
+            server_tick: 0,
+            tick_accumulator: 0.0,
+            chat_open: false,
+            chat_input: String::new(),
+            chat_request_counter: 0,
         }
     }
 
@@ -592,38 +640,185 @@ impl ClientApp {
                 messages.push(message);
             }
         }
-        for message in &messages {
-            println!("{}", format_server_message(message));
-            if matches!(
-                message,
+        for message in messages {
+            println!("{}", format_server_message(&message));
+            match message {
                 ServerMessage::Connecting { .. }
-                    | ServerMessage::OnlineConnecting { .. }
-                    | ServerMessage::AttemptFailed { .. }
-                    | ServerMessage::ReconnectScheduled { .. }
-            ) {
-                self.reset_connection_attempt("server reconnect");
+                | ServerMessage::OnlineConnecting { .. }
+                | ServerMessage::AttemptFailed { .. }
+                | ServerMessage::ReconnectScheduled { .. } => {
+                    self.reset_connection_attempt("server reconnect");
+                }
+                ServerMessage::DownloadedPacks { packs, .. } => {
+                    self.apply_downloaded_packs(&packs, event_loop);
+                }
+                ServerMessage::Chunks { chunks, .. } => {
+                    self.apply_received_chunks(&chunks);
+                }
+                ServerMessage::Event {
+                    event: ConnectionEvent::Game(event),
+                    ..
+                } => self.handle_game_event(event),
+                ServerMessage::Event {
+                    event: ConnectionEvent::Disconnected { .. },
+                    ..
+                } => {
+                    self.reset_server_session("disconnected");
+                    self.reset_server_packs();
+                }
+                _ => {}
             }
-            if let ServerMessage::DownloadedPacks { packs, .. } = message {
-                self.apply_downloaded_packs(packs, event_loop);
+        }
+    }
+
+    /// Routes decoded gameplay events into the bounded server chunk store,
+    /// player controller, HUD/inventory state, and logs (`M2`/`M3`/`M4`).
+    fn handle_game_event(&mut self, event: GameSessionEvent) {
+        match event {
+            GameSessionEvent::StartGame(start_game) => self.apply_start_game(&start_game),
+            GameSessionEvent::UpdateBlock(packet) => {
+                match self.received_chunks.apply_update_block(&packet) {
+                    Ok(true) => {
+                        self.server_scene_dirty = true;
+                        let actionbar = if packet.layer == 0 {
+                            let is_air = self.block_visuals.as_ref().is_some_and(|visuals| {
+                                ServerWorldView::new(&self.received_chunks, visuals).is_air(
+                                    packet.position.x,
+                                    packet.position.y,
+                                    packet.position.z,
+                                )
+                            });
+                            match self.gameplay.block_break.reconcile(
+                                packet.position,
+                                packet.new_block_runtime_id,
+                                is_air,
+                            ) {
+                                BlockBreakReconciliation::Broken => "Broke block".to_owned(),
+                                BlockBreakReconciliation::Changed => format!(
+                                    "Block changed at {}, {}, {}",
+                                    packet.position.x, packet.position.y, packet.position.z
+                                ),
+                                BlockBreakReconciliation::Unchanged
+                                | BlockBreakReconciliation::Unrelated => format!(
+                                    "Block updated at {}, {}, {}",
+                                    packet.position.x, packet.position.y, packet.position.z
+                                ),
+                            }
+                        } else {
+                            format!(
+                                "Block layer {} updated at {}, {}, {}",
+                                packet.layer,
+                                packet.position.x,
+                                packet.position.y,
+                                packet.position.z
+                            )
+                        };
+                        self.gameplay.title.actionbar = Some(actionbar);
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("bol-client: update block rejected: {error}"),
+                }
             }
-            if let ServerMessage::Chunks { chunks, .. } = message {
-                self.apply_received_chunks(chunks);
+            GameSessionEvent::SetTime(time) => {
+                println!("bol-client: world time {time}");
             }
-            if let ServerMessage::Event {
-                event: ConnectionEvent::Game(GameSessionEvent::StartGame(start_game)),
-                ..
-            } = message
-            {
-                self.apply_start_game(start_game);
+            GameSessionEvent::CorrectPlayerMovePrediction(prediction) => {
+                if let Some(player) = self.player.as_mut() {
+                    let applied = player.apply_server_correction(
+                        prediction.position,
+                        prediction.delta,
+                        prediction.on_ground,
+                    );
+                    println!(
+                        "bol-client: server correction tick={} applied={} pos=({:.2}, {:.2}, {:.2})",
+                        prediction.tick,
+                        applied,
+                        prediction.position[0],
+                        prediction.position[1],
+                        prediction.position[2]
+                    );
+                }
             }
-            if let ServerMessage::Event {
-                event: ConnectionEvent::Disconnected { .. },
-                ..
-            } = message
-            {
-                self.reset_server_session("disconnected");
-                self.reset_server_packs();
+            GameSessionEvent::Text(packet) => {
+                self.gameplay.on_text(&packet);
+                if let Some(line) = self.gameplay.chat.lines().last() {
+                    if line.is_command || line.source.is_empty() {
+                        println!("bol-client: chat: {}", line.message);
+                    } else {
+                        println!("bol-client: chat: {} {}", line.source, line.message);
+                    }
+                }
             }
+            GameSessionEvent::CommandOutput(packet) => {
+                self.gameplay.on_command_output(&packet);
+                if let Some(line) = self.gameplay.chat.lines().last() {
+                    println!("bol-client: command: {}", line.message);
+                }
+            }
+            GameSessionEvent::SetTitle(packet) => {
+                self.gameplay.on_set_title(&packet);
+                if let Some(actionbar) = self.gameplay.title.actionbar.as_deref() {
+                    println!("bol-client: actionbar: {actionbar}");
+                } else if let Some(title) = self.gameplay.title.title.as_deref() {
+                    println!("bol-client: title: {title}");
+                }
+            }
+            GameSessionEvent::ToastRequest(packet) => {
+                println!("bol-client: toast: {}: {}", packet.title, packet.message);
+                self.gameplay.on_toast(&packet);
+            }
+            GameSessionEvent::ContainerOpen(packet) => {
+                self.gameplay.on_container_open(&packet);
+                println!(
+                    "bol-client: container opened window={} type={}",
+                    packet.window_id, packet.container_type
+                );
+            }
+            GameSessionEvent::ContainerClose(packet) => {
+                self.gameplay.on_container_close(&packet);
+                println!("bol-client: container closed window={}", packet.window_id);
+            }
+            GameSessionEvent::InventoryContent(packet) => {
+                if let Err(error) = self.gameplay.on_inventory_content(&packet) {
+                    eprintln!("bol-client: inventory content rejected: {error}");
+                }
+            }
+            GameSessionEvent::InventorySlot(packet) => {
+                if let Err(error) = self.gameplay.on_inventory_slot(&packet) {
+                    eprintln!("bol-client: inventory slot rejected: {error}");
+                }
+            }
+            GameSessionEvent::ContainerSetData(packet) => {
+                if let Err(error) = self.gameplay.on_container_set_data(&packet) {
+                    eprintln!("bol-client: container data rejected: {error}");
+                }
+            }
+            GameSessionEvent::CraftingData(packet) => {
+                self.gameplay.on_crafting_data(&packet);
+                println!(
+                    "bol-client: crafting data -> {} recipe(s), clean={}",
+                    packet.recipes_with_type_ids.len(),
+                    packet.clean_recipes
+                );
+            }
+            GameSessionEvent::ItemStackResponse(packet) => {
+                let outcomes = self.gameplay.on_stack_response(&packet);
+                for (request_id, accepted) in outcomes {
+                    println!(
+                        "bol-client: stack request {request_id} -> {}",
+                        if accepted { "accepted" } else { "rejected" }
+                    );
+                }
+            }
+            GameSessionEvent::ModalFormRequest(packet) => {
+                let kind = self.gameplay.on_form_request(&packet);
+                println!("bol-client: form {} received: {kind:?}", packet.form_id);
+            }
+            GameSessionEvent::PlayerSpawn => {
+                self.session_playing = true;
+                println!("bol-client: player spawned; gameplay input enabled");
+            }
+            _ => {}
         }
     }
 
@@ -690,6 +885,7 @@ impl ClientApp {
     /// `ConnectionEvent::Disconnected`.
     fn reset_connection_attempt(&mut self, reason: &str) {
         let had_session = self.block_visuals.is_some()
+            || self.player.is_some()
             || !self.received_chunks.is_empty()
             || self.server_scene_center.is_some()
             || self.last_start_game.is_some();
@@ -707,6 +903,7 @@ impl ClientApp {
     /// `StartGame` never renders columns uploaded for the previous session.
     fn reset_server_session(&mut self, reason: &str) {
         let had_session = self.block_visuals.is_some()
+            || self.player.is_some()
             || !self.received_chunks.is_empty()
             || self.server_scene_center.is_some();
         self.received_chunks.clear();
@@ -718,6 +915,15 @@ impl ClientApp {
         self.server_scene_dirty = false;
         self.mesh_count = 0;
         self.subchunk_count = 0;
+        self.gameplay = GameplayState::default();
+        self.player = None;
+        self.player_runtime_id = 0;
+        self.session_playing = false;
+        self.server_tick = 0;
+        self.tick_accumulator = 0.0;
+        self.chat_open = false;
+        self.chat_input.clear();
+        self.chat_request_counter = 0;
         if let Some(renderer) = self.renderer.as_mut()
             && let Err(error) = renderer.upload_subchunk_meshes_placed(&[])
         {
@@ -739,6 +945,19 @@ impl ClientApp {
         self.server_scene_job = None;
         self.pending_spawn_view =
             Some((start_game.player_position, start_game.yaw, start_game.pitch));
+        let mut controller = PlayerController::new(PlayerState::default());
+        controller.reset_to_spawn(start_game.player_position, start_game.yaw, start_game.pitch);
+        self.player = Some(controller);
+        self.player_runtime_id = start_game.entity_runtime_id;
+        println!(
+            "bol-client: start game \"{}\" palette={} block states, spawn=({:.1}, {:.1}, {:.1}), runtime_id={}",
+            start_game.world_name,
+            start_game.block_palette.len(),
+            start_game.player_position[0],
+            start_game.player_position[1],
+            start_game.player_position[2],
+            start_game.entity_runtime_id,
+        );
     }
 
     /// Decodes streamed server `LevelChunk` packets into world columns and
@@ -1030,14 +1249,384 @@ impl ClientApp {
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
+        if self.chat_open {
+            if !pressed {
+                return;
+            }
+            match code {
+                KeyCode::Escape => self.close_chat(),
+                KeyCode::Enter | KeyCode::NumpadEnter => self.submit_chat(),
+                KeyCode::Backspace => {
+                    self.chat_input.pop();
+                }
+                _ => {
+                    if let Some(text) = event.text.as_deref() {
+                        for ch in text.chars() {
+                            if !ch.is_control()
+                                && self.chat_input.chars().count() < MAX_CHAT_INPUT_CHARS
+                            {
+                                self.chat_input.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if code == KeyCode::Escape {
             if pressed && !event.repeat {
                 event_loop.exit();
             }
             return;
         }
+        if pressed && !event.repeat {
+            match code {
+                KeyCode::KeyT | KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if self.session_playing {
+                        self.open_chat();
+                    }
+                    return;
+                }
+                KeyCode::KeyP => {
+                    self.send_place_block();
+                    return;
+                }
+                KeyCode::Digit1
+                | KeyCode::Digit2
+                | KeyCode::Digit3
+                | KeyCode::Digit4
+                | KeyCode::Digit5
+                | KeyCode::Digit6
+                | KeyCode::Digit7
+                | KeyCode::Digit8
+                | KeyCode::Digit9 => {
+                    let slot = match code {
+                        KeyCode::Digit1 => 0,
+                        KeyCode::Digit2 => 1,
+                        KeyCode::Digit3 => 2,
+                        KeyCode::Digit4 => 3,
+                        KeyCode::Digit5 => 4,
+                        KeyCode::Digit6 => 5,
+                        KeyCode::Digit7 => 6,
+                        KeyCode::Digit8 => 7,
+                        _ => 8,
+                    };
+                    self.gameplay.set_inventory_hotbar_slot(slot);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.renderer.is_some() {
             self.controller.set_key(code, pressed);
+        }
+    }
+
+    fn open_chat(&mut self) {
+        self.chat_open = true;
+        self.chat_input.clear();
+        self.controller.clear_keys();
+    }
+
+    fn close_chat(&mut self) {
+        self.chat_open = false;
+        self.chat_input.clear();
+    }
+
+    fn submit_chat(&mut self) {
+        let input = std::mem::take(&mut self.chat_input);
+        self.chat_open = false;
+        if input.trim().is_empty() {
+            return;
+        }
+        if !self.session_playing {
+            eprintln!("bol-client: chat input ignored before player spawn");
+            return;
+        }
+        self.chat_request_counter = self.chat_request_counter.wrapping_add(1);
+        let request_id = format!("bol-{}", self.chat_request_counter);
+        let origin_uuid = command_origin_uuid(&self.config.username, self.chat_request_counter);
+        match parse_chat_input(&self.config.username, &input, origin_uuid, &request_id) {
+            Ok(ChatInput::Chat(packet)) => match packet.encode() {
+                Ok(bytes) => {
+                    let _ = self.send_packets(vec![bytes], "chat message");
+                }
+                Err(error) => eprintln!("bol-client: chat encode failed: {error}"),
+            },
+            Ok(ChatInput::Command(packet)) => match packet.encode() {
+                Ok(bytes) => {
+                    let _ = self.send_packets(vec![bytes], "command request");
+                }
+                Err(error) => eprintln!("bol-client: command encode failed: {error}"),
+            },
+            Err(error) => eprintln!("bol-client: chat input rejected: {error}"),
+        }
+    }
+
+    fn handle_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        if !self.focused
+            || self.chat_open
+            || !self.session_playing
+            || self.player.is_none()
+            || self.server_worker.is_none()
+        {
+            return;
+        }
+        match (state, button) {
+            (ElementState::Pressed, MouseButton::Left) => self.send_break_block(),
+            (ElementState::Released, MouseButton::Left) => self.stop_break_block(),
+            (ElementState::Pressed, MouseButton::Right) => self.send_place_block(),
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.chat_open {
+            return;
+        }
+        let steps = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
+            MouseScrollDelta::PixelDelta(position) => (position.y / 40.0).round() as i32,
+        };
+        if steps == 0 {
+            return;
+        }
+        let current = self.gameplay.inventory_hotbar_slot();
+        self.gameplay
+            .set_inventory_hotbar_slot(cycle_hotbar_slot(current, steps));
+    }
+
+    fn send_packets(&self, packets: Vec<Vec<u8>>, what: &str) -> bool {
+        let Some(worker) = &self.server_worker else {
+            eprintln!("bol-client: cannot send {what}: no server connection");
+            return false;
+        };
+        if !worker.send_packets(packets) {
+            eprintln!("bol-client: failed to queue {what}");
+            return false;
+        }
+        true
+    }
+
+    fn raycast_target(&self) -> Option<(UBlockPos, i32, u32)> {
+        let player = self.player.as_ref()?;
+        let visuals = self.block_visuals.as_ref()?;
+        let camera = self.renderer.as_ref().map(|renderer| *renderer.camera())?;
+        let state = player.state();
+        let origin = [state.pos.x, state.pos.y + PLAYER_EYE_HEIGHT, state.pos.z];
+        let (yaw_deg, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
+        ServerWorldView::new(&self.received_chunks, visuals).raycast_block(
+            origin,
+            yaw_deg,
+            pitch_deg,
+            REACH_DISTANCE,
+        )
+    }
+
+    fn block_name_at(&self, position: UBlockPos) -> Option<String> {
+        let entry = self
+            .received_chunks
+            .block_entry(position.x, position.y, position.z)?;
+        self.block_visuals
+            .as_ref()?
+            .block_name(entry)
+            .map(str::to_owned)
+    }
+
+    fn send_place_block(&mut self) {
+        if !self.session_playing || self.player.is_none() || self.server_worker.is_none() {
+            return;
+        }
+        let Some((hit, face, runtime_id)) = self.raycast_target() else {
+            self.gameplay.title.actionbar = Some("No block in range".to_owned());
+            return;
+        };
+        let Some(state) = self.player.as_ref().map(PlayerController::state) else {
+            return;
+        };
+        let place_at = adjacent_position(hit, face);
+        let hotbar_slot = self.gameplay.inventory_hotbar_slot();
+        let item = self
+            .gameplay
+            .inventory
+            .slot(WINDOW_ID_INVENTORY, usize::from(hotbar_slot))
+            .cloned()
+            .unwrap_or_else(ItemStack::null);
+        let packet = InventoryTransaction {
+            legacy_request_id: 0,
+            legacy_set_item_slots: Vec::new(),
+            actions: Vec::new(),
+            transaction_data: InventoryTransactionData::UseItem {
+                action_type: item_use_action::CLICK_BLOCK,
+                trigger_type: trigger_type::PLAYER_INPUT,
+                block_position: hit,
+                block_face: face,
+                hotbar_slot: i32::from(hotbar_slot),
+                item_in_hand: ItemStackWrapper::new(0, item),
+                player_position: [state.pos.x, state.pos.y, state.pos.z],
+                clicked_position: [0.5, 0.5, 0.5],
+                block_runtime_id: runtime_id,
+                client_prediction: predicted_result::SUCCESS,
+            },
+        };
+        let bytes = match packet.encode() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("bol-client: place block encode failed: {error}");
+                self.gameplay.title.actionbar = Some("Place failed".to_owned());
+                return;
+            }
+        };
+        if self.send_packets(vec![bytes], "place block") {
+            self.gameplay.title.actionbar = Some(format!(
+                "Placing at {}, {}, {}",
+                place_at.x, place_at.y, place_at.z
+            ));
+        } else {
+            self.gameplay.title.actionbar = Some("Place failed".to_owned());
+        }
+    }
+
+    fn send_player_action(&self, action_type: i32, position: UBlockPos, face: i32) {
+        let action = PlayerAction {
+            entity_runtime_id: self.player_runtime_id,
+            action_type,
+            block_position: position,
+            result_position: position,
+            block_face: face,
+        };
+        let _ = self.send_packets(vec![action.encode()], "player action");
+    }
+
+    fn send_break_block(&mut self) {
+        if !self.session_playing || self.player.is_none() || self.server_worker.is_none() {
+            return;
+        }
+        let Some((hit, face, runtime_id)) = self.raycast_target() else {
+            self.gameplay.title.actionbar = Some("No block in range".to_owned());
+            return;
+        };
+        let name = self
+            .block_name_at(hit)
+            .unwrap_or_else(|| "block".to_owned());
+        if let Some((previous, previous_face)) =
+            self.gameplay.block_break.start(hit, face, runtime_id)
+        {
+            self.send_player_action(player_action::ABORT_BREAK, previous, previous_face);
+        }
+        self.send_player_action(player_action::START_BREAK, hit, face);
+        self.send_player_action(player_action::PREDICT_DESTROY_BLOCK, hit, face);
+        if let Some(air_id) = self
+            .block_visuals
+            .as_ref()
+            .and_then(BlockVisuals::air_runtime_id)
+        {
+            match self
+                .received_chunks
+                .set_block(hit.x, hit.y, hit.z, 0, air_id)
+            {
+                Ok(true) => self.server_scene_dirty = true,
+                Ok(false) => {}
+                Err(error) => eprintln!("bol-client: break prediction rejected: {error}"),
+            }
+        }
+        self.gameplay.title.actionbar = Some(format!("Breaking {name} (id {runtime_id})"));
+    }
+
+    fn stop_break_block(&mut self) {
+        let Some((position, face)) = self.gameplay.block_break.stop() else {
+            return;
+        };
+        if self.server_worker.is_some() {
+            self.send_player_action(player_action::STOP_BREAK, position, face);
+        }
+        self.gameplay.title.actionbar = Some("Stopped breaking".to_owned());
+    }
+
+    fn advance_player_ticks(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.tick_accumulator += dt * SIMULATION_TICKS_PER_SECOND;
+        let mut ticks = self.tick_accumulator.floor().max(0.0) as u32;
+        if ticks > MAX_TICKS_PER_FRAME {
+            ticks = MAX_TICKS_PER_FRAME;
+            self.tick_accumulator = 0.0;
+        } else {
+            self.tick_accumulator -= ticks as f32;
+        }
+        if ticks == 0 {
+            return;
+        }
+        let Some(camera) = self.renderer.as_ref().map(|renderer| *renderer.camera()) else {
+            return;
+        };
+        let (yaw_deg, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
+        if let Some(player) = self.player.as_mut() {
+            player.set_pitch_deg(pitch_deg);
+        }
+        let (strafe, forward, jump, sneak) = self.controller.movement_axes();
+        let input = StepInput {
+            strafe,
+            forward,
+            jump,
+            sneak,
+            yaw_deg,
+            ..StepInput::default()
+        };
+        let mut outgoing = Vec::with_capacity(ticks as usize * 2);
+        for _ in 0..ticks {
+            let Some(visuals) = self.block_visuals.as_ref() else {
+                break;
+            };
+            let view = ServerWorldView::new(&self.received_chunks, visuals);
+            let (previous, state) = {
+                let Some(player) = self.player.as_mut() else {
+                    break;
+                };
+                let previous = player.state().pos;
+                player.step(input, &view);
+                (previous, player.state())
+            };
+            self.server_tick = self.server_tick.wrapping_add(1);
+            if let Some((position, face)) = self
+                .gameplay
+                .block_break
+                .continue_if_due(self.server_tick as u32)
+            {
+                let action = PlayerAction {
+                    entity_runtime_id: self.player_runtime_id,
+                    action_type: player_action::CONTINUE_DESTROY_BLOCK,
+                    block_position: position,
+                    result_position: position,
+                    block_face: face,
+                };
+                outgoing.push(action.encode());
+            }
+            let frame = AuthInputFrame {
+                yaw_deg,
+                pitch_deg,
+                position: [state.pos.x, state.pos.y, state.pos.z],
+                delta: [
+                    state.pos.x - previous.x,
+                    state.pos.y - previous.y,
+                    state.pos.z - previous.z,
+                ],
+                strafe,
+                forward,
+                jump,
+                sneak,
+                horizontal_collision: state.horizontal_collision,
+                vertical_collision: state.vertical_collision,
+                tick: self.server_tick,
+            };
+            match build_player_auth_input(&frame).encode() {
+                Ok(bytes) => outgoing.push(bytes),
+                Err(error) => eprintln!("bol-client: PlayerAuthInput encode failed: {error}"),
+            }
+        }
+        if !outgoing.is_empty() {
+            let _ = self.send_packets(outgoing, "player simulation");
         }
     }
 
@@ -1049,17 +1638,34 @@ impl ClientApp {
             .as_secs_f32();
         self.last_frame = now;
 
+        if let Some((position, yaw, pitch)) = self.pending_spawn_view.take()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            let (position, yaw, pitch) = camera_pose_from_spawn(position, yaw, pitch);
+            let mut camera = *renderer.camera();
+            camera.position = position;
+            camera.yaw = yaw;
+            camera.pitch = pitch;
+            renderer.update_camera(&camera);
+        }
+        if self.player.is_some() && self.session_playing && !self.received_chunks.is_empty() {
+            self.advance_player_ticks(dt);
+        }
+
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
         let mut camera = *renderer.camera();
-        if let Some((position, yaw, pitch)) = self.pending_spawn_view.take() {
-            let (position, yaw, pitch) = camera_pose_from_spawn(position, yaw, pitch);
-            camera.position = position;
-            camera.yaw = yaw;
-            camera.pitch = pitch;
+        if let Some(player) = self.player.as_ref() {
+            let (_, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
+            let state = player.state();
+            camera.position = Vec3::new(state.pos.x, state.pos.y + PLAYER_EYE_HEIGHT, state.pos.z);
+            if let Some(player) = self.player.as_mut() {
+                player.set_pitch_deg(pitch_deg);
+            }
+        } else {
+            self.controller.apply_movement(&mut camera, dt);
         }
-        self.controller.apply_movement(&mut camera, dt);
         renderer.update_camera(&camera);
 
         if self.config.server_address.is_some() {
@@ -1507,6 +2113,10 @@ impl ApplicationHandler for ClientApp {
             }
             WindowEvent::RedrawRequested => self.render_frame(event_loop),
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, event),
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_button(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if focused {
@@ -1514,6 +2124,9 @@ impl ApplicationHandler for ClientApp {
                 } else {
                     self.release_cursor();
                     self.controller.clear_keys();
+                    if self.gameplay.block_break.held {
+                        self.stop_break_block();
+                    }
                 }
             }
             _ => {}
@@ -1529,7 +2142,7 @@ impl ApplicationHandler for ClientApp {
         let DeviceEvent::MouseMotion { delta } = event else {
             return;
         };
-        if !(self.focused && self.cursor_grabbed) {
+        if !(self.focused && self.cursor_grabbed) || self.chat_open {
             return;
         }
         if let Some(renderer) = self.renderer.as_mut() {
@@ -1539,6 +2152,134 @@ impl ApplicationHandler for ClientApp {
             renderer.update_camera(&camera);
         }
     }
+}
+
+/// One client simulation tick's data for an outgoing `PlayerAuthInput`.
+struct AuthInputFrame {
+    yaw_deg: f32,
+    pitch_deg: f32,
+    position: [f32; 3],
+    delta: [f32; 3],
+    strafe: f32,
+    forward: f32,
+    jump: bool,
+    sneak: bool,
+    horizontal_collision: bool,
+    vertical_collision: bool,
+    tick: u64,
+}
+
+/// Builds a `PlayerAuthInput` (`0x90`) packet from one simulated tick.
+///
+/// Bedrock angles are degrees with yaw `0` facing `+Z`, yaw `90` facing `-X`,
+/// and positive pitch looking down. `MoveVector` is `[strafe, forward]` where
+/// positive strafe is left; `CameraOrientation` is a unit forward vector.
+fn build_player_auth_input(frame: &AuthInputFrame) -> PlayerAuthInput {
+    let mut flags = InputFlags65::default();
+    if frame.forward > 0.0 {
+        flags.set(input_flag::UP);
+    }
+    if frame.forward < 0.0 {
+        flags.set(input_flag::DOWN);
+    }
+    if frame.strafe > 0.0 {
+        flags.set(input_flag::LEFT);
+    }
+    if frame.strafe < 0.0 {
+        flags.set(input_flag::RIGHT);
+    }
+    if frame.jump {
+        flags.set(input_flag::JUMPING);
+    }
+    if frame.sneak {
+        flags.set(input_flag::SNEAKING);
+    }
+    if frame.horizontal_collision {
+        flags.set(input_flag::HORIZONTAL_COLLISION);
+    }
+    if frame.vertical_collision {
+        flags.set(input_flag::VERTICAL_COLLISION);
+    }
+    let yaw = frame.yaw_deg.to_radians();
+    let pitch = frame.pitch_deg.to_radians();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    PlayerAuthInput {
+        pitch: frame.pitch_deg,
+        yaw: frame.yaw_deg,
+        position: frame.position,
+        move_vector: [frame.strafe, frame.forward],
+        head_yaw: frame.yaw_deg,
+        input_data: flags,
+        input_mode: INPUT_MODE_MOUSE,
+        play_mode: PLAY_MODE_NORMAL,
+        interaction_model: INTERACTION_MODEL_CLASSIC,
+        interact_rotation: [frame.pitch_deg, frame.yaw_deg],
+        tick: frame.tick,
+        delta: frame.delta,
+        analogue_move_vector: [frame.strafe, frame.forward],
+        camera_orientation: [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch],
+        raw_move_vector: [frame.strafe, frame.forward],
+    }
+}
+
+/// Converts the render camera's yaw/pitch (radians; yaw `0` faces `-Z`,
+/// positive pitch looks up) into Bedrock degrees (yaw `0` faces `+Z`, positive
+/// pitch looks down).
+fn bedrock_look_from_camera(yaw_radians: f32, pitch_radians: f32) -> (f32, f32) {
+    let yaw_degrees = (yaw_radians.to_degrees() - 180.0).rem_euclid(360.0);
+    let pitch_degrees = -pitch_radians.to_degrees();
+    (yaw_degrees, pitch_degrees)
+}
+
+/// Returns the block position adjacent to `block` on `face`.
+///
+/// Face codes follow [`ServerWorldView::raycast_block`]: `0` down, `1` up,
+/// `2` north (`-Z`), `3` south (`+Z`), `4` west (`-X`), `5` east (`+X`).
+fn adjacent_position(block: UBlockPos, face: i32) -> UBlockPos {
+    match face {
+        0 => UBlockPos::new(block.x, block.y.saturating_sub(1), block.z),
+        1 => UBlockPos::new(block.x, block.y.saturating_add(1), block.z),
+        2 => UBlockPos::new(block.x, block.y, block.z.saturating_sub(1)),
+        3 => UBlockPos::new(block.x, block.y, block.z.saturating_add(1)),
+        4 => UBlockPos::new(block.x.saturating_sub(1), block.y, block.z),
+        5 => UBlockPos::new(block.x.saturating_add(1), block.y, block.z),
+        _ => block,
+    }
+}
+
+/// Cycles the hotbar selection in `0..=8`; positive wheel steps move the
+/// selection down (the common scroll convention), wrapping around.
+fn cycle_hotbar_slot(current: u8, steps: i32) -> u8 {
+    (i32::from(current) - steps).rem_euclid(9) as u8
+}
+
+/// Derives a stable per-username command-origin UUID for offline sessions.
+///
+/// The standard offline UUID (`Uuid::new_v3` over `OfflinePlayer:<name>`) is
+/// MD5-based; this keeps the same deterministic property without adding a
+/// dependency to the client crate. `CommandOrigin.uuid` identifies a command
+/// invocation, so determinism (not matching a specific UUID v3 vector) is what
+/// matters here.
+fn command_origin_uuid(username: &str, request: u32) -> [u8; 16] {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut low = FNV_OFFSET;
+    let mut high = FNV_OFFSET;
+    for byte in b"OfflinePlayer:".iter().chain(username.as_bytes()) {
+        low ^= u64::from(*byte);
+        low = low.wrapping_mul(FNV_PRIME);
+        high ^= u64::from(*byte);
+        high = high.rotate_left(5).wrapping_mul(FNV_PRIME);
+    }
+    low ^= u64::from(request);
+    high = high.wrapping_mul(FNV_PRIME) ^ low.rotate_left(17);
+    let mut uuid = [0u8; 16];
+    uuid[..8].copy_from_slice(&low.to_be_bytes());
+    uuid[8..].copy_from_slice(&high.to_be_bytes());
+    uuid[6] = (uuid[6] & 0x0F) | 0x40;
+    uuid[8] = (uuid[8] & 0x3F) | 0x80;
+    uuid
 }
 
 /// Converts a `StartGame` spawn pose (Bedrock degrees for yaw/pitch) to camera
@@ -1644,6 +2385,108 @@ mod tests {
         let (_, yaw, pitch) = camera_pose_from_spawn([0.0; 3], 0.0, 0.0);
         assert!((yaw - std::f32::consts::PI).abs() < 1e-6);
         assert_eq!(pitch, 0.0);
+    }
+
+    #[test]
+    fn bedrock_look_converts_render_camera_conventions() {
+        let (yaw, pitch) = bedrock_look_from_camera(std::f32::consts::PI, 0.0);
+        assert!(
+            yaw.abs() < 1e-5,
+            "render yaw PI looks -Z -> bedrock 0, got {yaw}"
+        );
+        assert!(pitch.abs() < 1e-5);
+        let (yaw, _pitch) = bedrock_look_from_camera(0.0, 0.0);
+        assert!(
+            (yaw - 180.0).abs() < 1e-4,
+            "render yaw 0 looks -Z -> bedrock 180, got {yaw}"
+        );
+        let (yaw, pitch) = bedrock_look_from_camera(std::f32::consts::FRAC_PI_2, 0.3);
+        assert!(
+            (yaw - 270.0).abs() < 1e-4,
+            "render yaw +PI/2 looks +X -> bedrock 270, got {yaw}"
+        );
+        assert!(
+            (pitch - (-0.3_f32.to_degrees())).abs() < 1e-4,
+            "camera pitch up must become negative bedrock pitch, got {pitch}"
+        );
+    }
+
+    #[test]
+    fn adjacent_position_moves_along_raycast_face() {
+        let origin = UBlockPos::new(10, 20, 30);
+        assert_eq!(adjacent_position(origin, 0), UBlockPos::new(10, 19, 30));
+        assert_eq!(adjacent_position(origin, 1), UBlockPos::new(10, 21, 30));
+        assert_eq!(adjacent_position(origin, 2), UBlockPos::new(10, 20, 29));
+        assert_eq!(adjacent_position(origin, 3), UBlockPos::new(10, 20, 31));
+        assert_eq!(adjacent_position(origin, 4), UBlockPos::new(9, 20, 30));
+        assert_eq!(adjacent_position(origin, 5), UBlockPos::new(11, 20, 30));
+    }
+
+    #[test]
+    fn auth_input_uses_bedrock_degrees_and_unit_camera_orientation() {
+        let frame = AuthInputFrame {
+            yaw_deg: 90.0,
+            pitch_deg: 0.0,
+            position: [1.0, 2.0, 3.0],
+            delta: [0.1, 0.0, -0.1],
+            strafe: 1.0,
+            forward: -1.0,
+            jump: true,
+            sneak: true,
+            horizontal_collision: true,
+            vertical_collision: true,
+            tick: 7,
+        };
+        let packet = build_player_auth_input(&frame);
+        assert_eq!(packet.pitch, 0.0);
+        assert_eq!(packet.yaw, 90.0);
+        assert_eq!(packet.head_yaw, 90.0);
+        assert_eq!(packet.interact_rotation, [0.0, 90.0]);
+        assert_eq!(packet.input_mode, 1);
+        assert_eq!(packet.play_mode, 0);
+        assert_eq!(packet.interaction_model, 2);
+        assert_eq!(packet.position, [1.0, 2.0, 3.0]);
+        assert_eq!(packet.move_vector, [1.0, -1.0]);
+        assert!(packet.input_data.has(input_flag::LEFT));
+        assert!(packet.input_data.has(input_flag::DOWN));
+        assert!(packet.input_data.has(input_flag::JUMPING));
+        assert!(packet.input_data.has(input_flag::SNEAKING));
+        assert!(packet.input_data.has(input_flag::HORIZONTAL_COLLISION));
+        assert!(packet.input_data.has(input_flag::VERTICAL_COLLISION));
+        assert!(!packet.input_data.has(input_flag::UP));
+        // Bedrock yaw 90 faces -X and pitch 0 looks horizontally.
+        let orientation = packet.camera_orientation;
+        assert!((orientation[0] + 1.0).abs() < 1e-5);
+        assert!(orientation[1].abs() < 1e-5);
+        assert!(orientation[2].abs() < 1e-5);
+        let len = (orientation[0] * orientation[0]
+            + orientation[1] * orientation[1]
+            + orientation[2] * orientation[2])
+            .sqrt();
+        assert!((len - 1.0).abs() < 1e-5);
+        let encoded = packet.encode().expect("pure auth input encodes");
+        let decoded = PlayerAuthInput::decode(&encoded).expect("roundtrip");
+        assert_eq!(decoded, packet);
+    }
+
+    #[test]
+    fn hotbar_cycle_wraps_across_nine_slots() {
+        assert_eq!(cycle_hotbar_slot(0, 1), 8);
+        assert_eq!(cycle_hotbar_slot(8, 1), 7);
+        assert_eq!(cycle_hotbar_slot(0, -1), 1);
+        assert_eq!(cycle_hotbar_slot(8, -1), 0);
+        assert_eq!(cycle_hotbar_slot(4, 9), 4);
+        assert_eq!(cycle_hotbar_slot(4, 0), 4);
+    }
+
+    #[test]
+    fn command_origin_uuid_is_stable_and_well_formed() {
+        let first = command_origin_uuid("BolPlayer", 1);
+        assert_eq!(first, command_origin_uuid("BolPlayer", 1));
+        assert_ne!(first, command_origin_uuid("BolPlayer", 2));
+        assert_ne!(first, command_origin_uuid("OtherPlayer", 1));
+        assert_eq!(first[6] & 0xF0, 0x40);
+        assert_eq!(first[8] & 0xC0, 0x80);
     }
 
     #[test]

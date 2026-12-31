@@ -24,6 +24,14 @@ bol-assets = { path = "../bol-assets" }
 bol-core = { path = "../bol-core" }
 # Live offline server connection driver (M1-004; ADR-0009).
 bol-session = { path = "../bol-session" }
+# Player movement/collision controller (M3-001; ADR-0010).
+bol-physics = { path = "../bol-physics" }
+# Gameplay packet codecs used by the client world/HUD/inventory layers (M3/M4; ADR-0010).
+bol-protocol = { path = "../bol-protocol" }
+# Block-state NBT tags in the StartGame block palette (M2; ADR-0010).
+bol-nbt = { path = "../bol-nbt" }
+# Modal form JSON parsing (M4; ADR-0010).
+serde_json = "1"
 # Vector math for camera-relative movement (same version as bol-render).
 glam = "0.30"
 # ApplicationHandler event loop with raw mouse motion and keyboard events.

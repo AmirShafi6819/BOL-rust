@@ -436,10 +436,14 @@ dependencies = [
  "bol-assets",
  "bol-core",
  "bol-mesh",
+ "bol-nbt",
+ "bol-physics",
+ "bol-protocol",
  "bol-render",
  "bol-session",
  "bol-world",
  "glam",
+ "serde_json",
  "winit",
 ]
 
