@@ -885,7 +885,7 @@ impl BlockBreakState {
         }
         let target = self.target?;
         if let Some(last) = self.last_continue_tick
-            && tick.saturating_sub(last) < BREAK_CONTINUE_INTERVAL_TICKS
+            && tick.wrapping_sub(last) < BREAK_CONTINUE_INTERVAL_TICKS
         {
             return None;
         }
@@ -1168,6 +1168,15 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn continue_break_wraps_at_tick_boundary() {
+        let mut state = BlockBreakState::default();
+        state.start(UBlockPos::new(0, 0, 0), 1, 2);
+        assert!(state.continue_if_due(u32::MAX - 1).is_some());
+        assert!(state.continue_if_due(0).is_none());
+        assert!(state.continue_if_due(2).is_some());
     }
 
     #[test]
