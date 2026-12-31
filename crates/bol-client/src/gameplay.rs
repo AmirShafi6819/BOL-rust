@@ -866,7 +866,7 @@ fn descriptor_key(descriptor: Option<&ItemDescriptor>) -> Option<(i32, i32)> {
 }
 
 fn recipe_output(stack: &ItemStack) -> Option<(i32, u32, u8)> {
-    (!stack.is_null()).then_some((stack.id, stack.meta, stack.count))
+    (!stack.is_null() && stack.count > 0).then_some((stack.id, stack.meta, stack.count))
 }
 
 /// Aggregated client HUD/gameplay state.
@@ -982,6 +982,10 @@ impl GameplayState {
                     let mut ingredients = Vec::new();
                     let mut supported = true;
                     for ingredient in recipe.input.iter().flatten() {
+                        if ingredient.descriptor.is_some() && ingredient.count != 1 {
+                            supported = false;
+                            break;
+                        }
                         if ingredient.descriptor.is_none() && ingredient.count == 0 {
                             ingredients.push((0, 0));
                             continue;
@@ -1008,6 +1012,9 @@ impl GameplayState {
                     let Some(output) = recipe.output.first().and_then(recipe_output) else {
                         continue;
                     };
+                    if recipe.input.is_empty() || recipe.input.iter().any(|i| i.count != 1) {
+                        continue;
+                    }
                     let mut ingredients = Vec::with_capacity(recipe.input.len());
                     let mut supported = true;
                     for ingredient in &recipe.input {
@@ -1478,11 +1485,22 @@ mod tests {
             recipe_net_id: 14,
         });
         state.on_crafting_data(&CraftingData {
-            recipes_with_type_ids: vec![extra],
+            recipes_with_type_ids: vec![extra.clone()],
             clean_recipes: false,
             ..CraftingData::default()
         });
         assert_eq!(state.crafting.recipes().len(), 3);
+        let RecipeWithTypeId::Shapeless(mut invalid) = extra else {
+            unreachable!()
+        };
+        invalid.input[0].count = 2;
+        state.on_crafting_data(&CraftingData {
+            recipes_with_type_ids: vec![RecipeWithTypeId::Shapeless(invalid)],
+            clean_recipes: true,
+            ..Default::default()
+        });
+        assert!(state.crafting.recipes().is_empty());
+        assert!(recipe_output(&item(3, 0)).is_none());
     }
 
     #[test]
