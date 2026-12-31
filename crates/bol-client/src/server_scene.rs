@@ -170,6 +170,9 @@ impl ServerChunkStore {
 
     pub(crate) fn insert(&mut self, position: [i32; 2], column: ChunkColumn) {
         let column_bytes = column.estimated_bytes();
+        if self.max_columns == 0 || column_bytes > self.max_bytes {
+            return;
+        }
         if let Some(previous) = self.columns.remove(&position) {
             self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
             self.order.retain(|entry| *entry != position);
@@ -607,6 +610,22 @@ impl<'a> ServerWorldView<'a> {
         short == "ladder" || short == "vine" || short == "scaffolding" || short.ends_with("_vine")
     }
 
+    fn append_block_aabbs(&self, x: i32, y: i32, z: i32, out: &mut Vec<bol_physics::Aabb>) {
+        for model_box in self.block_boxes(x, y, z) {
+            let corner = |sixteenths: [u8; 3]| {
+                bol_physics::Vec3f::new(
+                    x as f32 + f32::from(sixteenths[0]) / 16.0,
+                    y as f32 + f32::from(sixteenths[1]) / 16.0,
+                    z as f32 + f32::from(sixteenths[2]) / 16.0,
+                )
+            };
+            out.push(bol_physics::Aabb::new(
+                corner(model_box.min),
+                corner(model_box.max),
+            ));
+        }
+    }
+
     /// Returns shape-accurate collision AABBs intersecting the broadphase box.
     pub(crate) fn collision_aabbs(
         &self,
@@ -625,23 +644,48 @@ impl<'a> ServerWorldView<'a> {
         let y1 = max.y.ceil() as i32;
         let z0 = min.z.floor() as i32;
         let z1 = max.z.ceil() as i32;
+        if x0 > x1 || y0 > y1 || z0 > z1 {
+            return Vec::new();
+        }
+        let span = |a: i32, b: i32| (i64::from(b) - i64::from(a)).unsigned_abs();
+        let large_span = span(x0, x1) > 64 || span(y0, y1) > 64 || span(z0, z1) > 64;
         let mut out = Vec::new();
+        if large_span {
+            for (&[cx, cz], column) in &self.store.columns {
+                let col_x0 = cx.saturating_mul(16);
+                let col_x1 = col_x0.saturating_add(15);
+                let col_z0 = cz.saturating_mul(16);
+                let col_z1 = col_z0.saturating_add(15);
+                if col_x1 < x0 || col_x0 > x1 || col_z1 < z0 || col_z0 > z1 {
+                    continue;
+                }
+                for &sy in column.subchunks.keys() {
+                    let sec_y0 = i32::from(sy).saturating_mul(16);
+                    let sec_y1 = sec_y0.saturating_add(15);
+                    if sec_y1 < y0 || sec_y0 > y1 {
+                        continue;
+                    }
+                    let bx0 = col_x0.max(x0);
+                    let bx1 = col_x1.min(x1);
+                    let by0 = sec_y0.max(y0);
+                    let by1 = sec_y1.min(y1);
+                    let bz0 = col_z0.max(z0);
+                    let bz1 = col_z1.min(z1);
+                    for y in by0..=by1 {
+                        for z in bz0..=bz1 {
+                            for x in bx0..=bx1 {
+                                self.append_block_aabbs(x, y, z, &mut out);
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
         for y in y0..=y1 {
             for z in z0..=z1 {
                 for x in x0..=x1 {
-                    for model_box in self.block_boxes(x, y, z) {
-                        let corner = |sixteenths: [u8; 3]| {
-                            bol_physics::Vec3f::new(
-                                x as f32 + f32::from(sixteenths[0]) / 16.0,
-                                y as f32 + f32::from(sixteenths[1]) / 16.0,
-                                z as f32 + f32::from(sixteenths[2]) / 16.0,
-                            )
-                        };
-                        out.push(bol_physics::Aabb::new(
-                            corner(model_box.min),
-                            corner(model_box.max),
-                        ));
-                    }
+                    self.append_block_aabbs(x, y, z, &mut out);
                 }
             }
         }
@@ -660,7 +704,11 @@ impl<'a> ServerWorldView<'a> {
         pitch_deg: f32,
         max_distance: f32,
     ) -> Option<(UBlockPos, i32, u32)> {
+        const MAX_RAYCAST_ORIGIN: f32 = 2_147_483_648.0;
         if !origin.iter().all(|value| value.is_finite())
+            || origin
+                .iter()
+                .any(|value| *value < -MAX_RAYCAST_ORIGIN || *value >= MAX_RAYCAST_ORIGIN)
             || !yaw_deg.is_finite()
             || !pitch_deg.is_finite()
             || !max_distance.is_finite()
@@ -702,21 +750,21 @@ impl<'a> ServerWorldView<'a> {
         };
 
         let mut t_max_x = if dir[0] > 0.0 {
-            ((x + 1) as f32 - origin[0]) / dir[0]
+            ((x.saturating_add(1)) as f32 - origin[0]) / dir[0]
         } else if dir[0] < 0.0 {
             (origin[0] - x as f32) / -dir[0]
         } else {
             f32::INFINITY
         };
         let mut t_max_y = if dir[1] > 0.0 {
-            ((y + 1) as f32 - origin[1]) / dir[1]
+            ((y.saturating_add(1)) as f32 - origin[1]) / dir[1]
         } else if dir[1] < 0.0 {
             (origin[1] - y as f32) / -dir[1]
         } else {
             f32::INFINITY
         };
         let mut t_max_z = if dir[2] > 0.0 {
-            ((z + 1) as f32 - origin[2]) / dir[2]
+            ((z.saturating_add(1)) as f32 - origin[2]) / dir[2]
         } else if dir[2] < 0.0 {
             (origin[2] - z as f32) / -dir[2]
         } else {
@@ -1611,5 +1659,69 @@ mod tests {
         assert!(store.has_column_at(-1, 15));
         assert!(!store.has_column_at(0, 0));
         assert!(!store.has_column_at(-17, 0));
+    }
+
+    #[test]
+    fn server_chunk_store_rejects_columns_that_cannot_fit() {
+        let sample = test_column(0, 0).estimated_bytes();
+        assert!(sample > 0);
+        let mut zero_columns = ServerChunkStore::with_limits(0, sample * 10);
+        zero_columns.insert([0, 0], test_column(0, 0));
+        assert!(zero_columns.is_empty());
+        assert_eq!(zero_columns.bytes(), 0);
+
+        let mut tiny_bytes = ServerChunkStore::with_limits(4, sample - 1);
+        tiny_bytes.insert([0, 0], test_column(0, 0));
+        assert!(tiny_bytes.is_empty());
+        assert_eq!(tiny_bytes.bytes(), 0);
+
+        let mut big = test_column(1, 1);
+        for sy in 0i8..=15 {
+            big.set_subchunk(
+                sy,
+                SubChunk {
+                    version: 8,
+                    subchunk_y: None,
+                    layers: vec![storage_with_block(0, 0, 0, VANILLA_STONE)],
+                },
+            )
+            .unwrap();
+        }
+        let big_bytes = big.estimated_bytes();
+        assert!(big_bytes > sample);
+        let mut store = ServerChunkStore::with_limits(1, big_bytes - 1);
+        store.insert([0, 0], test_column(0, 0));
+        store.insert([1, 1], big);
+        assert_eq!(store.len(), 1);
+        assert!(store.columns.contains_key(&[0, 0]));
+        assert_eq!(store.bytes(), sample);
+    }
+
+    #[test]
+    fn world_view_handles_extreme_finite_bounds_without_panicking() {
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 4, storage_with_block(0, 0, 0, VANILLA_STONE)),
+        );
+        let visuals = visuals();
+        let view = ServerWorldView::new(&store, &visuals);
+        assert_eq!(view.raycast_block([1.0e20, 65.0, 0.0], 0.0, 0.0, 6.0), None);
+        assert_eq!(
+            view.raycast_block([f32::MAX, -f32::MAX, 0.0], 0.0, 0.0, 6.0),
+            None
+        );
+        let colliders = view.collision_aabbs(
+            bol_physics::Vec3f::new(-1.0e20, -1.0e20, -1.0e20),
+            bol_physics::Vec3f::new(1.0e20, 1.0e20, 1.0e20),
+        );
+        assert_eq!(colliders.len(), 1);
+        assert_eq!(
+            colliders[0],
+            bol_physics::Aabb::new(
+                bol_physics::Vec3f::new(0.0, 64.0, 0.0),
+                bol_physics::Vec3f::new(1.0, 65.0, 1.0),
+            )
+        );
     }
 }

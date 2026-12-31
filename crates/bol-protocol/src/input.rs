@@ -4,6 +4,7 @@
 //! Pinned against `Sandertv/gophertunnel@e181313e71` and
 //! `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`.
 
+use crate::world_events::ensure_eof;
 use crate::{ProtocolError, Result};
 use bol_codec::{ByteReader, ByteWriter, PacketHeader};
 
@@ -263,6 +264,21 @@ impl PlayerAuthInput {
                 "conditional PlayerAuthInput payloads require dedicated encoder",
             ));
         }
+        let all_finite = self.pitch.is_finite()
+            && self.yaw.is_finite()
+            && self.head_yaw.is_finite()
+            && self.position.iter().all(|v| v.is_finite())
+            && self.move_vector.iter().all(|v| v.is_finite())
+            && self.interact_rotation.iter().all(|v| v.is_finite())
+            && self.delta.iter().all(|v| v.is_finite())
+            && self.analogue_move_vector.iter().all(|v| v.is_finite())
+            && self.camera_orientation.iter().all(|v| v.is_finite())
+            && self.raw_move_vector.iter().all(|v| v.is_finite());
+        if !all_finite {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "non-finite float in PlayerAuthInput",
+            ));
+        }
         let mut w = ByteWriter::new();
         PacketHeader::simple(PLAYER_AUTH_INPUT_ID)
             .expect("valid id")
@@ -349,6 +365,7 @@ impl PlayerAuthInput {
                 "non-finite float in PlayerAuthInput",
             ));
         }
+        ensure_eof(&r)?;
         Ok(Self {
             pitch,
             yaw,
@@ -424,5 +441,49 @@ mod tests {
         };
         let encoded = pai.encode().unwrap();
         assert_eq!(PlayerAuthInput::decode(&encoded).unwrap(), pai);
+    }
+
+    #[test]
+    fn player_auth_input_rejects_non_finite_encode_and_trailing_decode() {
+        let mut flags = InputFlags65::default();
+        flags.set(input_flag::UP);
+        let pai = PlayerAuthInput {
+            pitch: 5.0,
+            yaw: 45.0,
+            position: [1.0, 64.0, 2.0],
+            move_vector: [0.0, 1.0],
+            head_yaw: 45.0,
+            input_data: flags,
+            input_mode: 1,
+            play_mode: 0,
+            interaction_model: 2,
+            interact_rotation: [5.0, 45.0],
+            tick: 77,
+            delta: [0.1, -0.0784, 0.1],
+            analogue_move_vector: [0.0, 1.0],
+            camera_orientation: [0.0, 0.0, 1.0],
+            raw_move_vector: [0.0, 1.0],
+        };
+        let encoded = pai.encode().unwrap();
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(PlayerAuthInput::decode(&trailing).is_err());
+        for bad in [
+            PlayerAuthInput {
+                pitch: f32::NAN,
+                ..pai
+            },
+            PlayerAuthInput {
+                position: [0.0, f32::INFINITY, 0.0],
+                ..pai
+            },
+        ] {
+            assert!(matches!(
+                bad.encode(),
+                Err(ProtocolError::InvalidLoginPayload(
+                    "non-finite float in PlayerAuthInput"
+                ))
+            ));
+        }
     }
 }

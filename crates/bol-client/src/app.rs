@@ -259,7 +259,7 @@ impl AppConfig {
                 "--frames" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--frames requires a frame count\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--frames requires a frame count\n{USAGE}"))?;
                     let frames: u32 = value.as_ref().parse().map_err(|_| {
                         format!("invalid --frames value '{}'\n{USAGE}", value.as_ref())
                     })?;
@@ -270,7 +270,7 @@ impl AppConfig {
                 }
                 "--run-seconds" => {
                     let value = iter.next().ok_or_else(|| {
-                        "--run-seconds requires a number of seconds\n{USAGE}".to_string()
+                        format!("--run-seconds requires a number of seconds\n{USAGE}")
                     })?;
                     let seconds: u32 = value.as_ref().parse().map_err(|_| {
                         format!("invalid --run-seconds value '{}'\n{USAGE}", value.as_ref())
@@ -283,7 +283,7 @@ impl AppConfig {
                 "--server" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--server requires host:port\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--server requires host:port\n{USAGE}"))?;
                     let server = value.as_ref().trim();
                     validate_server_address(server)?;
                     config.server_address = Some(server.to_string());
@@ -292,7 +292,7 @@ impl AppConfig {
                 "--username" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--username requires a name\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--username requires a name\n{USAGE}"))?;
                     let username = value.as_ref().trim();
                     if username.is_empty() {
                         return Err(format!("--username requires a non-empty name\n{USAGE}"));
@@ -303,7 +303,7 @@ impl AppConfig {
                 "--width" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--width requires a pixel count\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--width requires a pixel count\n{USAGE}"))?;
                     config.width = value.as_ref().parse().map_err(|_| {
                         format!("invalid --width value '{}'\n{USAGE}", value.as_ref())
                     })?;
@@ -314,7 +314,7 @@ impl AppConfig {
                 "--height" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--height requires a pixel count\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--height requires a pixel count\n{USAGE}"))?;
                     config.height = value.as_ref().parse().map_err(|_| {
                         format!("invalid --height value '{}'\n{USAGE}", value.as_ref())
                     })?;
@@ -326,7 +326,7 @@ impl AppConfig {
                 "--pack-dir" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--pack-dir requires a directory\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--pack-dir requires a directory\n{USAGE}"))?;
                     if value.as_ref().is_empty() {
                         return Err(format!("--pack-dir requires a non-empty path\n{USAGE}"));
                     }
@@ -335,9 +335,9 @@ impl AppConfig {
                         .push(PackSource::Dir(PathBuf::from(value.as_ref())));
                 }
                 "--pack-file" => {
-                    let value = iter.next().ok_or_else(|| {
-                        "--pack-file requires an archive path\n{USAGE}".to_string()
-                    })?;
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| format!("--pack-file requires an archive path\n{USAGE}"))?;
                     if value.as_ref().is_empty() {
                         return Err(format!("--pack-file requires a non-empty path\n{USAGE}"));
                     }
@@ -346,9 +346,9 @@ impl AppConfig {
                         .push(PackSource::Archive(PathBuf::from(value.as_ref())));
                 }
                 "--pack-cache-dir" => {
-                    let value = iter.next().ok_or_else(|| {
-                        "--pack-cache-dir requires a directory\n{USAGE}".to_string()
-                    })?;
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| format!("--pack-cache-dir requires a directory\n{USAGE}"))?;
                     if value.as_ref().is_empty() {
                         return Err(format!(
                             "--pack-cache-dir requires a non-empty path\n{USAGE}"
@@ -359,7 +359,7 @@ impl AppConfig {
                 "--game-dir" => {
                     let value = iter
                         .next()
-                        .ok_or_else(|| "--game-dir requires a directory\n{USAGE}".to_string())?;
+                        .ok_or_else(|| format!("--game-dir requires a directory\n{USAGE}"))?;
                     if value.as_ref().is_empty() {
                         return Err(format!("--game-dir requires a non-empty path\n{USAGE}"));
                     }
@@ -2354,7 +2354,7 @@ fn adjacent_position(block: UBlockPos, face: i32) -> UBlockPos {
 /// Cycles the hotbar selection in `0..=8`; positive wheel steps move the
 /// selection down (the common scroll convention), wrapping around.
 fn cycle_hotbar_slot(current: u8, steps: i32) -> u8 {
-    (i32::from(current) - steps).rem_euclid(9) as u8
+    (i64::from(current) - i64::from(steps)).rem_euclid(9) as u8
 }
 
 /// Derives a stable per-username command-origin UUID for offline sessions.
@@ -2424,6 +2424,9 @@ fn format_pack_origin(
     cli_layers: &[bol_assets::PackLayer],
     server_layers: &[bol_assets::PackLayer],
 ) -> String {
+    if cli_layers.is_empty() && server_layers.is_empty() {
+        return "0 pack layers".to_string();
+    }
     if cli_layers.is_empty() {
         format!(
             "{} server pack(s) (highest priority \"{}\")",
@@ -2599,6 +2602,8 @@ mod tests {
         assert_eq!(cycle_hotbar_slot(8, -1), 0);
         assert_eq!(cycle_hotbar_slot(4, 9), 4);
         assert_eq!(cycle_hotbar_slot(4, 0), 4);
+        assert!(cycle_hotbar_slot(0, i32::MIN) < 9);
+        assert!(cycle_hotbar_slot(0, i32::MAX) < 9);
     }
 
     #[test]
@@ -2666,6 +2671,31 @@ mod tests {
         assert!(AppConfig::parse_args(["--pack-dir", ""]).is_err());
         assert!(AppConfig::parse_args(["--pack-file"]).is_err());
         assert!(AppConfig::parse_args(["--pack-file", ""]).is_err());
+    }
+
+    #[test]
+    fn parse_args_missing_values_expand_usage_text() {
+        for flag in [
+            "--frames",
+            "--run-seconds",
+            "--server",
+            "--username",
+            "--width",
+            "--height",
+            "--pack-dir",
+            "--pack-file",
+            "--pack-cache-dir",
+            "--game-dir",
+        ] {
+            let error = AppConfig::parse_args([flag]).expect_err(flag);
+            assert!(error.contains(USAGE), "{flag}: {error}");
+            assert!(!error.contains("{USAGE}"), "{flag}: {error}");
+        }
+    }
+
+    #[test]
+    fn format_pack_origin_handles_empty_layers() {
+        assert_eq!(format_pack_origin(&[], &[]), "0 pack layers");
     }
 
     #[test]

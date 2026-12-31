@@ -336,7 +336,7 @@ fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         AssetError::Cache(format!("cannot open cache entry {}: {e}", path.display()))
     })?;
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
+    file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| {
             AssetError::Cache(format!("cannot read cache entry {}: {e}", path.display()))
@@ -450,6 +450,18 @@ mod tests {
         let repaired = cache.store(data).expect("repair");
         assert!(!repaired.reused);
         assert_eq!(cache.load_verified(&digest).unwrap(), Some(data.to_vec()));
+    }
+
+    #[test]
+    fn loads_entries_when_max_entry_limit_is_usize_max() {
+        let dir = TempCacheDir::new("maxcap");
+        let cache = PackCache::with_limits(&dir.root, usize::MAX, u64::MAX, 1).expect("open cache");
+        let data = b"maximum-limit cache entry";
+        let stored = cache.store(data).expect("store");
+        assert_eq!(
+            cache.load_verified(&stored.sha256).unwrap(),
+            Some(data.to_vec())
+        );
     }
 
     #[test]

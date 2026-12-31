@@ -281,7 +281,12 @@ impl AuthEnvironment for SystemEnvironment {
     }
 
     fn sleep(&self, duration: Duration) {
-        let deadline = Instant::now() + duration;
+        let Some(deadline) = Instant::now().checked_add(duration) else {
+            while !self.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return;
+        };
         while !self.is_cancelled() {
             let now = Instant::now();
             if now >= deadline {
@@ -643,10 +648,14 @@ impl MicrosoftAuthenticator {
 
         loop {
             self.ensure_not_cancelled()?;
-            if self.environment.now_unix_millis()? >= deadline_ms {
+            let now_ms = self.environment.now_unix_millis()?;
+            if now_ms >= deadline_ms {
                 return Err(AuthError::DeviceCodeExpired);
             }
-            self.environment.sleep(Duration::from_millis(interval_ms));
+            let lifetime_ms = u64::try_from(deadline_ms.saturating_add(100).saturating_sub(now_ms))
+                .unwrap_or(u64::MAX);
+            self.environment
+                .sleep(Duration::from_millis(interval_ms.min(lifetime_ms)));
             self.ensure_not_cancelled()?;
             if self.environment.now_unix_millis()? >= deadline_ms {
                 return Err(AuthError::DeviceCodeExpired);
@@ -2008,6 +2017,44 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn huge_device_code_interval_is_capped_to_remaining_lifetime() {
+        let env = Arc::new(FakeEnv::new(BASE_NOW_SECS));
+        let start = response_with(
+            &[],
+            200,
+            json!({
+                "device_code": "DEV-CODE-SECRET",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://microsoft.com/link",
+                "expires_in": 1,
+                "interval": 1_000_000_000_000_000_u64
+            })
+            .to_string(),
+        );
+        let (auth, transport) = build_authenticator(
+            AuthTitle::NINTENDO_SWITCH,
+            vec![start],
+            "root".to_owned(),
+            Arc::new(MemoryCredentialStore::new()),
+            env.clone(),
+        );
+        let keypair = SessionKeyPair::generate().unwrap();
+        let context = MicrosoftAuthContext {
+            version: TargetVersion::V1_21_51,
+            server_address: "127.0.0.1:19132",
+            language_code: "en_US",
+            device_id: Uuid::new_v4(),
+            client_random_id: 1,
+        };
+        assert_eq!(
+            auth.authenticate(&context, &keypair, |_| {}).unwrap_err(),
+            AuthError::DeviceCodeExpired
+        );
+        assert_eq!(env.sleeps(), vec![1000]);
+        assert_eq!(transport.take_requests().len(), 1);
     }
 
     #[test]

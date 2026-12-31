@@ -61,9 +61,13 @@ impl RequestNetworkSettings {
     /// Decodes this packet from a single batch entry.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, REQUEST_NETWORK_SETTINGS_ID)?;
-        Ok(Self {
-            client_protocol: r.read_i32_be()?,
-        })
+        let client_protocol = r.read_i32_be()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in RequestNetworkSettings",
+            ));
+        }
+        Ok(Self { client_protocol })
     }
 }
 
@@ -108,13 +112,19 @@ impl NetworkSettings {
     /// Decodes this packet from a single batch entry.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, NETWORK_SETTINGS_ID)?;
-        Ok(Self {
+        let settings = Self {
             compression_threshold: r.read_u16_le()?,
             compression_algorithm: r.read_u16_le()?,
             client_throttle: r.read_bool()?,
             client_throttle_threshold: r.read_u8()?,
             client_throttle_scalar: r.read_f32_le()?,
-        })
+        };
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in NetworkSettings",
+            ));
+        }
+        Ok(settings)
     }
 }
 
@@ -177,7 +187,11 @@ impl Login {
         let client_data_jwt = std::str::from_utf8(tok_bytes)
             .map_err(|_| ProtocolError::InvalidLoginPayload("client_data_jwt invalid UTF-8"))?
             .to_owned();
-
+        if !ir.is_empty() || !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in Login",
+            ));
+        }
         Ok(Self {
             client_protocol,
             chain_json,
@@ -224,19 +238,25 @@ impl PlayStatus {
     /// Decodes `PlayStatus` (`0x02`).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, PLAY_STATUS_ID)?;
-        match r.read_i32_be()? {
-            0 => Ok(Self::LoginSuccess),
-            1 => Ok(Self::LoginFailedClientOld),
-            2 => Ok(Self::LoginFailedServerOld),
-            3 => Ok(Self::PlayerSpawn),
-            4 => Ok(Self::LoginFailedInvalidTenant),
-            5 => Ok(Self::LoginFailedEditionMismatchEduToVanilla),
-            6 => Ok(Self::LoginFailedEditionMismatchVanillaToEdu),
-            7 => Ok(Self::LoginFailedServerFullSubClient),
-            8 => Ok(Self::LoginFailedEditorMismatchEditorToVanilla),
-            9 => Ok(Self::LoginFailedEditorMismatchVanillaToEditor),
-            other => Err(ProtocolError::UnknownPlayStatus(other)),
+        let status = match r.read_i32_be()? {
+            0 => Self::LoginSuccess,
+            1 => Self::LoginFailedClientOld,
+            2 => Self::LoginFailedServerOld,
+            3 => Self::PlayerSpawn,
+            4 => Self::LoginFailedInvalidTenant,
+            5 => Self::LoginFailedEditionMismatchEduToVanilla,
+            6 => Self::LoginFailedEditionMismatchVanillaToEdu,
+            7 => Self::LoginFailedServerFullSubClient,
+            8 => Self::LoginFailedEditorMismatchEditorToVanilla,
+            9 => Self::LoginFailedEditorMismatchVanillaToEditor,
+            other => return Err(ProtocolError::UnknownPlayStatus(other)),
+        };
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in PlayStatus",
+            ));
         }
+        Ok(status)
     }
 }
 
@@ -259,9 +279,13 @@ impl ServerToClientHandshake {
     /// Decodes this packet.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, SERVER_TO_CLIENT_HANDSHAKE_ID)?;
-        Ok(Self {
-            jwt: r.read_string_var(MAX_JWT_LEN)?.to_owned(),
-        })
+        let jwt = r.read_string_var(MAX_JWT_LEN)?.to_owned();
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ServerToClientHandshake",
+            ));
+        }
+        Ok(Self { jwt })
     }
 }
 
@@ -278,7 +302,12 @@ impl ClientToServerHandshake {
 
     /// Decodes this packet.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let _ = read_expected_header(bytes, CLIENT_TO_SERVER_HANDSHAKE_ID)?;
+        let r = read_expected_header(bytes, CLIENT_TO_SERVER_HANDSHAKE_ID)?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ClientToServerHandshake",
+            ));
+        }
         Ok(Self)
     }
 }
@@ -323,6 +352,11 @@ impl Disconnect {
         } else {
             (String::new(), String::new())
         };
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in Disconnect",
+            ));
+        }
         Ok(Self {
             reason,
             hide_disconnection_screen,
@@ -389,5 +423,73 @@ mod tests {
             filtered_message: String::new(),
         };
         assert_eq!(Disconnect::decode(&d_hidden.encode()).unwrap(), d_hidden);
+    }
+
+    #[test]
+    fn handshake_packets_reject_trailing_bytes() {
+        let mut bytes = RequestNetworkSettings {
+            client_protocol: 766,
+        }
+        .encode();
+        bytes.push(0);
+        assert!(RequestNetworkSettings::decode(&bytes).is_err());
+
+        let mut bytes = NetworkSettings {
+            compression_threshold: 1,
+            compression_algorithm: 0,
+            client_throttle: false,
+            client_throttle_threshold: 0,
+            client_throttle_scalar: 0.0,
+        }
+        .encode();
+        bytes.push(0);
+        assert!(NetworkSettings::decode(&bytes).is_err());
+
+        let login = Login {
+            client_protocol: 766,
+            chain_json: "{}".into(),
+            client_data_jwt: "a.b.c".into(),
+        };
+        let mut bytes = login.encode();
+        bytes.push(0);
+        assert!(Login::decode(&bytes).is_err());
+
+        let mut inner = ByteWriter::new();
+        inner.write_i32_le(2);
+        inner.write_bytes(b"{}");
+        inner.write_i32_le(5);
+        inner.write_bytes(b"a.b.c");
+        inner.write_u8(0);
+        let mut w = ByteWriter::new();
+        PacketHeader::simple(LOGIN_ID).unwrap().encode(&mut w);
+        w.write_i32_be(766);
+        w.write_var_u32(inner.len() as u32);
+        w.write_bytes(inner.as_bytes());
+        assert!(Login::decode(w.as_bytes()).is_err());
+
+        let mut bytes = PlayStatus::PlayerSpawn.encode();
+        bytes.push(0);
+        assert!(PlayStatus::decode(&bytes).is_err());
+
+        let mut bytes = ServerToClientHandshake {
+            jwt: "hdr.body.sig".into(),
+        }
+        .encode();
+        bytes.push(0);
+        assert!(ServerToClientHandshake::decode(&bytes).is_err());
+
+        let mut bytes = ClientToServerHandshake.encode();
+        bytes.push(0);
+        assert!(ClientToServerHandshake::decode(&bytes).is_err());
+
+        let mut bytes = Disconnect {
+            reason: 1,
+            hide_disconnection_screen: true,
+            message: String::new(),
+            filtered_message: String::new(),
+        }
+        .encode();
+        bytes.push(0);
+        assert!(Disconnect::decode(&bytes).is_err());
     }
 }

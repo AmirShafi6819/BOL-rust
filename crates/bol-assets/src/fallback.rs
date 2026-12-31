@@ -29,12 +29,8 @@ impl RgbaTile {
             return None;
         }
         let off = (y * FALLBACK_TILE_SIZE + x) * 4;
-        Some([
-            self.pixels[off],
-            self.pixels[off + 1],
-            self.pixels[off + 2],
-            self.pixels[off + 3],
-        ])
+        let px = self.pixels.get(off..off + 4)?;
+        Some([px[0], px[1], px[2], px[3]])
     }
 }
 
@@ -192,5 +188,11 @@ mod tests {
         assert_eq!(top[3], 0xFF);
         assert_eq!(bottom[3], 0xFF);
         assert_ne!(top, bottom);
+    }
+
+    #[test]
+    fn pixel_lookup_returns_none_for_short_pixel_buffer() {
+        let tile = RgbaTile { pixels: Vec::new() };
+        assert_eq!(tile.pixel(0, 0), None);
     }
 }

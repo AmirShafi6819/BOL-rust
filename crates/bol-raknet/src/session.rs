@@ -327,6 +327,11 @@ impl ClientSession {
         if self.state != SessionState::Connected {
             return Err(RakNetError::InvalidSplit("session not connected"));
         }
+        if payload.first() != Some(&0xFE) {
+            return Err(RakNetError::InvalidSplit(
+                "game payload must begin with 0xFE",
+            ));
+        }
         self.queue_reliable_ordered(0, payload, now_ms, out)
     }
 
@@ -755,6 +760,22 @@ impl ClientSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_game_payload_requires_framing_prefix() {
+        let addr: SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let mut client = ClientSession::new(addr, 1, 0);
+        client.state = SessionState::Connected;
+        let mut out = Vec::new();
+        assert!(client.queue_game_payload(Vec::new(), 0, &mut out).is_err());
+        assert!(
+            client
+                .queue_game_payload(vec![0x01, 0x02], 0, &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+        assert!(client.queue_game_payload(vec![0xFE], 0, &mut out).is_ok());
+    }
 
     #[test]
     fn ocr1_padding_matches_ipv4_and_ipv6_overhead() {

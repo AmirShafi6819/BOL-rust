@@ -56,6 +56,8 @@ pub enum TextureUploadError {
         /// Maximum number of levels allowed for the base dimensions.
         max: u32,
     },
+    /// The texture dimensions overflow the supported byte-size range.
+    DimensionsTooLarge,
 }
 
 impl std::fmt::Display for TextureUploadError {
@@ -85,6 +87,7 @@ impl std::fmt::Display for TextureUploadError {
                     "mip chain has {levels} levels, but base dimensions allow at most {max}"
                 )
             }
+            Self::DimensionsTooLarge => f.write_str("texture dimensions are too large"),
         }
     }
 }
@@ -98,7 +101,10 @@ fn validate_rgba8_len(width: u32, height: u32, rgba_len: usize) -> Result<(), Te
     if width == 0 || height == 0 {
         return Err(TextureUploadError::ZeroSized);
     }
-    let expected = (width as usize) * (height as usize) * 4;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or(TextureUploadError::DimensionsTooLarge)?;
     if rgba_len != expected {
         return Err(TextureUploadError::SizeMismatch {
             got: rgba_len,
@@ -106,6 +112,12 @@ fn validate_rgba8_len(width: u32, height: u32, rgba_len: usize) -> Result<(), Te
         });
     }
     Ok(())
+}
+
+fn rgba8_bytes_per_row(width: u32) -> Result<u32, TextureUploadError> {
+    width
+        .checked_mul(4)
+        .ok_or(TextureUploadError::DimensionsTooLarge)
 }
 
 /// Uploads a tightly-packed `width x height` RGBA8 (non-sRGB; callers doing
@@ -128,6 +140,7 @@ pub fn upload_rgba8(
     rgba: &[u8],
 ) -> Result<GpuTexture, TextureUploadError> {
     validate_rgba8_len(width, height, rgba.len())?;
+    let bytes_per_row = rgba8_bytes_per_row(width)?;
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let size = wgpu::Extent3d {
@@ -156,7 +169,7 @@ pub fn upload_rgba8(
         rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width * 4),
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: Some(height),
         },
         size,
@@ -248,6 +261,10 @@ pub fn upload_rgba8_mipmapped(
     validate_mip_chain(levels)?;
     let (base_width, base_height, _) = &levels[0];
     let (base_width, base_height) = (*base_width, *base_height);
+    let mut rows = Vec::with_capacity(levels.len());
+    for (width, _, _) in levels {
+        rows.push(rgba8_bytes_per_row(*width)?);
+    }
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -265,7 +282,9 @@ pub fn upload_rgba8_mipmapped(
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    for (index, (width, height, data)) in levels.iter().enumerate() {
+    for (index, ((width, height, data), bytes_per_row)) in
+        levels.iter().zip(rows.iter()).enumerate()
+    {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -276,7 +295,7 @@ pub fn upload_rgba8_mipmapped(
             data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(*width * 4),
+                bytes_per_row: Some(*bytes_per_row),
                 rows_per_image: Some(*height),
             },
             wgpu::Extent3d {
@@ -414,6 +433,19 @@ mod tests {
     #[test]
     fn validate_accepts_correctly_sized_buffer() {
         assert_eq!(validate_rgba8_len(2, 2, 16), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_dimension_overflow() {
+        assert_eq!(
+            validate_rgba8_len(u32::MAX, u32::MAX, 0),
+            Err(TextureUploadError::DimensionsTooLarge)
+        );
+        assert_eq!(
+            rgba8_bytes_per_row(u32::MAX),
+            Err(TextureUploadError::DimensionsTooLarge)
+        );
+        assert_eq!(rgba8_bytes_per_row(2), Ok(8));
     }
 
     /// Full GPU round trip: requires a real adapter, so it's skipped (not

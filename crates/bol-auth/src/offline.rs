@@ -81,8 +81,8 @@ pub fn build_offline_login(
     );
     let claims = OfflineChainClaims {
         certificate_authority: true,
-        nbf: now_unix_secs - 60,
-        exp: now_unix_secs + 86_400,
+        nbf: now_unix_secs.saturating_sub(60),
+        exp: now_unix_secs.saturating_add(86_400),
         identity_public_key: spki,
         extra_data: OfflineExtraData {
             display_name: req.username,
@@ -121,7 +121,7 @@ pub fn build_offline_login(
 mod tests {
     use super::*;
     use crate::AuthError;
-    use crate::jwt::validate_mojang_chain;
+    use crate::jwt::{validate_mojang_chain, validate_mojang_chain_at};
 
     #[test]
     fn offline_chain_verifies_self_signed_but_rejected_as_mojang_root() {
@@ -152,5 +152,33 @@ mod tests {
             validate_mojang_chain(&cw.chain, true),
             Err(AuthError::UntrustedChainRoot)
         );
+    }
+
+    #[test]
+    fn offline_login_handles_extreme_timestamps() {
+        #[derive(serde::Deserialize)]
+        struct CW {
+            chain: Vec<String>,
+        }
+        let kp = SessionKeyPair::generate().unwrap();
+        let device_id = Uuid::new_v4();
+        for now in [i64::MIN, i64::MAX] {
+            let bundle = build_offline_login(
+                &kp,
+                &OfflineLoginRequest {
+                    username: "ExtremeTester",
+                    version: TargetVersion::V1_21_51,
+                    server_address: "127.0.0.1:19132",
+                    language_code: "en_US",
+                    device_id,
+                    client_random_id: 42,
+                },
+                now,
+            )
+            .unwrap();
+            let cw: CW = serde_json::from_str(&bundle.chain_json).unwrap();
+            let identity = validate_mojang_chain_at(&cw.chain, false, Some(now)).unwrap();
+            assert_eq!(identity.display_name, "ExtremeTester");
+        }
     }
 }

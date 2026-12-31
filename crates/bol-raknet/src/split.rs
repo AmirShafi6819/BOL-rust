@@ -91,7 +91,8 @@ impl SplitReassembler {
         if info.index >= info.count {
             return Err(RakNetError::InvalidSplit("split_index >= split_count"));
         }
-        if !self.groups.contains_key(&info.id) {
+        let is_new_group = !self.groups.contains_key(&info.id);
+        if is_new_group {
             if self.groups.len() >= self.limits.max_concurrent_splits {
                 return Err(RakNetError::InvalidSplit("too many concurrent splits"));
             }
@@ -125,11 +126,16 @@ impl SplitReassembler {
             self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(removed);
             return Err(RakNetError::InvalidSplit("group byte limit exceeded"));
         }
-        let next_total_bytes = self
-            .total_buffered_bytes
-            .checked_add(data.len())
-            .ok_or(RakNetError::InvalidSplit("total byte overflow"))?;
+        let Some(next_total_bytes) = self.total_buffered_bytes.checked_add(data.len()) else {
+            if is_new_group {
+                self.groups.remove(&info.id);
+            }
+            return Err(RakNetError::InvalidSplit("total byte overflow"));
+        };
         if next_total_bytes > self.limits.max_total_bytes {
+            if is_new_group {
+                self.groups.remove(&info.id);
+            }
             return Err(RakNetError::InvalidSplit(
                 "total buffered byte limit exceeded",
             ));
@@ -245,5 +251,59 @@ mod tests {
         );
         assert_eq!(reasm.evict_stale(1000, 500), 1);
         assert_eq!(reasm.total_buffered_bytes, 0);
+    }
+
+    #[test]
+    fn rejected_new_group_does_not_consume_a_concurrent_slot() {
+        let mut reasm = SplitReassembler::new(SplitLimits {
+            max_split_count: 4,
+            max_concurrent_splits: 2,
+            max_group_bytes: 10,
+            max_total_bytes: 4,
+        });
+        assert_eq!(
+            reasm
+                .push_at(
+                    SplitInfo {
+                        count: 2,
+                        id: 1,
+                        index: 0,
+                    },
+                    b"ab".to_vec(),
+                    0,
+                )
+                .unwrap(),
+            None
+        );
+        assert!(
+            reasm
+                .push_at(
+                    SplitInfo {
+                        count: 2,
+                        id: 2,
+                        index: 0,
+                    },
+                    b"cde".to_vec(),
+                    1,
+                )
+                .is_err()
+        );
+        assert_eq!(reasm.groups.len(), 1);
+        assert_eq!(reasm.total_buffered_bytes, 2);
+        assert_eq!(
+            reasm
+                .push_at(
+                    SplitInfo {
+                        count: 2,
+                        id: 3,
+                        index: 0,
+                    },
+                    b"xy".to_vec(),
+                    2,
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(reasm.total_buffered_bytes, 4);
     }
 }

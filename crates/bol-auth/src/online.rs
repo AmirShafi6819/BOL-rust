@@ -172,8 +172,12 @@ pub(crate) fn build_online_login_with_roots(
         &ClientIdentityLink {
             identity_public_key: &first_header.x5u,
             certificate_authority: true,
-            nbf: req.now_unix_secs - CLIENT_LINK_HALF_LIFETIME_SECS,
-            exp: req.now_unix_secs + CLIENT_LINK_HALF_LIFETIME_SECS,
+            nbf: req
+                .now_unix_secs
+                .saturating_sub(CLIENT_LINK_HALF_LIFETIME_SECS),
+            exp: req
+                .now_unix_secs
+                .saturating_add(CLIENT_LINK_HALF_LIFETIME_SECS),
         },
     )?;
     let mut full_chain = Vec::with_capacity(3);
@@ -458,5 +462,28 @@ mod tests {
                 .unwrap_err(),
             AuthError::InvalidJwt("chain identityPublicKey does not match session keypair")
         );
+    }
+
+    #[test]
+    fn extreme_clock_values_do_not_overflow_client_link_window() {
+        let client = SessionKeyPair::generate().unwrap();
+        let fixture = synthetic_chain(client.clone(), Some("2047319603"));
+        for now in [i64::MIN, i64::MAX] {
+            let req = OnlineLoginRequest {
+                chain_json: &fixture.chain_json,
+                version: TargetVersion::V1_21_51,
+                server_address: "127.0.0.1:19132",
+                language_code: "en_US",
+                device_id: Uuid::new_v4(),
+                client_random_id: 1,
+                device_os: 12,
+                expected_title_id: Some("2047319603"),
+                now_unix_secs: now,
+            };
+            assert!(
+                build_online_login_with_roots(&client, &req, &[fixture.root_spki.as_str()])
+                    .is_err()
+            );
+        }
     }
 }
