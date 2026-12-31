@@ -380,8 +380,11 @@ fn resolve_block_info(
         return (BlockRenderInfo::AIR, false);
     }
     let shape = resolve_block_shape(short, states);
-    let cutout_shape =
-        shape == BlockShape::Cross || is_door_block(short) || is_trapdoor_block(short);
+    let cutout_shape = shape == BlockShape::Cross
+        || is_door_block(short)
+        || is_trapdoor_block(short)
+        || is_torch_block(short)
+        || matches!(short, "ladder" | "lever");
     let layer = if is_translucent_block(short) {
         BlockRenderLayer::Translucent
     } else if is_cutout_block(short) || cutout_shape {
@@ -430,10 +433,56 @@ fn state_flag(states: &BTreeMap<String, Tag>, key: &str) -> bool {
     state_text(states, key).is_some_and(|text| matches!(text.as_str(), "1" | "true"))
 }
 
+fn state_text_any(states: &BTreeMap<String, Tag>, key: &str) -> Option<String> {
+    state_text(states, key).or_else(|| {
+        let prefixed = format!("minecraft:{key}");
+        state_text(states, &prefixed)
+    })
+}
+
+fn state_u8_any(states: &BTreeMap<String, Tag>, key: &str) -> Option<u8> {
+    state_text_any(states, key)?.parse::<u8>().ok()
+}
+
+fn state_flag_any(states: &BTreeMap<String, Tag>, key: &str) -> bool {
+    state_text_any(states, key).is_some_and(|text| matches!(text.as_str(), "1" | "true"))
+}
+
 fn single_box(shape_box: ModelBox) -> BlockShape {
     let mut model = BoxModel::new();
     model.push(shape_box);
     BlockShape::Boxes(model)
+}
+
+fn boxes_shape(boxes: impl IntoIterator<Item = ModelBox>) -> BlockShape {
+    boxes_shape_with_uv_crop(boxes, None)
+}
+
+fn boxes_shape_with_uv_crop(
+    boxes: impl IntoIterator<Item = ModelBox>,
+    uv_crop: Option<(u8, u8)>,
+) -> BlockShape {
+    let mut model = match uv_crop {
+        Some((u_crop, v_crop)) => BoxModel::new().with_uv_crop(u_crop, v_crop),
+        None => BoxModel::new(),
+    };
+    for model_box in boxes {
+        if !model.push(model_box) {
+            break;
+        }
+    }
+    BlockShape::Boxes(model)
+}
+
+/// Torch and lever textures draw their opaque glyph at tile columns 7..9 and
+/// rows 6..16; sample that sub-rectangle on every box face.
+const FIXTURE_GLYPH_UV_CROP: (u8, u8) = (8, 7);
+
+fn mirror_box(model_box: ModelBox, axis: usize) -> ModelBox {
+    let mut mirrored = model_box;
+    mirrored.min[axis] = 16u8.saturating_sub(model_box.max[axis]);
+    mirrored.max[axis] = 16u8.saturating_sub(model_box.min[axis]);
+    mirrored
 }
 
 fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShape {
@@ -486,6 +535,24 @@ fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShap
         }
         return single_box(ModelBox::from_bounds(0, 0, 0, 16, top, 16));
     }
+    if is_torch_block(short) {
+        return torch_shape(states);
+    }
+    if short.ends_with("_button") {
+        return button_shape(states);
+    }
+    if short == "lever" {
+        return lever_shape(states);
+    }
+    if short == "ladder" {
+        return ladder_shape(states);
+    }
+    if short == "fence_gate" || short.ends_with("_fence_gate") {
+        return fence_gate_shape(states);
+    }
+    if short.ends_with("_wall") {
+        return wall_shape(states);
+    }
     if is_door_block(short) {
         let direction = state_u8(states, "direction").unwrap_or(0) & 0x03;
         let open = state_flag(states, "open_bit");
@@ -528,6 +595,157 @@ fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShap
         });
     }
     BlockShape::Cube
+}
+
+fn is_torch_block(short: &str) -> bool {
+    short == "torch" || short.ends_with("_torch") || short.starts_with("colored_torch_")
+}
+
+fn torch_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let north = [
+        ModelBox::from_bounds(7, 0, 13, 9, 4, 16),
+        ModelBox::from_bounds(7, 4, 11, 9, 7, 14),
+        ModelBox::from_bounds(7, 7, 9, 9, 10, 12),
+    ];
+    let east = [
+        ModelBox::from_bounds(0, 0, 7, 3, 4, 9),
+        ModelBox::from_bounds(2, 4, 7, 5, 7, 9),
+        ModelBox::from_bounds(4, 7, 7, 7, 10, 9),
+    ];
+    let glyph = Some(FIXTURE_GLYPH_UV_CROP);
+    match state_text_any(states, "torch_facing_direction").as_deref() {
+        Some("north") => boxes_shape_with_uv_crop(north, glyph),
+        Some("south") => {
+            boxes_shape_with_uv_crop(north.map(|model_box| mirror_box(model_box, 2)), glyph)
+        }
+        Some("east") => boxes_shape_with_uv_crop(east, glyph),
+        Some("west") => {
+            boxes_shape_with_uv_crop(east.map(|model_box| mirror_box(model_box, 0)), glyph)
+        }
+        _ => boxes_shape_with_uv_crop([ModelBox::from_bounds(7, 0, 7, 9, 10, 9)], glyph),
+    }
+}
+
+fn button_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let facing = state_u8_any(states, "facing_direction").unwrap_or(0);
+    let pressed = state_flag_any(states, "button_pressed_bit");
+    let thickness = if pressed { 1u8 } else { 2u8 };
+    let edge = 16 - thickness;
+    let model_box = match facing {
+        0 => ModelBox::from_bounds(5, edge, 5, 11, 16, 11),
+        1 => ModelBox::from_bounds(5, 0, 5, 11, thickness, 11),
+        2 => ModelBox::from_bounds(5, 5, edge, 11, 11, 16),
+        3 => ModelBox::from_bounds(5, 5, 0, 11, 11, thickness),
+        4 => ModelBox::from_bounds(edge, 5, 5, 16, 11, 11),
+        _ => ModelBox::from_bounds(0, 5, 5, thickness, 11, 11),
+    };
+    single_box(model_box)
+}
+
+fn lever_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let direction = state_text_any(states, "lever_direction");
+    let open = state_flag_any(states, "open_bit");
+    let floor_base = ModelBox::from_bounds(5, 0, 5, 11, 2, 11);
+    let floor = |east_west: bool| {
+        let handle = if east_west {
+            if open {
+                ModelBox::from_bounds(8, 2, 7, 12, 8, 9)
+            } else {
+                ModelBox::from_bounds(4, 2, 7, 8, 8, 9)
+            }
+        } else if open {
+            ModelBox::from_bounds(7, 2, 8, 9, 8, 12)
+        } else {
+            ModelBox::from_bounds(7, 2, 4, 9, 8, 8)
+        };
+        [floor_base, handle]
+    };
+    let wall_handle_y = if open { (4, 6) } else { (8, 10) };
+    let north_base = ModelBox::from_bounds(5, 5, 14, 11, 11, 16);
+    let north_handle = ModelBox::from_bounds(7, wall_handle_y.0, 8, 9, wall_handle_y.1, 14);
+    let south_base = ModelBox::from_bounds(5, 5, 0, 11, 11, 2);
+    let south_handle = ModelBox::from_bounds(7, wall_handle_y.0, 2, 9, wall_handle_y.1, 8);
+    let east_base = ModelBox::from_bounds(0, 5, 5, 2, 11, 11);
+    let east_handle = ModelBox::from_bounds(2, wall_handle_y.0, 7, 8, wall_handle_y.1, 9);
+    let west_base = ModelBox::from_bounds(14, 5, 5, 16, 11, 11);
+    let west_handle = ModelBox::from_bounds(8, wall_handle_y.0, 7, 14, wall_handle_y.1, 9);
+    let glyph = Some(FIXTURE_GLYPH_UV_CROP);
+    match direction.as_deref() {
+        Some("down_east_west") => {
+            boxes_shape_with_uv_crop(floor(true).map(|model_box| mirror_box(model_box, 1)), glyph)
+        }
+        Some("down_north_south") => boxes_shape_with_uv_crop(
+            floor(false).map(|model_box| mirror_box(model_box, 1)),
+            glyph,
+        ),
+        Some("east") => boxes_shape_with_uv_crop([east_base, east_handle], glyph),
+        Some("west") => boxes_shape_with_uv_crop([west_base, west_handle], glyph),
+        Some("north") => boxes_shape_with_uv_crop([north_base, north_handle], glyph),
+        Some("south") => boxes_shape_with_uv_crop([south_base, south_handle], glyph),
+        Some("up_north_south") => boxes_shape_with_uv_crop(floor(false), glyph),
+        _ => boxes_shape_with_uv_crop(floor(true), glyph),
+    }
+}
+
+fn ladder_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let facing = state_u8_any(states, "facing_direction").unwrap_or(2);
+    let model_box = match facing {
+        0 | 2 => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+        1 | 3 => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+        4 => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+        _ => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+    };
+    single_box(model_box)
+}
+
+fn fence_gate_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let direction = state_u8_any(states, "direction").unwrap_or(0) & 0x03;
+    let open = state_flag_any(states, "open_bit");
+    let in_wall = state_flag_any(states, "in_wall_bit");
+    let spans_x = (direction % 2 == 0) ^ open;
+    let (post_height, low_rail_y, high_rail_y) = if in_wall { (13, 2, 6) } else { (16, 5, 9) };
+    if spans_x {
+        boxes_shape([
+            ModelBox::from_bounds(0, 0, 6, 2, post_height, 10),
+            ModelBox::from_bounds(14, 0, 6, 16, post_height, 10),
+            ModelBox::from_bounds(2, low_rail_y, 7, 14, low_rail_y + 2, 9),
+            ModelBox::from_bounds(2, high_rail_y, 7, 14, high_rail_y + 2, 9),
+        ])
+    } else {
+        boxes_shape([
+            ModelBox::from_bounds(6, 0, 0, 10, post_height, 2),
+            ModelBox::from_bounds(6, 0, 14, 10, post_height, 16),
+            ModelBox::from_bounds(7, low_rail_y, 2, 9, low_rail_y + 2, 14),
+            ModelBox::from_bounds(7, high_rail_y, 2, 9, high_rail_y + 2, 14),
+        ])
+    }
+}
+
+fn wall_shape(states: &BTreeMap<String, Tag>) -> BlockShape {
+    let mut model = BoxModel::new();
+    if state_flag_any(states, "wall_post_bit") {
+        let _ = model.push(ModelBox::from_bounds(4, 0, 4, 12, 16, 12));
+    }
+    for (key, kind) in [
+        ("wall_connection_type_north", 0u8),
+        ("wall_connection_type_south", 1),
+        ("wall_connection_type_west", 2),
+        ("wall_connection_type_east", 3),
+    ] {
+        let height = match state_text_any(states, key).as_deref() {
+            Some("short") => 14,
+            Some("tall") => 16,
+            _ => continue,
+        };
+        let arm = match kind {
+            0 => ModelBox::from_bounds(5, 0, 0, 11, height, 8),
+            1 => ModelBox::from_bounds(5, 0, 8, 11, height, 16),
+            2 => ModelBox::from_bounds(0, 0, 5, 8, height, 11),
+            _ => ModelBox::from_bounds(8, 0, 5, 16, height, 11),
+        };
+        let _ = model.push(arm);
+    }
+    BlockShape::Boxes(model)
 }
 
 fn is_door_block(short: &str) -> bool {
@@ -692,7 +910,15 @@ fn candidate_blocks(name: &str, short: &str, variant: usize) -> Vec<(String, usi
         "sugar_cane" => push_candidate(&mut out, "reeds", 0),
         "oak_door" => push_candidate(&mut out, "wooden_door", 0),
         "oak_trapdoor" => push_candidate(&mut out, "trapdoor", 0),
+        "oak_button" => push_candidate(&mut out, "wooden_button", 0),
+        "oak_fence_gate" => push_candidate(&mut out, "fence_gate", 0),
         _ => {}
+    }
+    if short == "underwater_torch" || short.starts_with("colored_torch_") {
+        // Chemistry-pack torches are not part of the vanilla resource-pack
+        // stack; fall back to the vanilla torch texture when a pack does not
+        // supply their dedicated alias.
+        push_candidate(&mut out, "torch_on", 0);
     }
     if let Some(index) = flower_variant(short) {
         push_candidate(&mut out, "red_flower", index);
@@ -1392,6 +1618,438 @@ mod tests {
         )
         .0;
         assert_eq!(box_bounds(&trapdoor_open), vec![([0, 0, 13], [16, 16, 16])]);
+    }
+
+    fn shape_uv_crop(info: &BlockRenderInfo) -> Option<(u8, u8)> {
+        match info.shape {
+            BlockShape::Boxes(model) => model.uv_crop(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn torch_shapes_follow_facing_direction_and_cutout_layer() {
+        for state in [
+            None,
+            Some(("torch_facing_direction", "top")),
+            Some(("torch_facing_direction", "unknown")),
+        ] {
+            let states = state.map(|(key, value)| state_map(&[(key, value)]));
+            let info = resolve_block_info(
+                "minecraft:torch",
+                states.as_ref().unwrap_or(&BTreeMap::new()),
+                None,
+            )
+            .0;
+            assert_eq!(info.layer, BlockRenderLayer::Cutout);
+            assert_eq!(shape_uv_crop(&info), Some((8, 7)));
+            assert_eq!(box_bounds(&info), vec![([7, 0, 7], [9, 10, 9])]);
+        }
+        for (direction, expected) in [
+            (
+                "north",
+                vec![
+                    ([7, 0, 13], [9, 4, 16]),
+                    ([7, 4, 11], [9, 7, 14]),
+                    ([7, 7, 9], [9, 10, 12]),
+                ],
+            ),
+            (
+                "south",
+                vec![
+                    ([7, 0, 0], [9, 4, 3]),
+                    ([7, 4, 2], [9, 7, 5]),
+                    ([7, 7, 4], [9, 10, 7]),
+                ],
+            ),
+            (
+                "east",
+                vec![
+                    ([0, 0, 7], [3, 4, 9]),
+                    ([2, 4, 7], [5, 7, 9]),
+                    ([4, 7, 7], [7, 10, 9]),
+                ],
+            ),
+            (
+                "west",
+                vec![
+                    ([13, 0, 7], [16, 4, 9]),
+                    ([11, 4, 7], [14, 7, 9]),
+                    ([9, 7, 7], [12, 10, 9]),
+                ],
+            ),
+        ] {
+            let info = resolve_block_info(
+                "minecraft:redstone_torch",
+                &state_map(&[("torch_facing_direction", direction)]),
+                None,
+            )
+            .0;
+            assert_eq!(info.layer, BlockRenderLayer::Cutout, "{direction}");
+            assert_eq!(shape_uv_crop(&info), Some((8, 7)), "{direction}");
+            assert_eq!(box_bounds(&info), expected, "{direction}");
+        }
+        let prefixed = resolve_block_info(
+            "minecraft:soul_torch",
+            &state_map(&[("minecraft:torch_facing_direction", "west")]),
+            None,
+        )
+        .0;
+        assert_eq!(prefixed.layer, BlockRenderLayer::Cutout);
+        assert_eq!(box_bounds(&prefixed).len(), 3);
+        for name in [
+            "minecraft:soul_torch",
+            "minecraft:unlit_redstone_torch",
+            "minecraft:underwater_torch",
+            "minecraft:colored_torch_blue",
+        ] {
+            let info = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(info.layer, BlockRenderLayer::Cutout, "{name}");
+            assert_eq!(box_bounds(&info), vec![([7, 0, 7], [9, 10, 9])], "{name}");
+        }
+    }
+
+    #[test]
+    fn button_shapes_follow_facing_and_pressed_state() {
+        for (facing, unpressed, pressed) in [
+            ("0", ([5, 14, 5], [11, 16, 11]), ([5, 15, 5], [11, 16, 11])),
+            ("1", ([5, 0, 5], [11, 2, 11]), ([5, 0, 5], [11, 1, 11])),
+            ("2", ([5, 5, 14], [11, 11, 16]), ([5, 5, 15], [11, 11, 16])),
+            ("3", ([5, 5, 0], [11, 11, 2]), ([5, 5, 0], [11, 11, 1])),
+            ("4", ([14, 5, 5], [16, 11, 11]), ([15, 5, 5], [16, 11, 11])),
+            ("5", ([0, 5, 5], [2, 11, 11]), ([0, 5, 5], [1, 11, 11])),
+        ] {
+            let info = resolve_block_info(
+                "minecraft:stone_button",
+                &state_map(&[("facing_direction", facing), ("button_pressed_bit", "0")]),
+                None,
+            )
+            .0;
+            assert_eq!(info.layer, BlockRenderLayer::Opaque);
+            assert_eq!(box_bounds(&info), vec![unpressed], "facing {facing}");
+
+            let pressed_info = resolve_block_info(
+                "minecraft:spruce_button",
+                &state_map(&[
+                    ("minecraft:facing_direction", facing),
+                    ("minecraft:button_pressed_bit", "true"),
+                ]),
+                None,
+            )
+            .0;
+            assert_eq!(pressed_info.layer, BlockRenderLayer::Opaque);
+            assert_eq!(
+                box_bounds(&pressed_info),
+                vec![pressed],
+                "pressed facing {facing}"
+            );
+        }
+    }
+
+    #[test]
+    fn lever_shapes_follow_direction_and_open_state() {
+        for (direction, closed, open) in [
+            (
+                "up_east_west",
+                vec![([5, 0, 5], [11, 2, 11]), ([4, 2, 7], [8, 8, 9])],
+                vec![([5, 0, 5], [11, 2, 11]), ([8, 2, 7], [12, 8, 9])],
+            ),
+            (
+                "up_north_south",
+                vec![([5, 0, 5], [11, 2, 11]), ([7, 2, 4], [9, 8, 8])],
+                vec![([5, 0, 5], [11, 2, 11]), ([7, 2, 8], [9, 8, 12])],
+            ),
+            (
+                "down_east_west",
+                vec![([5, 14, 5], [11, 16, 11]), ([4, 8, 7], [8, 14, 9])],
+                vec![([5, 14, 5], [11, 16, 11]), ([8, 8, 7], [12, 14, 9])],
+            ),
+            (
+                "down_north_south",
+                vec![([5, 14, 5], [11, 16, 11]), ([7, 8, 4], [9, 14, 8])],
+                vec![([5, 14, 5], [11, 16, 11]), ([7, 8, 8], [9, 14, 12])],
+            ),
+            (
+                "north",
+                vec![([5, 5, 14], [11, 11, 16]), ([7, 8, 8], [9, 10, 14])],
+                vec![([5, 5, 14], [11, 11, 16]), ([7, 4, 8], [9, 6, 14])],
+            ),
+            (
+                "south",
+                vec![([5, 5, 0], [11, 11, 2]), ([7, 8, 2], [9, 10, 8])],
+                vec![([5, 5, 0], [11, 11, 2]), ([7, 4, 2], [9, 6, 8])],
+            ),
+            (
+                "east",
+                vec![([0, 5, 5], [2, 11, 11]), ([2, 8, 7], [8, 10, 9])],
+                vec![([0, 5, 5], [2, 11, 11]), ([2, 4, 7], [8, 6, 9])],
+            ),
+            (
+                "west",
+                vec![([14, 5, 5], [16, 11, 11]), ([8, 8, 7], [14, 10, 9])],
+                vec![([14, 5, 5], [16, 11, 11]), ([8, 4, 7], [14, 6, 9])],
+            ),
+        ] {
+            for (open_bit, expected) in [("0", &closed), ("1", &open)] {
+                let info = resolve_block_info(
+                    "minecraft:lever",
+                    &state_map(&[("lever_direction", direction), ("open_bit", open_bit)]),
+                    None,
+                )
+                .0;
+                assert_eq!(info.layer, BlockRenderLayer::Cutout);
+                assert_eq!(
+                    shape_uv_crop(&info),
+                    Some((8, 7)),
+                    "{direction} open={open_bit}"
+                );
+                assert_eq!(box_bounds(&info), *expected, "{direction} open={open_bit}");
+            }
+        }
+        let default = resolve_block_info("minecraft:lever", &BTreeMap::new(), None).0;
+        assert_eq!(box_bounds(&default).len(), 2);
+    }
+
+    #[test]
+    fn ladder_shapes_follow_facing_direction_and_cutout_layer() {
+        for (facing, expected) in [
+            ("0", ([0, 0, 13], [16, 16, 16])),
+            ("1", ([0, 0, 0], [16, 16, 3])),
+            ("2", ([0, 0, 13], [16, 16, 16])),
+            ("3", ([0, 0, 0], [16, 16, 3])),
+            ("4", ([13, 0, 0], [16, 16, 16])),
+            ("5", ([0, 0, 0], [3, 16, 16])),
+        ] {
+            let info = resolve_block_info(
+                "minecraft:ladder",
+                &state_map(&[("facing_direction", facing)]),
+                None,
+            )
+            .0;
+            assert_eq!(info.layer, BlockRenderLayer::Cutout);
+            assert_eq!(box_bounds(&info), vec![expected], "facing {facing}");
+        }
+        let default = resolve_block_info("minecraft:ladder", &BTreeMap::new(), None).0;
+        assert_eq!(box_bounds(&default), vec![([0, 0, 13], [16, 16, 16])]);
+    }
+
+    #[test]
+    fn fence_gate_shapes_follow_direction_open_and_in_wall_state() {
+        let spans_x = vec![
+            ([0, 0, 6], [2, 16, 10]),
+            ([14, 0, 6], [16, 16, 10]),
+            ([2, 5, 7], [14, 7, 9]),
+            ([2, 9, 7], [14, 11, 9]),
+        ];
+        let spans_z = vec![
+            ([6, 0, 0], [10, 16, 2]),
+            ([6, 0, 14], [10, 16, 16]),
+            ([7, 5, 2], [9, 7, 14]),
+            ([7, 9, 2], [9, 11, 14]),
+        ];
+        for direction in ["0", "1", "2", "3"] {
+            let closed = resolve_block_info(
+                "minecraft:oak_fence_gate",
+                &state_map(&[
+                    ("direction", direction),
+                    ("open_bit", "0"),
+                    ("in_wall_bit", "0"),
+                ]),
+                None,
+            )
+            .0;
+            assert_eq!(closed.layer, BlockRenderLayer::Opaque);
+            let expected_closed = if direction == "0" || direction == "2" {
+                &spans_x
+            } else {
+                &spans_z
+            };
+            assert_eq!(box_bounds(&closed), *expected_closed, "closed {direction}");
+
+            let opened = resolve_block_info(
+                "minecraft:spruce_fence_gate",
+                &state_map(&[
+                    ("direction", direction),
+                    ("open_bit", "1"),
+                    ("in_wall_bit", "0"),
+                ]),
+                None,
+            )
+            .0;
+            let expected_open = if direction == "0" || direction == "2" {
+                &spans_z
+            } else {
+                &spans_x
+            };
+            assert_eq!(box_bounds(&opened), *expected_open, "open {direction}");
+        }
+        let in_wall = resolve_block_info(
+            "minecraft:fence_gate",
+            &state_map(&[("direction", "0"), ("open_bit", "0"), ("in_wall_bit", "1")]),
+            None,
+        )
+        .0;
+        assert_eq!(
+            box_bounds(&in_wall),
+            vec![
+                ([0, 0, 6], [2, 13, 10]),
+                ([14, 0, 6], [16, 13, 10]),
+                ([2, 2, 7], [14, 4, 9]),
+                ([2, 6, 7], [14, 8, 9]),
+            ]
+        );
+    }
+
+    #[test]
+    fn wall_shapes_follow_post_and_connection_states() {
+        let empty = resolve_block_info(
+            "minecraft:cobblestone_wall",
+            &state_map(&[
+                ("wall_post_bit", "0"),
+                ("wall_connection_type_north", "none"),
+                ("wall_connection_type_south", "none"),
+                ("wall_connection_type_east", "none"),
+                ("wall_connection_type_west", "none"),
+            ]),
+            None,
+        )
+        .0;
+        assert!(matches!(empty.shape, BlockShape::Boxes(_)));
+        assert!(box_bounds(&empty).is_empty());
+        assert_eq!(empty.layer, BlockRenderLayer::Opaque);
+
+        let post_only = resolve_block_info(
+            "minecraft:blackstone_wall",
+            &state_map(&[
+                ("wall_post_bit", "1"),
+                ("wall_connection_type_north", "none"),
+                ("wall_connection_type_south", "none"),
+                ("wall_connection_type_east", "none"),
+                ("wall_connection_type_west", "none"),
+            ]),
+            None,
+        )
+        .0;
+        assert_eq!(post_only.layer, BlockRenderLayer::Opaque);
+        assert_eq!(box_bounds(&post_only), vec![([4, 0, 4], [12, 16, 12])]);
+
+        let mixed = resolve_block_info(
+            "minecraft:cobblestone_wall",
+            &state_map(&[
+                ("wall_post_bit", "0"),
+                ("wall_connection_type_north", "short"),
+                ("wall_connection_type_south", "tall"),
+                ("wall_connection_type_east", "none"),
+                ("wall_connection_type_west", "short"),
+            ]),
+            None,
+        )
+        .0;
+        assert_eq!(
+            box_bounds(&mixed),
+            vec![
+                ([5, 0, 0], [11, 14, 8]),
+                ([5, 0, 8], [11, 16, 16]),
+                ([0, 0, 5], [8, 14, 11]),
+            ]
+        );
+
+        let all_arms = resolve_block_info(
+            "minecraft:stone_brick_wall",
+            &state_map(&[
+                ("wall_post_bit", "1"),
+                ("wall_connection_type_north", "tall"),
+                ("wall_connection_type_south", "short"),
+                ("wall_connection_type_east", "short"),
+                ("wall_connection_type_west", "tall"),
+            ]),
+            None,
+        )
+        .0;
+        assert_eq!(
+            box_bounds(&all_arms),
+            vec![
+                ([4, 0, 4], [12, 16, 12]),
+                ([5, 0, 0], [11, 16, 8]),
+                ([5, 0, 8], [11, 14, 16]),
+                ([0, 0, 5], [8, 16, 11]),
+                ([8, 0, 5], [16, 14, 11]),
+            ]
+        );
+    }
+
+    #[test]
+    fn fixture_blocks_map_to_legacy_texture_aliases() {
+        for (name, short, expected_key, expected_variant) in [
+            ("minecraft:oak_button", "oak_button", "wooden_button", 0),
+            (
+                "minecraft:oak_fence_gate",
+                "oak_fence_gate",
+                "fence_gate",
+                0,
+            ),
+        ] {
+            let candidates = candidate_blocks(name, short, 0);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(key, variant)| key == expected_key && *variant == expected_variant),
+                "{name} candidates {candidates:?} missing {expected_key}:{expected_variant}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Bedrock game data (set BOL_GAME_DATA_DIR or install game files)"]
+    fn local_game_data_resolves_fixture_box_tiles() {
+        let dir = bol_assets::discover_game_data_dir().expect("local Bedrock game data directory");
+        let assets = GameTerrainAssets::load(&dir).expect("load local Bedrock game data");
+        let missing = assets.atlas.missing_tile_index();
+        let mut fixture_blocks = std::collections::BTreeSet::new();
+        let mut total_states = 0usize;
+        let mut resolved = 0usize;
+        let mut unresolved = Vec::new();
+        for entry in vanilla_palette().entries() {
+            let short = entry.name;
+            let is_fixture = is_torch_block(short)
+                || short.ends_with("_button")
+                || short == "lever"
+                || short == "ladder"
+                || short == "fence_gate"
+                || short.ends_with("_fence_gate")
+                || short.ends_with("_wall");
+            if !is_fixture {
+                continue;
+            }
+            fixture_blocks.insert(short);
+            total_states += 1;
+            let full_name = format!("minecraft:{short}");
+            let states = parse_state_text(entry.states);
+            let (info, from_game_data) = resolve_block_info(&full_name, &states, Some(&assets));
+            let has_missing = info.face_texture_layers.contains(&missing);
+            let is_boxes = matches!(info.shape, BlockShape::Boxes(_));
+            if from_game_data && !has_missing && is_boxes {
+                resolved += 1;
+            } else {
+                unresolved.push((
+                    full_name,
+                    entry.states,
+                    from_game_data,
+                    has_missing,
+                    info.face_texture_layers,
+                    is_boxes,
+                ));
+            }
+        }
+        println!(
+            "fixture local tiles: blocks={} resolved_states={resolved}/{total_states} unresolved={unresolved:?}",
+            fixture_blocks.len()
+        );
+        assert_eq!(fixture_blocks.len(), 63);
+        assert!(
+            unresolved.is_empty(),
+            "unresolved fixture tiles: {unresolved:?}"
+        );
     }
 
     #[test]
