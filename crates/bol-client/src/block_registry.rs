@@ -550,6 +550,12 @@ fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShap
     if short == "fence_gate" || short.ends_with("_fence_gate") {
         return fence_gate_shape(states);
     }
+    if short == "fence" || short.ends_with("_fence") {
+        return BlockShape::Fence;
+    }
+    if short == "iron_bars" || short.ends_with("_pane") {
+        return BlockShape::Pane;
+    }
     if short.ends_with("_wall") {
         return wall_shape(states);
     }
@@ -914,6 +920,23 @@ fn candidate_blocks(name: &str, short: &str, variant: usize) -> Vec<(String, usi
         "oak_fence_gate" => push_candidate(&mut out, "fence_gate", 0),
         _ => {}
     }
+    if let Some(stem) = short.strip_suffix("_fence") {
+        if let Some(index) = wood_variant(stem) {
+            push_candidate(&mut out, "fence", index);
+        }
+    }
+    if let Some(stem) = short.strip_suffix("_stained_glass_pane") {
+        if let Some(index) = wool_color_index(stem) {
+            push_candidate(&mut out, "stained_glass_pane", index);
+        }
+    }
+    if let Some(rest) = short.strip_prefix("hard_") {
+        if rest == "glass_pane" {
+            push_candidate(&mut out, "glass_pane", 0);
+        } else if rest.ends_with("_stained_glass_pane") {
+            push_candidate(&mut out, rest, 0);
+        }
+    }
     if short == "underwater_torch" || short.starts_with("colored_torch_") {
         // Chemistry-pack torches are not part of the vanilla resource-pack
         // stack; fall back to the vanilla torch texture when a pack does not
@@ -1120,6 +1143,7 @@ fn is_cutout_block(short: &str) -> bool {
                 | "spore_blossom"
                 | "glow_lichen"
                 | "hanging_roots"
+                | "iron_bars"
         )
 }
 
@@ -1979,6 +2003,76 @@ mod tests {
     }
 
     #[test]
+    fn fences_and_panes_use_connected_shapes_and_layers() {
+        for name in [
+            "minecraft:oak_fence",
+            "minecraft:nether_brick_fence",
+            "minecraft:pale_oak_fence",
+        ] {
+            let info = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(info.layer, BlockRenderLayer::Opaque, "{name}");
+            assert_eq!(info.shape, BlockShape::Fence, "{name}");
+        }
+        for name in [
+            "minecraft:glass_pane",
+            "minecraft:white_stained_glass_pane",
+            "minecraft:hard_glass_pane",
+            "minecraft:hard_white_stained_glass_pane",
+        ] {
+            let info = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(info.layer, BlockRenderLayer::Translucent, "{name}");
+            assert_eq!(info.shape, BlockShape::Pane, "{name}");
+        }
+        let bars = resolve_block_info("minecraft:iron_bars", &BTreeMap::new(), None).0;
+        assert_eq!(bars.layer, BlockRenderLayer::Cutout);
+        assert_eq!(bars.shape, BlockShape::Pane);
+        // Fence gates stay box models; only rail fences use neighbor-aware arms.
+        let gate = resolve_block_info("minecraft:oak_fence_gate", &BTreeMap::new(), None).0;
+        assert!(matches!(gate.shape, BlockShape::Boxes(_)));
+        assert_ne!(gate.shape, BlockShape::Fence);
+    }
+
+    #[test]
+    fn fence_and_pane_names_map_to_legacy_texture_aliases() {
+        for (name, short, expected_key, expected_variant) in [
+            ("minecraft:oak_fence", "oak_fence", "fence", 0),
+            ("minecraft:spruce_fence", "spruce_fence", "fence", 1),
+            (
+                "minecraft:white_stained_glass_pane",
+                "white_stained_glass_pane",
+                "stained_glass_pane",
+                0,
+            ),
+            (
+                "minecraft:yellow_stained_glass_pane",
+                "yellow_stained_glass_pane",
+                "stained_glass_pane",
+                4,
+            ),
+            (
+                "minecraft:hard_glass_pane",
+                "hard_glass_pane",
+                "glass_pane",
+                0,
+            ),
+            (
+                "minecraft:hard_white_stained_glass_pane",
+                "hard_white_stained_glass_pane",
+                "white_stained_glass_pane",
+                0,
+            ),
+        ] {
+            let candidates = candidate_blocks(name, short, 0);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(key, variant)| key == expected_key && *variant == expected_variant),
+                "{name} candidates {candidates:?} missing {expected_key}:{expected_variant}"
+            );
+        }
+    }
+
+    #[test]
     fn fixture_blocks_map_to_legacy_texture_aliases() {
         for (name, short, expected_key, expected_variant) in [
             ("minecraft:oak_button", "oak_button", "wooden_button", 0),
@@ -2049,6 +2143,55 @@ mod tests {
         assert!(
             unresolved.is_empty(),
             "unresolved fixture tiles: {unresolved:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Bedrock game data (set BOL_GAME_DATA_DIR or install game files)"]
+    fn local_game_data_resolves_connected_fence_and_pane_tiles() {
+        let dir = bol_assets::discover_game_data_dir().expect("local Bedrock game data directory");
+        let assets = GameTerrainAssets::load(&dir).expect("load local Bedrock game data");
+        let missing = assets.atlas.missing_tile_index();
+        let mut blocks = std::collections::BTreeSet::new();
+        let mut unresolved = Vec::new();
+        for entry in vanilla_palette().entries() {
+            let short = entry.name;
+            let is_connected = short == "fence"
+                || short.ends_with("_fence")
+                || short == "iron_bars"
+                || short.ends_with("_pane");
+            if !is_connected {
+                continue;
+            }
+            blocks.insert(short);
+            let full_name = format!("minecraft:{short}");
+            let states = parse_state_text(entry.states);
+            let (info, from_game_data) = resolve_block_info(&full_name, &states, Some(&assets));
+            let expected_shape = if short == "iron_bars" || short.ends_with("_pane") {
+                BlockShape::Pane
+            } else {
+                BlockShape::Fence
+            };
+            let has_missing = info.face_texture_layers.contains(&missing);
+            if !from_game_data || has_missing || info.shape != expected_shape {
+                unresolved.push((
+                    full_name,
+                    entry.states,
+                    from_game_data,
+                    has_missing,
+                    info.face_texture_layers,
+                    info.shape,
+                ));
+            }
+        }
+        println!(
+            "connected fences/panes local tiles: blocks={} unresolved={unresolved:?}",
+            blocks.len()
+        );
+        assert_eq!(blocks.len(), 48);
+        assert!(
+            unresolved.is_empty(),
+            "unresolved connected fence/pane tiles: {unresolved:?}"
         );
     }
 
