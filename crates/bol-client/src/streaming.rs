@@ -138,6 +138,13 @@ impl ChunkStreamer {
         &self.scene
     }
 
+    /// Forces the next [`Self::update`] call to rebuild the current window even
+    /// when the camera center is unchanged (for example after the active
+    /// terrain atlas changed and meshes must be regenerated with new tiles).
+    pub fn invalidate(&mut self) {
+        self.center = None;
+    }
+
     /// Recomputes the streamed window around `position`.
     ///
     /// Returns `None` without calling `load` when `position` lies in the same
@@ -441,6 +448,26 @@ mod tests {
             6,
             "window-edge block must emit its west face when no loaded west neighbor exists"
         );
+    }
+
+    #[test]
+    fn invalidate_forces_rebuild_at_the_same_center() {
+        let mut streamer = ChunkStreamer::new(0);
+        let position = Vec3::new(8.0, 0.0, 8.0);
+        let first = demo_window(&mut streamer, position, |_| Some(build_demo_storage()));
+        assert_eq!(first.generation, 1);
+        assert!(
+            streamer
+                .update(position, |_| Some(build_demo_storage()))
+                .is_none()
+        );
+
+        streamer.invalidate();
+        let rebuilt = demo_window(&mut streamer, position, |_| Some(build_demo_storage()));
+        assert_eq!(rebuilt.center, ChunkPos { x: 0, z: 0 });
+        assert_eq!(rebuilt.generation, 2);
+        assert_eq!(rebuilt.loaded, 1);
+        assert_eq!(rebuilt.mesh_bucket_count, 3);
     }
 
     #[test]

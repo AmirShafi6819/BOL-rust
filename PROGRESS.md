@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-31 — M2-004: layer CLI/server packs into the dynamic game-data atlas
+
+- **Assets:** `GameTerrainAssets::with_higher_priority_layers` rebuilds merged terrain/blocks metadata and the dynamic 64-column atlas with extra pack layers above the vanilla stack (first extra highest priority), replaces prior extras idempotently, enforces the 64-layer cap, and supports metadata/alias/block/PNG-only overrides; pixel-level synthetic test verifies stone/dirt/extra-block overrides and vanilla restoration.
+- **Client:** CLI `--pack-dir`/`--pack-file` layers layer into the dynamic atlas at startup (legacy pack atlas only when no dynamic game data is loaded); `apply_downloaded_packs` layers CLI + unencrypted resource server packs into the active dynamic atlas, uploads the rebuilt atlas, refreshes `BlockVisuals` from the stored `StartGame`, and resets the server scene job/center/dirty or invalidates the demo streamer (`ChunkStreamer::invalidate`); complete per-session server layers are retained across download batches; disconnect/new-connection/error-retry boundaries clear session state and server pack layers before restoring the vanilla+CLI base atlas (or CLI legacy/fallback atlas); legacy fallback path preserved.
+- **Tests:** `bol-assets` 43 lib (+1 ignored local); `bol-client` 61 lib + 6 `run_smoke` + 4 `server_smoke` (new real-window smokes `client_game_data_layers_cli_pack_into_dynamic_atlas` and `client_layers_server_pack_into_dynamic_game_data_atlas`; existing fallback pack-cache smoke isolated from host game data). Full 11-stage `tools/verify.sh` pass on branch in 90s, 455 tests (`/tmp/verify-m2-004-round1.log`).
+- **Docs/evidence:** `EV-063`, task `M2-004` (`READY_FOR_REVIEW`), parity `SYS-08`/`SYS-09`, HANDOVER/roadmap/PROGRESS.
+- **Next:** merge M2-004 after CI/review, then non-cube block models/states, biome tint/lighting/fluids/sky, optional dense-scene upload pacing (`RSK-010`).
+
+
 ## 2026-12-31 — M2-002/M2-003 merged + integration docs sync
 
 - **Merged:** PR #70 (`feat/m2-002-vanilla-assets`) merged as `97446cf` (runtime vanilla game-data discovery/layered `PackStack`/dynamic terrain atlas); PR #71 (`feat/m2-003-server-chunk-rendering`) merged as `2753f36` after four review rounds (Round 4 remaining medium/investigate dense-scene upload-spike risk marked irrelevant with no verified high defect or measured regression; recorded as `RSK-010` follow-up). CI green on both.

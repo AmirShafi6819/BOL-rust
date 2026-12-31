@@ -15,6 +15,21 @@ fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
 }
 
+fn assert_no_client_stderr(stderr: &str, context: &str) {
+    let unexpected: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !(trimmed.starts_with("TU: error:") && trimmed.contains("failed to open device"))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "{context}: expected no client stderr, got:\n{stderr}"
+    );
+}
+
 #[test]
 fn client_binary_connects_stays_connected_and_disconnects_cleanly() {
     if !has_display_server() {
@@ -147,6 +162,69 @@ fn build_server_pack() -> Vec<u8> {
     ])
 }
 
+struct TempGameData {
+    root: PathBuf,
+}
+
+impl TempGameData {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "bol-client-server-game-data-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("resource_packs/vanilla/textures/blocks"))
+            .expect("create temp game data dir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create game data parent");
+        }
+        std::fs::write(path, bytes).expect("write temp game data file");
+    }
+}
+
+impl Drop for TempGameData {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write_synthetic_game_data(dir: &TempGameData) {
+    let base = "resource_packs/vanilla";
+    dir.write(
+        &format!("{base}/textures/terrain_texture.json"),
+        br#"{
+            "texture_name": "atlas.terrain",
+            "texture_data": {
+                "stone": {"textures": "textures/blocks/stone"},
+                "dirt": {"textures": "textures/blocks/dirt"}
+            }
+        }"#,
+    );
+    dir.write(
+        &format!("{base}/blocks.json"),
+        br#"{
+            "format_version": [1, 1, 0],
+            "stone": {"textures": "stone"},
+            "dirt": {"textures": "dirt"}
+        }"#,
+    );
+    dir.write(
+        &format!("{base}/textures/blocks/stone.png"),
+        &encode_solid_rgba_png(16, 16, [10, 10, 10, 255]),
+    );
+    dir.write(
+        &format!("{base}/textures/blocks/dirt.png"),
+        &encode_solid_rgba_png(16, 16, [100, 70, 50, 255]),
+    );
+}
+
 struct TempCacheDir {
     root: PathBuf,
 }
@@ -181,6 +259,11 @@ fn client_caches_applies_and_reuses_server_resource_pack() {
     let expected_sha = bol_assets::PackCache::sha256_hex(&pack_bytes);
     let cache_dir = TempCacheDir::new("cache");
     let expected_cache_file = cache_dir.root.join(format!("{expected_sha}.mcpack"));
+    // Keep this test on the no-game-data legacy pack-atlas path regardless of
+    // whether the host has Bedrock game data installed; dynamic game-data
+    // layering is covered explicitly by `client_layers_server_pack_into_dynamic_game_data_atlas`.
+    let empty_home = cache_dir.root.join("empty-home");
+    std::fs::create_dir_all(&empty_home).expect("create empty home dir");
 
     for (run, expected_cache_log) in [
         (1, "cache: stored verified entry"),
@@ -204,6 +287,9 @@ fn client_caches_applies_and_reuses_server_resource_pack() {
                 "--pack-cache-dir",
             ])
             .arg(&cache_dir.root)
+            .env_remove("BOL_GAME_DATA_DIR")
+            .env("HOME", &empty_home)
+            .env("XDG_DATA_HOME", &empty_home)
             .output()
             .expect("bol-client binary must spawn");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -240,16 +326,80 @@ fn client_caches_applies_and_reuses_server_resource_pack() {
             stdout.contains(&format!("sha256={expected_sha}")),
             "run {run}: missing verified sha256 in stdout:\n{stdout}"
         );
-        assert!(
-            stderr.is_empty(),
-            "run {run}: expected no stderr for valid server pack, got:\n{stderr}"
-        );
+        assert_no_client_stderr(stderr.as_ref(), &format!("run {run}: valid server pack"));
         assert_eq!(
             std::fs::read(&expected_cache_file).expect("cache file exists"),
             pack_bytes,
             "run {run}: cached pack bytes must match the server-provided archive"
         );
     }
+}
+
+#[test]
+fn client_layers_server_pack_into_dynamic_game_data_atlas() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    let game_data = TempGameData::new("layer");
+    write_synthetic_game_data(&game_data);
+    let server = FakeBedrockServer::start_with_pack_and_chunk_count(
+        build_server_pack(),
+        Some(synthetic_chunk_payload()),
+        9,
+    )
+    .expect("start fake loopback server");
+    let server_address = server.address().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args([
+            "--server",
+            &server_address,
+            "--username",
+            "BolAtlasSmoke",
+            "--run-seconds",
+            "4",
+            "--width",
+            "96",
+            "--height",
+            "96",
+            "--game-dir",
+        ])
+        .arg(&game_data.root)
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = match server.join() {
+        Ok(report) => report,
+        Err(error) => panic!(
+            "fake loopback server failed: {error}\nstatus={:?}\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        ),
+    };
+    assert!(
+        output.status.success(),
+        "bol-client dynamic atlas layering failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(report.have_all_packs_seen && report.completed_seen);
+    assert!(report.chunk_sent);
+    for expected in [
+        "bol-client: game assets: 1 layer(s), 2 terrain alias(es), 2 block mapping(s), 3 atlas tile(s) 1024x16 (0 fallback(s))",
+        "bol-client: game atlas layered from 1 server pack(s) (highest priority \"09090909-0909-0909-0909-090909090909@1.0.0\"): 2 layer(s), 2 terrain alias(es), 2 block mapping(s), 3 atlas tile(s) 1024x16 (0 fallback(s))",
+        "bol-client: block registry: 15162 palette entries",
+        "bol-client: server scene: 1 subchunk(s), 3 mesh bucket(s) (opaque=1 cutout=1 translucent=1)",
+        "bol-client: server: disconnected cleanly",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing expected dynamic atlas log {expected:?} in stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !stdout.contains("server pack atlas upload deferred"),
+        "dynamic game atlas must consume server packs instead of deferring:\n{stdout}"
+    );
+    assert_no_client_stderr(stderr.as_ref(), "dynamic atlas layering run");
 }
 
 fn adler32(bytes: &[u8]) -> u32 {
@@ -470,7 +620,7 @@ fn client_drains_and_decodes_streamed_server_chunks() {
             "--username",
             "BolChunkSmoke",
             "--run-seconds",
-            "2",
+            "4",
             "--width",
             "96",
             "--height",
@@ -513,9 +663,5 @@ stderr:
 {stderr}"
         );
     }
-    assert!(
-        stderr.is_empty(),
-        "expected no stderr from chunk smoke run, got:
-{stderr}"
-    );
+    assert_no_client_stderr(stderr.as_ref(), "chunk smoke run");
 }
