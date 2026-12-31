@@ -689,7 +689,7 @@ impl ClientApp {
                 match self.received_chunks.apply_update_block(&packet) {
                     Ok(true) => {
                         self.server_scene_dirty = true;
-                        let actionbar = if packet.layer == 0 {
+                        if packet.layer == 0 {
                             let is_air = self.block_visuals.as_ref().is_some_and(|visuals| {
                                 ServerWorldView::new(&self.received_chunks, visuals).is_air(
                                     packet.position.x,
@@ -697,7 +697,7 @@ impl ClientApp {
                                     packet.position.z,
                                 )
                             });
-                            match self.gameplay.block_break.reconcile(
+                            let actionbar = match self.gameplay.block_break.reconcile(
                                 packet.position,
                                 packet.new_block_runtime_id,
                                 is_air,
@@ -708,21 +708,10 @@ impl ClientApp {
                                     packet.position.x, packet.position.y, packet.position.z
                                 ),
                                 BlockBreakReconciliation::Unchanged
-                                | BlockBreakReconciliation::Unrelated => format!(
-                                    "Block updated at {}, {}, {}",
-                                    packet.position.x, packet.position.y, packet.position.z
-                                ),
-                            }
-                        } else {
-                            format!(
-                                "Block layer {} updated at {}, {}, {}",
-                                packet.layer,
-                                packet.position.x,
-                                packet.position.y,
-                                packet.position.z
-                            )
-                        };
-                        self.gameplay.title.actionbar = Some(actionbar);
+                                | BlockBreakReconciliation::Unrelated => return,
+                            };
+                            self.gameplay.title.actionbar = Some(actionbar);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => eprintln!("bol-client: update block rejected: {error}"),
