@@ -379,3 +379,22 @@ fn sound_rejects_nonfinite_playback_values() {
     sound.volume = f32::NAN;
     assert!(sound.encode().is_err());
 }
+
+#[test]
+fn particles_reject_nonfinite_coordinates_in_each_dimension() {
+    for dimension in 0..=2 {
+        let mut event = SpawnParticleEffect {
+            dimension,
+            entity_unique_id: -1,
+            position: [0.; 3],
+            particle_name: "example".into(),
+            molang_variables_json: None,
+        };
+        assert_eq!(
+            SpawnParticleEffect::decode(&event.encode().unwrap()).unwrap(),
+            event
+        );
+        event.position[usize::from(dimension)] = f32::NEG_INFINITY;
+        assert!(event.encode().is_err());
+    }
+}

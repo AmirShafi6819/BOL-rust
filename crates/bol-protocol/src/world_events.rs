@@ -364,6 +364,11 @@ pub struct SpawnParticleEffect {
 impl SpawnParticleEffect {
     /// Encodes this packet.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if !self.position.iter().all(|v| v.is_finite()) {
+            return Err(ProtocolError::InvalidPacketPayload(
+                "non-finite particle coordinates",
+            ));
+        }
         if self.particle_name.len() > MAX_IDENTIFIER_BYTES {
             return Err(ProtocolError::InvalidPacketPayload(
                 "SpawnParticleEffect particle_name too long",
