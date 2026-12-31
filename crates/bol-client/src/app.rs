@@ -45,7 +45,7 @@ use crate::camera_controller::CameraController;
 use crate::demo_scene;
 use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
 use crate::server_scene::ServerChunkStore;
-use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS};
+use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS, StreamUpdate};
 
 /// Default inner window width in logical pixels.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 960;
@@ -490,6 +490,7 @@ struct ClientApp {
     game_assets: Option<bol_assets::GameTerrainAssets>,
     block_visuals: Option<BlockVisuals>,
     server_scene_dirty: bool,
+    server_scene_center: Option<[i32; 3]>,
     pending_spawn_view: Option<([f32; 3], f32, f32)>,
 }
 
@@ -522,6 +523,7 @@ impl ClientApp {
             game_assets: None,
             block_visuals: None,
             server_scene_dirty: false,
+            server_scene_center: None,
             pending_spawn_view: None,
         }
     }
@@ -538,6 +540,12 @@ impl ClientApp {
         };
         if self.server_worker.is_some() {
             return;
+        }
+        if self.block_visuals.is_some()
+            || !self.received_chunks.is_empty()
+            || self.server_scene_center.is_some()
+        {
+            self.reset_server_session("new connection");
         }
         let proxy = self.wake_proxy.clone();
         let wake = Box::new(move || {
@@ -580,14 +588,46 @@ impl ClientApp {
             {
                 self.apply_start_game(start_game);
             }
+            if let ServerMessage::Event {
+                event: ConnectionEvent::Disconnected { .. },
+                ..
+            } = message
+            {
+                self.reset_server_session("disconnected");
+            }
+        }
+    }
+
+    /// Clears per-session chunk/scene state so a disconnect, reconnect, or new
+    /// `StartGame` never renders columns uploaded for the previous session.
+    fn reset_server_session(&mut self, reason: &str) {
+        let had_session = self.block_visuals.is_some()
+            || !self.received_chunks.is_empty()
+            || self.server_scene_center.is_some();
+        self.received_chunks.clear();
+        self.block_visuals = None;
+        self.server_scene_center = None;
+        self.pending_spawn_view = None;
+        self.server_scene_dirty = false;
+        self.mesh_count = 0;
+        self.subchunk_count = 0;
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(error) = renderer.upload_subchunk_meshes_placed(&[])
+        {
+            self.fail(ClientError::Renderer(error));
+        }
+        if had_session {
+            println!("bol-client: server session reset ({reason})");
         }
     }
 
     fn apply_start_game(&mut self, start_game: &StartGame) {
+        self.reset_server_session("StartGame");
         let visuals = BlockVisuals::from_start_game(start_game, self.game_assets.as_ref());
         println!("bol-client: block registry: {}", visuals.summary());
         self.block_visuals = Some(visuals);
-        self.server_scene_dirty = !self.received_chunks.is_empty();
+        self.server_scene_dirty = false;
+        self.server_scene_center = None;
         self.pending_spawn_view =
             Some((start_game.player_position, start_game.yaw, start_game.pitch));
     }
@@ -864,20 +904,30 @@ impl ClientApp {
         };
         let mut camera = *renderer.camera();
         if let Some((position, yaw, pitch)) = self.pending_spawn_view.take() {
-            camera.position = Vec3::new(position[0], position[1] + 1.62, position[2]);
-            camera.yaw = yaw + std::f32::consts::PI;
-            camera.pitch = -pitch;
+            let (position, yaw, pitch) = camera_pose_from_spawn(position, yaw, pitch);
+            camera.position = position;
+            camera.yaw = yaw;
+            camera.pitch = pitch;
         }
         self.controller.apply_movement(&mut camera, dt);
         renderer.update_camera(&camera);
 
         if self.config.server_address.is_some() {
-            if self.server_scene_dirty
+            let camera_section = [
+                (camera.position.x / 16.0).floor() as i32,
+                (camera.position.y / 16.0).floor() as i32,
+                (camera.position.z / 16.0).floor() as i32,
+            ];
+            let scene_center_changed = self.server_scene_center != Some(camera_section);
+            if (self.server_scene_dirty || scene_center_changed)
                 && let Some(visuals) = &self.block_visuals
             {
-                let scene = self.received_chunks.mesh_scene(visuals);
-                let subchunk_count = scene.len();
-                let mesh_count = match renderer.upload_subchunk_meshes_placed(&scene) {
+                let scene = self.received_chunks.mesh_scene(
+                    visuals,
+                    [camera.position.x, camera.position.y, camera.position.z],
+                );
+                let subchunk_count = scene.entries.len();
+                let mesh_count = match renderer.upload_subchunk_meshes_placed(&scene.entries) {
                     Ok(count) => count,
                     Err(error) => {
                         self.fatal_error = Some(ClientError::Renderer(error));
@@ -886,20 +936,28 @@ impl ClientApp {
                     }
                 };
                 println!(
-                    "bol-client: server scene: {} subchunk(s), {} mesh bucket(s) (opaque={} cutout={} translucent={})",
+                    "bol-client: server scene: {} subchunk(s), {} mesh bucket(s) (opaque={} cutout={} translucent={}) [{} mesh bytes, {} candidate(s) in window{}]",
                     subchunk_count,
                     mesh_count,
                     renderer.mesh_count_for_pass(MaterialPass::Opaque),
                     renderer.mesh_count_for_pass(MaterialPass::Cutout),
                     renderer.mesh_count_for_pass(MaterialPass::Translucent),
+                    scene.mesh_bytes,
+                    scene.candidate_subchunks,
+                    if scene.truncated {
+                        ", budget truncated"
+                    } else {
+                        ""
+                    },
                 );
                 self.mesh_count = mesh_count;
                 self.subchunk_count = subchunk_count;
                 self.server_scene_dirty = false;
+                self.server_scene_center = Some(camera_section);
             }
         } else if let Some(streamer) = self.streamer.as_mut()
             && let Some(update) =
-                streamer.update(camera.position, |_| Some(demo_scene::build_demo_storage()))
+                update_demo_streamer(streamer, camera.position, self.game_assets.as_ref())
         {
             let scene = streamer.scene();
             let subchunk_count = scene.len();
@@ -1176,9 +1234,9 @@ impl ApplicationHandler for ClientApp {
         }
 
         let mut streamer = ChunkStreamer::new(DEFAULT_STREAM_RADIUS);
-        let initial_stream = streamer
-            .update(camera.position, |_| Some(demo_scene::build_demo_storage()))
-            .expect("first stream update always establishes the center chunk");
+        let initial_stream =
+            update_demo_streamer(&mut streamer, camera.position, self.game_assets.as_ref())
+                .expect("first stream update always establishes the center chunk");
         let scene = streamer.scene();
         let subchunk_count = scene.len();
         debug_assert_eq!(initial_stream.loaded, subchunk_count);
@@ -1266,6 +1324,36 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Converts a `StartGame` spawn pose (Bedrock degrees for yaw/pitch) to camera
+/// eye position and radians.
+fn camera_pose_from_spawn(
+    position: [f32; 3],
+    yaw_degrees: f32,
+    pitch_degrees: f32,
+) -> (Vec3, f32, f32) {
+    (
+        Vec3::new(position[0], position[1] + 1.62, position[2]),
+        yaw_degrees.to_radians() + std::f32::consts::PI,
+        -pitch_degrees.to_radians(),
+    )
+}
+
+/// Updates the demo streamer, resolving demo blocks against the active atlas.
+fn update_demo_streamer(
+    streamer: &mut ChunkStreamer,
+    position: Vec3,
+    assets: Option<&bol_assets::GameTerrainAssets>,
+) -> Option<StreamUpdate> {
+    match assets {
+        Some(assets) => streamer.update_with_resolver(
+            position,
+            |_| Some(demo_scene::build_demo_storage()),
+            |entry| demo_scene::resolve_block_with_assets(entry, Some(assets)),
+        ),
+        None => streamer.update(position, |_| Some(demo_scene::build_demo_storage())),
+    }
+}
+
 /// Returns a human-readable skip reason when a downloaded server pack cannot
 /// participate in the terrain `PackStack`/atlas.
 fn server_pack_skip_reason(pack: &DownloadedResourcePack) -> Option<String> {
@@ -1301,6 +1389,17 @@ fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_view_converts_bedrock_degrees_to_radians() {
+        let (position, yaw, pitch) = camera_pose_from_spawn([1.0, 64.0, -2.0], 90.0, -30.0);
+        assert_eq!(position, Vec3::new(1.0, 65.62, -2.0));
+        assert!((yaw - (std::f32::consts::FRAC_PI_2 + std::f32::consts::PI)).abs() < 1e-6);
+        assert!((pitch - 30.0_f32.to_radians()).abs() < 1e-6);
+        let (_, yaw, pitch) = camera_pose_from_spawn([0.0; 3], 0.0, 0.0);
+        assert!((yaw - std::f32::consts::PI).abs() < 1e-6);
+        assert_eq!(pitch, 0.0);
+    }
 
     #[test]
     fn parse_args_defaults_to_unbounded_run() {

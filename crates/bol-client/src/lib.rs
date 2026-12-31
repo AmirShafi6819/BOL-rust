@@ -29,3 +29,4 @@ pub mod demo_scene;
 pub mod server_connection;
 mod server_scene;
 pub mod streaming;
+mod vanilla_palette;

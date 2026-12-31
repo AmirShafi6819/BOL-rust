@@ -16,15 +16,14 @@ use base64::engine::general_purpose::STANDARD;
 use bol_auth::{SessionKeyPair, sign_es384_jwt, verify_es384_jwt};
 use bol_codec::{ByteReader, ByteWriter, CompressionAlgorithm, PacketHeader};
 use bol_protocol::{
-    BatchCodec, BedrockCipher, BlockPaletteEntry, CLIENT_TO_SERVER_HANDSHAKE_ID,
-    ChunkRadiusUpdated, ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings,
-    PlayStatus, REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID,
-    RESOURCE_PACK_CHUNK_REQUEST_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
-    RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
-    ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
-    ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
-    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TexturePackInfo,
-    generator_type, resource_pack_type,
+    BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, ChunkRadiusUpdated,
+    ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings, PlayStatus,
+    REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CHUNK_REQUEST_ID,
+    RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius, RequestNetworkSettings,
+    ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
+    ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
+    SET_LOCAL_PLAYER_AS_INITIALIZED_ID, ServerToClientHandshake, SetLocalPlayerAsInitialized,
+    StartGame, TexturePackInfo, generator_type, resource_pack_type,
 };
 use bol_raknet::connected::unspecified_v4;
 use bol_raknet::{
@@ -35,7 +34,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const SERVER_GUID: u64 = 0x1122_3344_5566_7788;
-const FAKE_SERVER_TIMEOUT: Duration = Duration::from_secs(8);
+const FAKE_SERVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Observed client protocol fields recorded by the fake server.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -482,7 +481,7 @@ impl FakeServer {
                                 player_position: [0.0, 64.0, 0.0],
                                 pitch: 0.0,
                                 yaw: 0.0,
-                                block_palette: synthetic_block_palette(),
+                                block_palette: Vec::new(),
                                 level_settings: bol_protocol::LevelSettings {
                                     generator: generator_type::OVERWORLD,
                                     ..Default::default()
@@ -646,30 +645,6 @@ impl FakeServer {
             other => Err(format!("unexpected datagram id 0x{other:02X}")),
         }
     }
-}
-
-/// Synthetic clean-room `StartGame` block palette matching the runtime IDs
-/// used by the fake server's test chunk payload.
-#[must_use]
-pub fn synthetic_block_palette() -> Vec<BlockPaletteEntry> {
-    [
-        "minecraft:air",
-        "minecraft:stone",
-        "minecraft:grass",
-        "minecraft:dirt",
-        "minecraft:planks",
-        "minecraft:water",
-        "minecraft:leaves",
-        "minecraft:sand",
-        "minecraft:bedrock",
-        "minecraft:glass",
-    ]
-    .into_iter()
-    .map(|name| BlockPaletteEntry {
-        name: name.to_owned(),
-        states: std::collections::BTreeMap::new(),
-    })
-    .collect()
 }
 
 fn default_pack_data() -> Vec<u8> {

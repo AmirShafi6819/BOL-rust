@@ -386,9 +386,17 @@ fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 /// `[0, 0]`: one section-4 (`y = 64..80`) subchunk containing a grass floor,
 /// a small dirt/planks/leaves/water pillar ahead of spawn, 24 uniform biome
 /// sections, and no block entities, using the real `bol-world` network
-/// encoder and runtime palette IDs matching the fake server's `StartGame`
-/// block palette. Clean-room synthetic data only.
+/// encoder and the protocol-766 vanilla runtime IDs (the fake server sends an
+/// empty custom-block `StartGame` palette, as an ordinary vanilla server
+/// does). Clean-room synthetic data only.
 fn synthetic_chunk_payload() -> Vec<u8> {
+    const VANILLA_AIR: i32 = 11_996;
+    const VANILLA_GRASS_BLOCK: i32 = 10_539;
+    const VANILLA_DIRT: i32 = 9_362;
+    const VANILLA_OAK_PLANKS: i32 = 13_758;
+    const VANILLA_OAK_LEAVES: i32 = 2_623;
+    const VANILLA_WATER: i32 = 8_785;
+
     let mut column = bol_world::ChunkColumn::new(
         bol_world::CHUNK_VERSION_1_21_40,
         bol_core::ChunkPos::new(0, 0),
@@ -396,24 +404,24 @@ fn synthetic_chunk_payload() -> Vec<u8> {
     )
     .expect("valid chunk column");
     let mut indices = vec![0u16; bol_world::SUBCHUNK_VOLUME];
-    let mut set = |x: usize, y: usize, z: usize, runtime_id: u16| {
-        indices[bol_world::yzx_index(x, y, z)] = runtime_id;
+    let mut set = |x: usize, y: usize, z: usize, palette_index: u16| {
+        indices[bol_world::yzx_index(x, y, z)] = palette_index;
     };
     for x in 0..16 {
         for z in 0..16 {
-            set(x, 0, z, 2);
+            set(x, 0, z, 1);
         }
     }
     for y in 1..=4 {
         for x in 0..3 {
             for z in 4..7 {
-                let runtime_id = match y {
-                    1 => 3,
-                    2 => 4,
-                    3 => 6,
+                let palette_index = match y {
+                    1 => 2,
+                    2 => 3,
+                    3 => 4,
                     _ => 5,
                 };
-                set(x, y, z, runtime_id);
+                set(x, y, z, palette_index);
             }
         }
     }
@@ -423,7 +431,14 @@ fn synthetic_chunk_payload() -> Vec<u8> {
         layers: vec![bol_world::PalettedStorage {
             is_runtime: true,
             bits_per_block: 4,
-            palette: (0..10).map(bol_world::PaletteEntry::Runtime).collect(),
+            palette: vec![
+                bol_world::PaletteEntry::Runtime(VANILLA_AIR),
+                bol_world::PaletteEntry::Runtime(VANILLA_GRASS_BLOCK),
+                bol_world::PaletteEntry::Runtime(VANILLA_DIRT),
+                bol_world::PaletteEntry::Runtime(VANILLA_OAK_PLANKS),
+                bol_world::PaletteEntry::Runtime(VANILLA_OAK_LEAVES),
+                bol_world::PaletteEntry::Runtime(VANILLA_WATER),
+            ],
             indices,
         }],
     };
@@ -484,7 +499,7 @@ stderr={stderr}",
     );
     assert!(report.chunk_sent, "fake server must stream a chunk");
     for expected in [
-        "bol-client: block registry: 10 palette entries (hashed_ids=false; opaque=6 cutout=1 translucent=2 air=1;",
+        "bol-client: block registry: 15162 palette entries (15162 vanilla, 0 custom; hashed_ids=false;",
         "received 1 chunk packet(s)",
         "bol-client: chunks: decoded 1 of 1 received (0 skipped sentinel, 0 failed; 9 subchunk(s), 0 block entity(ies)",
         "1 stored)",

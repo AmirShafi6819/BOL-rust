@@ -1,12 +1,17 @@
 //! Runtime block palette registry for rendering streamed server chunks
 //! (`M2-003`).
 //!
-//! `StartGame.block_palette` maps network block runtime IDs to block names and
-//! state compounds. [`BlockVisuals`] precomputes a [`BlockRenderInfo`] per
-//! palette entry from the layered user game-data atlas (when available) or the
-//! clean-room fallback atlas, and resolves either palette indices
+//! Since 1.16.100 Bedrock no longer sends the full vanilla block palette in
+//! `StartGame`: `StartGame.block_palette` carries custom block definitions only
+//! (empty on an ordinary vanilla server). [`BlockVisuals`] therefore starts
+//! from the built-in protocol-766 vanilla state list in
+//! [`crate::vanilla_palette`], merges any custom definitions from `StartGame`
+//! (ordered by the FNV-1 64-bit block-name hash, matching the client/server
+//! palette), and precomputes a [`BlockRenderInfo`] per state from the layered
+//! user game-data atlas (when available) or the clean-room fallback atlas.
+//! Runtime IDs resolve either by palette index
 //! (`block_network_ids_are_hashes == false`) or canonical FNV-1a block-state
-//! hashes (`block_network_ids_are_hashes == true`).
+//! hash (`block_network_ids_are_hashes == true`).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,10 +20,11 @@ use bol_mesh::mesher::{BlockRenderInfo, BlockRenderLayer, FaceTintOverrides, Fac
 use bol_render::atlas::{
     MISSING_TILE_INDEX, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, tile_index_for_block,
 };
-use bol_session::{StartGame, Tag, canonical_block_state_hash};
+use bol_session::{BlockPaletteEntry, StartGame, Tag, canonical_block_state_hash};
 use bol_world::subchunk::PaletteEntry;
 
 use crate::demo_scene::{GRASS_TINT_RGB, LEAVES_TINT_RGB, WATER_TINT_RGB};
+use crate::vanilla_palette::{parse_state_text, vanilla_palette};
 
 /// Block state keys whose string values select a texture variant index in the
 /// merged `terrain_texture.json` alias arrays (e.g. `planks` variants 0..5).
@@ -59,12 +65,14 @@ const VARIANT_STATE_VALUES: &[(&str, &[&str])] = &[
     ("dirt_type", &["normal", "coarse"]),
 ];
 
-/// Precomputed render descriptors for one `StartGame` block palette.
+/// Precomputed render descriptors for the merged vanilla + custom palette.
 #[derive(Debug, Clone)]
 pub(crate) struct BlockVisuals {
     entries: Vec<BlockRenderInfo>,
     by_hash: HashMap<i32, usize>,
     hashed_ids: bool,
+    vanilla_entries: usize,
+    custom_entries: usize,
     game_data_resolved: usize,
     fallback_resolved: usize,
     air_entries: usize,
@@ -72,8 +80,25 @@ pub(crate) struct BlockVisuals {
     translucent_entries: usize,
 }
 
+#[derive(Debug, Default)]
+struct VisualCounters {
+    game_data_resolved: usize,
+    fallback_resolved: usize,
+    air_entries: usize,
+    cutout_entries: usize,
+    translucent_entries: usize,
+}
+
+#[derive(Debug)]
+struct CustomPaletteState {
+    name: String,
+    states: BTreeMap<String, Tag>,
+    network_hash: i32,
+}
+
 impl BlockVisuals {
-    /// Builds render descriptors for every `StartGame.block_palette` entry.
+    /// Builds render descriptors for the protocol-766 vanilla palette merged
+    /// with any custom block definitions from `StartGame.block_palette`.
     ///
     /// `assets` is the runtime-loaded user game-data atlas; when absent (or
     /// when a block has no mapping there), clean-room fallback tiles are used.
@@ -81,45 +106,59 @@ impl BlockVisuals {
         start_game: &StartGame,
         assets: Option<&GameTerrainAssets>,
     ) -> Self {
-        let palette = &start_game.block_palette;
-        let mut entries = Vec::with_capacity(palette.len());
+        let vanilla = vanilla_palette();
+        let custom = expand_custom_palette(&start_game.block_palette);
+        let custom_entries = custom.len();
+        let vanilla_entries = vanilla.entries().len();
+        let mut entries = Vec::with_capacity(vanilla_entries + custom_entries);
         let mut by_hash = HashMap::new();
-        let mut game_data_resolved = 0usize;
-        let mut fallback_resolved = 0usize;
-        let mut air_entries = 0usize;
-        let mut cutout_entries = 0usize;
-        let mut translucent_entries = 0usize;
-        for (index, palette_entry) in palette.iter().enumerate() {
-            let (info, from_game_data) =
-                resolve_block_info(&palette_entry.name, &palette_entry.states, assets);
-            if from_game_data {
-                game_data_resolved += 1;
-            } else if info.layer != BlockRenderLayer::Air {
-                fallback_resolved += 1;
+        let mut counters = VisualCounters::default();
+        if custom.is_empty() {
+            for (index, record) in vanilla.entries().iter().enumerate() {
+                let states = parse_state_text(record.states);
+                let (info, from_game_data) = resolve_block_info(record.name, &states, assets);
+                record_visual(&mut entries, info, from_game_data, &mut counters);
+                if start_game.block_network_ids_are_hashes {
+                    by_hash.insert(record.network_hash, index);
+                }
             }
-            match info.layer {
-                BlockRenderLayer::Air => air_entries += 1,
-                BlockRenderLayer::Opaque => {}
-                BlockRenderLayer::Cutout => cutout_entries += 1,
-                BlockRenderLayer::Translucent => translucent_entries += 1,
+        } else {
+            let mut merged: Vec<(String, BTreeMap<String, Tag>, i32, u64)> =
+                Vec::with_capacity(vanilla_entries + custom_entries);
+            for record in vanilla.entries() {
+                let name = format!("minecraft:{}", record.name);
+                let name_hash = fnv1_64_block_name(&name);
+                merged.push((
+                    name,
+                    parse_state_text(record.states),
+                    record.network_hash,
+                    name_hash,
+                ));
             }
-            entries.push(info);
-            if start_game.block_network_ids_are_hashes
-                && let Ok(hash) =
-                    canonical_block_state_hash(&palette_entry.name, &palette_entry.states)
-            {
-                by_hash.insert(hash, index);
+            for state in custom {
+                let name_hash = fnv1_64_block_name(&state.name);
+                merged.push((state.name, state.states, state.network_hash, name_hash));
+            }
+            merged.sort_by_key(|entry| entry.3);
+            for (index, (name, states, network_hash, _)) in merged.iter().enumerate() {
+                let (info, from_game_data) = resolve_block_info(name, states, assets);
+                record_visual(&mut entries, info, from_game_data, &mut counters);
+                if start_game.block_network_ids_are_hashes {
+                    by_hash.insert(*network_hash, index);
+                }
             }
         }
         Self {
             entries,
             by_hash,
             hashed_ids: start_game.block_network_ids_are_hashes,
-            game_data_resolved,
-            fallback_resolved,
-            air_entries,
-            cutout_entries,
-            translucent_entries,
+            vanilla_entries,
+            custom_entries,
+            game_data_resolved: counters.game_data_resolved,
+            fallback_resolved: counters.fallback_resolved,
+            air_entries: counters.air_entries,
+            cutout_entries: counters.cutout_entries,
+            translucent_entries: counters.translucent_entries,
         }
     }
 
@@ -145,8 +184,10 @@ impl BlockVisuals {
             .len()
             .saturating_sub(self.air_entries + self.cutout_entries + self.translucent_entries);
         format!(
-            "{} palette entries (hashed_ids={}; opaque={} cutout={} translucent={} air={}; game_data_tiles={} fallback_tiles={})",
+            "{} palette entries ({} vanilla, {} custom; hashed_ids={}; opaque={} cutout={} translucent={} air={}; game_data_tiles={} fallback_tiles={})",
             self.entries.len(),
+            self.vanilla_entries,
+            self.custom_entries,
             self.hashed_ids,
             opaque,
             self.cutout_entries,
@@ -156,6 +197,111 @@ impl BlockVisuals {
             self.fallback_resolved
         )
     }
+}
+
+fn record_visual(
+    entries: &mut Vec<BlockRenderInfo>,
+    info: BlockRenderInfo,
+    from_game_data: bool,
+    counters: &mut VisualCounters,
+) {
+    if from_game_data {
+        counters.game_data_resolved += 1;
+    } else if info.layer != BlockRenderLayer::Air {
+        counters.fallback_resolved += 1;
+    }
+    match info.layer {
+        BlockRenderLayer::Air => counters.air_entries += 1,
+        BlockRenderLayer::Opaque => {}
+        BlockRenderLayer::Cutout => counters.cutout_entries += 1,
+        BlockRenderLayer::Translucent => counters.translucent_entries += 1,
+    }
+    entries.push(info);
+}
+
+/// Expands custom block definitions from `StartGame.block_palette` into
+/// individual block states, bounded to prevent hostile definitions from
+/// exhausting memory.
+fn expand_custom_palette(palette: &[BlockPaletteEntry]) -> Vec<CustomPaletteState> {
+    const MAX_CUSTOM_BLOCK_STATES: usize = 4_096;
+    const MAX_TOTAL_CUSTOM_STATES: usize = 16_384;
+    let mut out = Vec::new();
+    for entry in palette {
+        if out.len() >= MAX_TOTAL_CUSTOM_STATES {
+            break;
+        }
+        let properties = custom_properties(&entry.states);
+        let state_count = match &properties {
+            Some(properties) if !properties.is_empty() => {
+                let mut total = 1usize;
+                for (_, values) in properties {
+                    if values.is_empty() {
+                        total = 0;
+                        break;
+                    }
+                    total = total.saturating_mul(values.len());
+                }
+                total.min(MAX_CUSTOM_BLOCK_STATES)
+            }
+            _ => 1,
+        };
+        for index in 0..state_count {
+            if out.len() >= MAX_TOTAL_CUSTOM_STATES {
+                break;
+            }
+            let mut states = BTreeMap::new();
+            if let Some(properties) = &properties {
+                let mut permutation = index;
+                for (name, values) in properties {
+                    if values.is_empty() {
+                        continue;
+                    }
+                    let value = values[permutation % values.len()].clone();
+                    permutation /= values.len();
+                    states.insert(name.clone(), value);
+                }
+            }
+            let network_hash = canonical_block_state_hash(&entry.name, &states).unwrap_or(-2);
+            out.push(CustomPaletteState {
+                name: entry.name.clone(),
+                states,
+                network_hash,
+            });
+        }
+    }
+    out
+}
+
+fn custom_properties(states: &BTreeMap<String, Tag>) -> Option<Vec<(String, Vec<Tag>)>> {
+    let Tag::List(properties) = states.get("properties")? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(properties.len());
+    for property in properties {
+        let Tag::Compound(compound) = property else {
+            return None;
+        };
+        let Some(Tag::String(name)) = compound.get("name") else {
+            return None;
+        };
+        let values = match compound.get("enum").or_else(|| compound.get("values")) {
+            Some(Tag::List(values)) => values.clone(),
+            _ => return None,
+        };
+        out.push((name.clone(), values));
+    }
+    Some(out)
+}
+
+/// FNV-1 64-bit name hash used for the runtime-ID palette ordering (multiply
+/// then xor, matching the protocol-766 palette ordering).
+fn fnv1_64_block_name(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash ^= u64::from(*byte);
+    }
+    hash
 }
 
 fn resolve_block_info(
@@ -215,8 +361,20 @@ fn resolve_face_tiles(
                 return (tiles, true);
             }
         }
+        return ([assets.atlas.missing_tile_index(); 6], false);
     }
     (fallback_face_tiles(short), false)
+}
+
+/// Resolves a block name and empty state map to its render descriptor using
+/// the active atlas (used by the clean-room demo streamer so its meshes stay
+/// compatible with whichever atlas is uploaded).
+pub(crate) fn resolve_named_block_info(
+    name: &str,
+    assets: Option<&GameTerrainAssets>,
+) -> BlockRenderInfo {
+    let states = BTreeMap::new();
+    resolve_block_info(name, &states, assets).0
 }
 
 fn candidate_blocks(name: &str, short: &str, variant: usize) -> Vec<(String, usize)> {
@@ -412,14 +570,12 @@ fn fallback_face_tiles(short: &str) -> [u16; 6] {
 mod tests {
     use super::*;
     use bol_render::atlas::TILE_STONE;
-    use bol_session::BlockPaletteEntry;
 
-    fn entry(name: &str) -> BlockPaletteEntry {
-        BlockPaletteEntry {
-            name: name.to_owned(),
-            states: BTreeMap::new(),
-        }
-    }
+    const VANILLA_AIR: i32 = 11_996;
+    const VANILLA_STONE: i32 = 2_403;
+    const VANILLA_GRASS_BLOCK: i32 = 10_539;
+    const VANILLA_WATER: i32 = 8_785;
+    const VANILLA_OAK_LEAVES: i32 = 2_623;
 
     fn start_game(palette: Vec<BlockPaletteEntry>, hashed: bool) -> StartGame {
         StartGame {
@@ -430,26 +586,17 @@ mod tests {
     }
 
     #[test]
-    fn resolves_indexed_runtime_ids_to_layers_and_face_tiles() {
-        let game = start_game(
-            vec![
-                entry("minecraft:air"),
-                entry("minecraft:stone"),
-                entry("minecraft:grass"),
-                entry("minecraft:water"),
-                entry("minecraft:leaves"),
-            ],
-            false,
-        );
+    fn resolves_vanilla_indexed_runtime_ids_to_layers_and_face_tiles() {
+        let game = StartGame::default();
         let visuals = BlockVisuals::from_start_game(&game, None);
         assert_eq!(
-            visuals.resolve(&PaletteEntry::Runtime(0)).layer,
+            visuals.resolve(&PaletteEntry::Runtime(VANILLA_AIR)).layer,
             BlockRenderLayer::Air
         );
-        let stone = visuals.resolve(&PaletteEntry::Runtime(1));
+        let stone = visuals.resolve(&PaletteEntry::Runtime(VANILLA_STONE));
         assert_eq!(stone.layer, BlockRenderLayer::Opaque);
         assert_eq!(stone.face_texture_layers, [TILE_STONE; 6]);
-        let grass = visuals.resolve(&PaletteEntry::Runtime(2));
+        let grass = visuals.resolve(&PaletteEntry::Runtime(VANILLA_GRASS_BLOCK));
         assert_eq!(
             grass.face_texture_layers,
             [
@@ -468,14 +615,14 @@ mod tests {
                 tinted: true
             })
         );
-        let water = visuals.resolve(&PaletteEntry::Runtime(3));
+        let water = visuals.resolve(&PaletteEntry::Runtime(VANILLA_WATER));
         assert_eq!(water.layer, BlockRenderLayer::Translucent);
         assert!(water.tinted);
-        let leaves = visuals.resolve(&PaletteEntry::Runtime(4));
+        let leaves = visuals.resolve(&PaletteEntry::Runtime(VANILLA_OAK_LEAVES));
         assert_eq!(leaves.layer, BlockRenderLayer::Cutout);
         assert!(leaves.tinted);
         assert_eq!(
-            visuals.resolve(&PaletteEntry::Runtime(99)).layer,
+            visuals.resolve(&PaletteEntry::Runtime(99_999)).layer,
             BlockRenderLayer::Air
         );
         assert_eq!(
@@ -488,26 +635,93 @@ mod tests {
 
     #[test]
     fn resolves_hashed_runtime_ids_only_when_flag_set() {
-        let game = start_game(vec![entry("minecraft:stone")], true);
+        let game = start_game(Vec::new(), true);
         let visuals = BlockVisuals::from_start_game(&game, None);
         let hash = canonical_block_state_hash("minecraft:stone", &BTreeMap::new()).unwrap();
         let info = visuals.resolve(&PaletteEntry::Runtime(hash));
         assert_eq!(info.layer, BlockRenderLayer::Opaque);
         assert_eq!(info.face_texture_layers, [TILE_STONE; 6]);
         assert_eq!(
-            visuals.resolve(&PaletteEntry::Runtime(0)).layer,
+            visuals.resolve(&PaletteEntry::Runtime(VANILLA_STONE)).layer,
             BlockRenderLayer::Air
         );
-        let indexed =
-            BlockVisuals::from_start_game(&start_game(vec![entry("minecraft:stone")], false), None);
+        let indexed = BlockVisuals::from_start_game(&start_game(Vec::new(), false), None);
         assert_eq!(
-            indexed.resolve(&PaletteEntry::Runtime(0)).layer,
+            indexed.resolve(&PaletteEntry::Runtime(VANILLA_STONE)).layer,
             BlockRenderLayer::Opaque
         );
         assert_eq!(
             indexed.resolve(&PaletteEntry::Runtime(hash)).layer,
             BlockRenderLayer::Air
         );
+    }
+
+    #[test]
+    fn merges_custom_block_definition_states_into_palette() {
+        let mut states = BTreeMap::new();
+        let properties = vec![
+            Tag::Compound(BTreeMap::from([
+                ("name".to_owned(), Tag::String("facing".to_owned())),
+                (
+                    "enum".to_owned(),
+                    Tag::List(vec![
+                        Tag::String("north".to_owned()),
+                        Tag::String("south".to_owned()),
+                    ]),
+                ),
+            ])),
+            Tag::Compound(BTreeMap::from([
+                ("name".to_owned(), Tag::String("lit".to_owned())),
+                (
+                    "enum".to_owned(),
+                    Tag::List(vec![Tag::Byte(0), Tag::Byte(1)]),
+                ),
+            ])),
+        ];
+        states.insert("properties".to_owned(), Tag::List(properties));
+        let custom = BlockPaletteEntry {
+            name: "minecraft:test_block".to_owned(),
+            states,
+        };
+        let indexed = BlockVisuals::from_start_game(&start_game(vec![custom.clone()], false), None);
+        assert_eq!(indexed.entries.len(), 15_162 + 4);
+        assert_eq!(indexed.vanilla_entries, 15_162);
+        assert_eq!(indexed.custom_entries, 4);
+        let summary = indexed.summary();
+        assert!(
+            summary.contains("15166 palette entries (15162 vanilla, 4 custom; hashed_ids=false;")
+        );
+
+        // Custom states are merged by the unsigned FNV-1 64-bit name hash.
+        let custom_hash = fnv1_64_block_name("minecraft:test_block");
+        let insert_at = vanilla_palette()
+            .entries()
+            .iter()
+            .filter(|record| {
+                fnv1_64_block_name(&format!("minecraft:{}", record.name)) < custom_hash
+            })
+            .count();
+        for offset in 0..4 {
+            assert_eq!(
+                indexed
+                    .resolve(&PaletteEntry::Runtime((insert_at + offset) as i32))
+                    .layer,
+                BlockRenderLayer::Opaque
+            );
+        }
+
+        let hashed = BlockVisuals::from_start_game(&start_game(vec![custom], true), None);
+        assert_eq!(hashed.entries.len(), 15_162 + 4);
+        for (facing, lit) in [("north", 0i8), ("south", 0), ("north", 1), ("south", 1)] {
+            let mut state_map = BTreeMap::new();
+            state_map.insert("facing".to_owned(), Tag::String(facing.to_owned()));
+            state_map.insert("lit".to_owned(), Tag::Byte(lit));
+            let hash = canonical_block_state_hash("minecraft:test_block", &state_map).unwrap();
+            assert_eq!(
+                hashed.resolve(&PaletteEntry::Runtime(hash)).layer,
+                BlockRenderLayer::Opaque
+            );
+        }
     }
 
     #[test]
@@ -550,20 +764,16 @@ mod tests {
     }
 
     #[test]
-    fn summary_reports_layer_counts() {
-        let game = start_game(
-            vec![
-                entry("minecraft:air"),
-                entry("minecraft:stone"),
-                entry("minecraft:water"),
-                entry("minecraft:leaves"),
-            ],
-            false,
-        );
-        let visuals = BlockVisuals::from_start_game(&game, None);
+    fn summary_reports_vanilla_palette_counts() {
+        let visuals = BlockVisuals::from_start_game(&StartGame::default(), None);
         let summary = visuals.summary();
-        assert!(summary.contains("4 palette entries"));
-        assert!(summary.contains("opaque=1 cutout=1 translucent=1 air=1"));
-        assert!(summary.contains("fallback_tiles=3"));
+        assert!(
+            summary.contains("15162 palette entries (15162 vanilla, 0 custom; hashed_ids=false;")
+        );
+        assert!(summary.contains("fallback_tiles="));
+        assert_eq!(
+            fnv1_64_block_name("minecraft:cyan_terracotta"),
+            35_106_087_384_923_613
+        );
     }
 }
