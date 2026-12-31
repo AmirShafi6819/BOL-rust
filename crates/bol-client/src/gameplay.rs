@@ -291,6 +291,25 @@ pub struct FormQueue {
     forms: Vec<PendingForm>,
 }
 
+fn valid_answer(control: &serde_json::Value, answer: &serde_json::Value) -> bool {
+    match control["type"].as_str() {
+        Some("label" | "header" | "divider") => answer.is_null(),
+        Some("input") => answer.is_string(),
+        Some("toggle") => answer.is_boolean(),
+        Some("dropdown" | "step_slider") => {
+            let key = if control["type"] == "dropdown" {
+                "options"
+            } else {
+                "steps"
+            };
+            matches!((control[key].as_array(),answer.as_u64()),(Some(options),Some(index)) if index<options.len() as u64)
+        }
+        Some("slider") => {
+            matches!((control["min"].as_f64(),control["max"].as_f64(),answer.as_f64()),(Some(min),Some(max),Some(value)) if (min..=max).contains(&value))
+        }
+        _ => false,
+    }
+}
 impl FormQueue {
     /// Classifies and queues a `ModalFormRequest`, replacing any older pending
     /// form with the same ID and evicting the oldest entry past the cap.
@@ -346,6 +365,18 @@ impl FormQueue {
             (FormKind::Custom { element_count }, FormResponse::Custom(values)) => {
                 if values.len() != element_count {
                     return Err("custom form response length mismatch");
+                }
+                let form: serde_json::Value = serde_json::from_str(&self.forms[index].form_data)
+                    .map_err(|_| "invalid custom form")?;
+                let controls = form["content"]
+                    .as_array()
+                    .ok_or("missing custom controls")?;
+                if !controls
+                    .iter()
+                    .zip(&values)
+                    .all(|(control, answer)| valid_answer(control, answer))
+                {
+                    return Err("invalid control value");
                 }
                 let encoded =
                     serde_json::to_string(&values).map_err(|_| "invalid form response")?;
@@ -1137,6 +1168,31 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn custom_controls_validate_types_and_indices() {
+        use serde_json::json;
+        let mut forms = FormQueue::default();
+        forms.apply_request(&ModalFormRequest{form_id:10,form_data:json!({"type":"custom_form","content":[{"type":"toggle"},{"type":"dropdown","options":["A"]},{"type":"slider","min":1,"max":5},{"type":"label"}]}).to_string()});
+        for (a, b, c) in [(json!(1), 0, 1), (json!(true), 1, 2), (json!(true), 0, 6)] {
+            assert!(
+                forms
+                    .respond(
+                        10,
+                        FormResponse::Custom(vec![a, json!(b), json!(c), json!(null)])
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            forms
+                .respond(
+                    10,
+                    FormResponse::Custom(vec![json!(true), json!(0), json!(5), json!(null)])
+                )
+                .is_ok()
+        );
     }
 
     #[test]
