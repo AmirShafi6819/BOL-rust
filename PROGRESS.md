@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-002/M2-003 merged + integration docs sync
+
+- **Merged:** PR #70 (`feat/m2-002-vanilla-assets`) merged as `97446cf` (runtime vanilla game-data discovery/layered `PackStack`/dynamic terrain atlas); PR #71 (`feat/m2-003-server-chunk-rendering`) merged as `2753f36` after four review rounds (Round 4 remaining medium/investigate dense-scene upload-spike risk marked irrelevant with no verified high defect or measured regression; recorded as `RSK-010` follow-up). CI green on both.
+- **Merged-main verification:** full 11-stage `tools/verify.sh` passed on `2753f36` in 128s (451 tests across workspace + `leveldb-storage` feature; log `/tmp/verify-main-m2-003.log`).
+- **Docs sync (`docs/m2-integrated-sync`):** task-registry `M2-002`/`M2-003` -> `INTEGRATED` with merged PR links; HANDOVER rewritten for M2 through `M2-003` (main verified at `2753f36`); README/roadmap/PROGRESS/parity counts updated; `RSK-010` added for dense-scene completion upload pacing; evidence `EV-060`/`EV-061`/`EV-062` remain current.
+- **Next:** M2 server pack layering into the dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky, optional dense-scene upload pacing; `M1-006` official BDS acceptance remains blocked; live Microsoft sign-in remains user-interactive.
+
+
 ## 2026-12-31 — M2-003: StartGame block registry + streamed server chunk rendering
 
 - **Review hardening (PR #71 Round 2/3):** replaced synchronous render-frame scene meshing with resumable `SceneMeshJob` steps in `app.rs` (4 ms / 8 candidates per frame) and the 64 MiB mesh-byte budget; dense synthetic 729-candidate debug benchmark dropped from 5.1 s synchronous to ~11.5 ms max per step while processing the full window. Removed the temporary 256-candidate/64-subchunk caps (they hid terrain), fixed mid-job chunk arrivals being dropped on completion (dirty stays set until a new job starts), and stopped dirty-driven restarts from discarding in-flight job progress (restart only on camera-section change). Added progressive full-window/byte-budget unit test.

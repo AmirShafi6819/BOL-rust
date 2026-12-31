@@ -1,9 +1,9 @@
-# HANDOVER — M1 complete except live BDS (`M1-001`..`M1-005`, `M1-007`, `M1-008` merged; `M1-006` blocked); M2 started (`M2-001` merged)
+# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-003` (`M2-001`..`M2-003` merged)
 
 **Date:** 2026-12-31
-**Main verified at:** `8e55baf` (M2-001 merge; 11-stage `tools/verify.sh` passed on merged `main` in 72s, 433 tests)
+**Main verified at:** `2753f36` (M2-003 merge; 11-stage `tools/verify.sh` passed on merged `main` in 128s, 451 tests)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `docs/m2-001-integrated` (docs sync: M1-008, IMPL-034..036, M2-001 -> `INTEGRATED`; next M2 rendering increment on a feature branch).
+**Active branch:** `docs/m2-integrated-sync` (docs sync: M2-002/M2-003 -> `INTEGRATED`; next M2 rendering increment on a feature branch).
 
 ## 1. What is done and verified
 
@@ -82,14 +82,30 @@
 - **`bol-world`:** network framing verified against pinned PMMP `5.24.0` `ChunkSerializer.php`: concatenated subchunks v8/v9 (`SubChunk::decode_prefix`), per-dimension network biome palette sections (Overworld 24, Nether 8, End 16; `(bpb << 1) + 1` header, packed YZX `u32` LE words, zigzag-varint palette count/IDs), one border-block count byte (must be `0`, else `ChunkError::UnsupportedBorderBlocks`), then Network LE NBT block entities (16 MiB cap); `BiomeSection::decode_network`/`encode_network`, `Data3D::from_network_sections`, `chunk_from_network_payload`, `ChunkColumn::encode_network_payload`, and `ChunkColumn::estimated_bytes`.
 - **`bol-client`:** background worker drains chunks every poll (`ServerMessage::Chunks`); `app.rs` decodes into bounded FIFO `ServerChunkStore` (4096 columns / 128 MiB estimated decoded bytes, oldest-inserted eviction), skips sentinel subchunk counts, and logs received/decoded/failed/subchunk/block-entity/retained-byte totals; real-window `server_smoke` test `client_drains_and_decodes_streamed_server_chunks` streams a synthetic runtime-palette v8 chunk from the fake server.
 - **Docs/evidence:** `EV-059`, `M2-001`, parity `SYS-06`/`SYS-08`, `PROGRESS`.
-- **Limitations / next:** live-BDS wire confirmation and heightmap/sentinel semantics remain pending (`M1-006`); decoded columns are stored but not yet rendered. Next M2 step: render decoded server columns with runtime-loaded vanilla assets from the user's own game files.
+- **Limitations / next:** live-BDS wire confirmation and heightmap/sentinel semantics remain pending (`M1-006`); decoded columns are stored and now rendered by `M2-003`.
+
+### M2-002: Runtime vanilla game-data loading + dynamic terrain atlas (merged, PR #70)
+- **Merge:** `feat/m2-002-vanilla-assets` merged as PR #70 (`97446cf`); CI green; full 11-stage `tools/verify.sh` passed on merged `main`.
+- **`bol-assets::game_data`:** discovers the user's installed Bedrock `data` dir (`BOL_GAME_DATA_DIR`, else XDG/HOME `bedrock-on-linux/games/uwp/<version>/data`, highest semantic version) and builds a lazy priority-ordered `PackStack`: versioned `vanilla_<version>` overlays descending, then base `vanilla` (non-versioned `vanilla_base`/`music`/`trial`/`vr` skipped; 64-layer cap); `MAX_PACK_LAYER_FILES` raised 4096 -> 32768.
+- **Metadata + atlas:** comment-tolerant JSON stripping for `blocks.json`/`terrain_texture.json`, layered merge with namespaced block-key normalization, dynamic 64-column 16x16 terrain atlas (missing tile 0, alias variants, 4,096-tile/128-issue caps, bounded PNG decode + nearest resample), and `GameTerrainAssets::block_face_tiles` per-face resolution.
+- **Local execution:** user's `1.21.51.1` data loaded 42 layers / 1,214 aliases / 1,099 blocks / 1,069 tiles / 1,024x272 RGBA atlas (96 missing-texture fallbacks) in 3.8s; `bol-assets` 42 lib tests; verified with empty HOME/XDG fallback env.
+- **Docs/evidence:** `EV-060`, `M2-002`, parity `SYS-08`/`SYS-09`, `PROGRESS`.
+- **Limitations:** not wired into the client at merge time (wired by `M2-003`); encrypted pack decryption, server pack layering into the dynamic atlas, and models/sounds/UI art remain follow-ups.
+
+### M2-003: StartGame block registry + streamed server-chunk rendering (merged, PR #71)
+- **Merge:** `feat/m2-003-server-chunk-rendering` merged as PR #71 (`2753f36`) after four review rounds (Round 4 remaining medium/investigate dense-scene upload-spike risk marked irrelevant with no verified high defect or measured regression; recorded as `RSK-010` for follow-up); CI green; full 11-stage `tools/verify.sh` passed on merged `main`.
+- **Block registry:** `bol-client::vanilla_palette` embeds the verified 15,162-state protocol-766 palette (`EV-062`, generated from MIT Geyser `block_palette.1_21_50.nbt`, cross-checked against PMMP BedrockData; canonical FNV-1a hashes verified for every state). `BlockVisuals` starts from that palette because `StartGame.block_palette` carries custom-block definitions only (empty on ordinary vanilla servers), merges custom definitions by `properties` expansion and stable unsigned FNV-1 64-bit name-hash ordering (bounds 4,096 states/block, 16,384 custom states), resolves runtime IDs by merged index or canonical hash, maps names/states to `GameTerrainAssets::block_face_tiles` or clean-room fallback tiles, and uses dynamic-atlas tile 0 for unmapped blocks.
+- **Server scene + client:** `ServerChunkStore` FIFO 4096 columns / 128 MiB decoded bytes; resumable `SceneMeshJob` (`start_scene_mesh`/`step_scene_mesh`) advances camera-centered window meshing (±4 chunks horizontally, ±4 sections vertically, max 729 candidates) with bounded per-frame steps (4 ms / 8 candidates, always completing at least one candidate) and a 64 MiB vertex+index byte budget, nearest-first with six-direction neighbor culling; dense synthetic 729-candidate debug benchmark dropped from 5.1 s synchronous to ~11.5 ms max step. `app.rs` handles `--game-dir`/auto-detect, dynamic atlas upload, spawn camera degree-to-radian conversion (eye 1.62), session reset on `StartGame`/disconnect/new connection, dirty/camera-section job scheduling (restart only on camera-section change; dirty cleared only at job start; chunks arriving mid-job trigger a follow-up rebuild), active-atlas demo resolution, and legacy pack-atlas deferral.
+- **Fake server/smoke:** empty `StartGame` custom palette + vanilla runtime IDs (air 11,996, grass_block 10,539, dirt 9,362, oak_planks 13,758, oak_leaves 2,623, water 8,785); real-window chunk smoke asserts the block-registry summary and `server scene: 1 subchunk(s), 3 mesh bucket(s) (opaque=1 cutout=1 translucent=1)`; 20s fake-server join timeout.
+- **Docs/evidence:** `EV-061`, `EV-062`, `M2-003`, parity `SYS-06`/`SYS-07`/`SYS-08`, `PROGRESS`.
+- **Limitations / follow-ups:** live-BDS block palette/chunk rendering pending `M1-006`; server pack layering into the dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky, dense-scene upload pacing, and the deferred low-severity custom-definition truncation cap remain.
 
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
 | M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress (only M1-006 blocked)**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` merged (PR #67, security cookie + negative GUID); `M1-006` blocked on official BDS |
-| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); rendering decoded columns with runtime-loaded game assets is next |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); next: server pack layering into dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
 | M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
@@ -107,10 +123,12 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 - **Visual checks**: real-window rendering tests run on the host's `radeonsi` GL; checks needing human visual judgment or a real Bedrock client remain user-side.
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
 - **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
+- **M2-003 remaining runtime medium risk (`RSK-010`)**: a dense streamed scene can reach 508 subchunks / 64 MiB under the mesh-byte budget, and scene completion uploads all meshes synchronously in one frame; user-visible hitch risk is unmeasured. Follow up with a completion-frame benchmark and per-frame upload bounds/incremental upload pacing if needed.
+- **M2 follow-ups**: server pack layering into the dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky, and the low-severity custom-definition truncation cap; live-BDS block-palette/chunk confirmation remains `M1-006`.
 
 ## 4. Exact next task
 
-1. **M2 step two — render decoded server columns with runtime-loaded vanilla assets**: load the user's own Bedrock `1.21.51` game files at runtime (auto-detect `/home/amirhossein/.local/share/bedrock-on-linux/games/uwp/1.21.51.1/data` or a `--game-dir` flag), layer vanilla resource packs into `bol-assets::PackStack`/terrain atlas, map runtime block palette/state IDs from `StartGame` to block textures/models, mesh streamed `ChunkColumn`s, and render them in place of the demo scene. Never commit Mojang assets.
+1. **M2 next increment — server pack layering + block models/states**: layer CLI/downloaded packs into the active dynamic game-data atlas (resolve precedence, rebuild/upload), then add non-cube block models/states (stairs/slabs/doors/etc.) with per-state render descriptors; follow with biome tint/lighting/fluids/sky and optional dense-scene upload pacing (`RSK-010`).
 2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; capture real `LevelChunk` payloads to confirm network framing/heightmap/sentinel semantics plus pack transfer/`StartGame`/persistence evidence (offline and online mode).
 3. **M1-005 live sign-in / `UNK-013`**: ask the user to complete Microsoft device-code sign-in with their legitimate account when needed; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate the third-party pack-chunk stall/auth1 disconnect without bypassing auth.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
