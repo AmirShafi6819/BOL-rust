@@ -149,7 +149,7 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
         let norm = mag_sq.sqrt().max(1.0);
         let sx = strafe / norm * accel;
         let fz = forward / norm * accel;
-        let rad = input.yaw_deg.to_radians();
+        let rad = state.yaw_deg.to_radians();
         let sin_y = rad.sin();
         let cos_y = rad.cos();
         state.vel.x += sx * cos_y - fz * sin_y;
@@ -193,6 +193,30 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_yaw_preserves_last_direction() {
+        let s = PlayerState {
+            yaw_deg: 90.0,
+            ..Default::default()
+        };
+        let input = StepInput {
+            forward: 1.0,
+            yaw_deg: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(
+            step_player(s, input, &[]),
+            step_player(
+                s,
+                StepInput {
+                    yaw_deg: 90.0,
+                    ..input
+                },
+                &[]
+            )
+        );
+    }
 
     #[test]
     fn standing_player_jumps_and_lands_on_floor() {
