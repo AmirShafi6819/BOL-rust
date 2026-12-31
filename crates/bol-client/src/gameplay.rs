@@ -602,7 +602,7 @@ impl InventoryState {
 pub struct CraftRecipe {
     /// Recipe network ID.
     pub network_id: u32,
-    /// Ingredient `(item id, meta)` keys.
+    /// Ingredient `(item id, meta)` keys. Shaped holes are `(0, 0)`.
     pub ingredients: Vec<(i32, i32)>,
     /// Output item `(id, meta, count)`.
     pub output: (i32, u32, u8),
@@ -969,9 +969,23 @@ impl GameplayState {
                     let Some(output) = recipe.output.first().and_then(recipe_output) else {
                         continue;
                     };
+                    if !(1..=3).contains(&width)
+                        || !(1..=3).contains(&height)
+                        || recipe.input.len() != usize::from(height)
+                        || recipe
+                            .input
+                            .iter()
+                            .any(|row| row.len() != usize::from(width))
+                    {
+                        continue;
+                    }
                     let mut ingredients = Vec::new();
                     let mut supported = true;
                     for ingredient in recipe.input.iter().flatten() {
+                        if ingredient.descriptor.is_none() && ingredient.count == 0 {
+                            ingredients.push((0, 0));
+                            continue;
+                        }
                         match descriptor_key(ingredient.descriptor.as_ref()) {
                             Some(key) => ingredients.push(key),
                             None => {
@@ -980,7 +994,7 @@ impl GameplayState {
                             }
                         }
                     }
-                    if !supported {
+                    if !supported || ingredients.iter().all(|&(id, _)| id == 0) {
                         continue;
                     }
                     self.crafting.insert(CraftRecipe {
@@ -1419,11 +1433,29 @@ mod tests {
             recipe_net_id: 13,
         });
         state.on_crafting_data(&CraftingData {
-            recipes_with_type_ids: vec![shaped, shapeless, skipped],
+            recipes_with_type_ids: vec![shaped.clone(), shapeless, skipped],
             clean_recipes: true,
             ..CraftingData::default()
         });
         assert_eq!(state.crafting.recipes().len(), 2);
+        let RecipeWithTypeId::Shaped(mut sparse) = shaped else {
+            unreachable!()
+        };
+        sparse.input[0][1] = RecipeIngredient {
+            descriptor: None,
+            count: 0,
+        };
+        let mut other = GameplayState::default();
+        other.on_crafting_data(&CraftingData {
+            recipes_with_type_ids: vec![RecipeWithTypeId::Shaped(sparse)],
+            ..Default::default()
+        });
+        assert!(
+            other
+                .crafting
+                .match_shaped(2, &[(5, -1), (0, 0), (6, 0), (5, -1)])
+                .is_some()
+        );
         let flattened = state
             .crafting
             .match_shaped(2, &[(5, -1), (6, 0), (6, 0), (5, -1)])
