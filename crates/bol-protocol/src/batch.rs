@@ -21,6 +21,39 @@ pub struct BatchCodec {
     cipher: Option<BedrockCipher>,
 }
 
+/// Checks per-packet and combined wire lengths before queueing or encoding.
+pub fn validate_batch_limits(packets: &[impl AsRef<[u8]>]) -> Result<()> {
+    if packets.len() > DEFAULT_MAX_BATCH_PACKETS {
+        return Err(bol_codec::CodecError::LengthLimitExceeded {
+            actual: packets.len(),
+            limit: DEFAULT_MAX_BATCH_PACKETS,
+        }
+        .into());
+    }
+    let mut total = 0usize;
+    for packet in packets {
+        let packet = packet.as_ref();
+        if packet.len() > DEFAULT_MAX_PACKET_BYTES {
+            return Err(bol_codec::CodecError::LengthLimitExceeded {
+                actual: packet.len(),
+                limit: DEFAULT_MAX_PACKET_BYTES,
+            }
+            .into());
+        }
+        let bits = usize::BITS - packet.len().leading_zeros();
+        let prefix = bits.max(1).div_ceil(7) as usize;
+        total = total.saturating_add(prefix + packet.len());
+        if total > DEFAULT_MAX_DECOMPRESSED_BYTES {
+            return Err(bol_codec::CodecError::LengthLimitExceeded {
+                actual: total,
+                limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 impl Default for BatchCodec {
     fn default() -> Self {
         Self::new()
@@ -68,33 +101,7 @@ impl BatchCodec {
 
     /// Encodes one or more serialized packets into a RakNet game payload (`0xFE...`).
     pub fn encode_batch(&mut self, packets: &[&[u8]]) -> Result<Vec<u8>> {
-        if packets.len() > DEFAULT_MAX_BATCH_PACKETS {
-            return Err(bol_codec::CodecError::LengthLimitExceeded {
-                actual: packets.len(),
-                limit: DEFAULT_MAX_BATCH_PACKETS,
-            }
-            .into());
-        }
-        let mut total = 0usize;
-        for packet in packets {
-            if packet.len() > DEFAULT_MAX_PACKET_BYTES {
-                return Err(bol_codec::CodecError::LengthLimitExceeded {
-                    actual: packet.len(),
-                    limit: DEFAULT_MAX_PACKET_BYTES,
-                }
-                .into());
-            }
-            let bits = usize::BITS - packet.len().leading_zeros();
-            let prefix = bits.max(1).div_ceil(7) as usize;
-            total = total.saturating_add(prefix + packet.len());
-            if total > DEFAULT_MAX_DECOMPRESSED_BYTES {
-                return Err(bol_codec::CodecError::LengthLimitExceeded {
-                    actual: total,
-                    limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
-                }
-                .into());
-            }
-        }
+        validate_batch_limits(packets)?;
         let raw_batch = encode_raw_batch(packets);
         let payload = if let Some((alg, threshold)) = self.compression {
             let (chosen, bytes) = compress_batch(alg, threshold, &raw_batch)?;

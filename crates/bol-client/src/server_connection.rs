@@ -480,16 +480,10 @@ impl ServerWorker {
         if packets.is_empty() || packets.len() > MAX_PACKETS_PER_COMMAND {
             return false;
         }
-        let mut remaining = bol_protocol::compression::DEFAULT_MAX_DECOMPRESSED_BYTES;
-        for packet in &packets {
-            if packet.is_empty() || packet.len() > bol_protocol::batch::DEFAULT_MAX_PACKET_BYTES {
-                return false;
-            }
-            let prefix = (usize::BITS - packet.len().leading_zeros()).div_ceil(7) as usize;
-            let Some(left) = remaining.checked_sub(packet.len() + prefix) else {
-                return false;
-            };
-            remaining = left;
+        if packets.iter().any(Vec::is_empty)
+            || bol_protocol::batch::validate_batch_limits(&packets).is_err()
+        {
+            return false;
         }
         match self.commands.try_send(ServerCommand::SendPackets(packets)) {
             Ok(()) => true,

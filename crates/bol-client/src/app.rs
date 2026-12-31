@@ -51,9 +51,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 use crate::block_registry::BlockVisuals;
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
-use crate::gameplay::{
-    BlockBreakReconciliation, ChatInput, GameplayState, WINDOW_ID_INVENTORY, parse_chat_input,
-};
+use crate::gameplay::{BlockBreakReconciliation, ChatInput, GameplayState, parse_chat_input};
 use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
 use crate::server_scene::{SceneMeshJob, SceneMeshLimits, ServerChunkStore, ServerWorldView};
 use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS, StreamUpdate};
