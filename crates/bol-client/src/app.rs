@@ -20,7 +20,6 @@
 //! `unsafe`, and no `with_any_thread` (production event loops must stay on
 //! the real main thread).
 
-use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,8 +29,8 @@ use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
 use bol_session::{
-    AuthTitle, ConnectionConfig, DownloadedResourcePack, LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED,
-    SUBCHUNK_REQUEST_MODE_LIMITLESS,
+    AuthTitle, ConnectionConfig, ConnectionEvent, DownloadedResourcePack, GameSessionEvent,
+    LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS, StartGame,
 };
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -41,10 +40,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+use crate::block_registry::BlockVisuals;
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
 use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
-use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS};
+use crate::server_scene::{SceneMeshJob, SceneMeshLimits, ServerChunkStore};
+use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS, StreamUpdate};
 
 /// Default inner window width in logical pixels.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 960;
@@ -60,18 +61,18 @@ pub const INITIAL_CAMERA_PITCH: f32 = -0.38;
 pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
+/// Per-frame time budget for incremental server scene meshing.
+const SCENE_MESH_STEP_TIME_BUDGET: Duration = Duration::from_millis(4);
+/// Maximum candidate subchunks meshed per frame during scene rebuilding.
+const SCENE_MESH_STEP_CANDIDATES: usize = 8;
 /// Default offline-mode username used with `--server` when `--username` is absent.
 pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
 /// `resource_pack_type::RESOURCES` from protocol 766 (`ResourcePackDataInfo`).
 const RESOURCE_PACK_TYPE_RESOURCES: u8 = 6;
-/// Maximum decoded server chunk columns retained in memory.
-const MAX_STORED_SERVER_CHUNKS: usize = 4096;
-/// Maximum estimated decoded bytes retained across stored server chunks.
-const MAX_STORED_SERVER_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 /// Command-line usage text (also printed by `--help`).
 pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--width W] [--height H] \
     [--capture] [--server HOST:PORT] [--online] [--username NAME] [--pack-dir DIR]... \
-    [--pack-file FILE]... [--pack-cache-dir DIR]\n\n\
+    [--pack-file FILE]... [--pack-cache-dir DIR] [--game-dir DIR]\n\n\
     Options:\n  \
       --frames N       render N frames, print a summary, and exit (smoke check)\n  \
       --run-seconds S  stop after S seconds of rendering (smoke check)\n  \
@@ -92,10 +93,16 @@ pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--wid
                        archive; repeatable, earlier flags have higher priority\n  \
       --pack-cache-dir DIR  cache verified server resource packs on disk at DIR\n                       \
                        (SHA-256 verified, reused when unchanged)\n  \
+      --game-dir DIR   load the user's own Bedrock game data (resource_packs/vanilla\n                       \
+                       + versioned vanilla_* overlays) from DIR for rendering\n  \
       -h, --help       show this help\n\n\
     Pack layers are resolved in command-line order (first = highest priority);\n\
     user-supplied pack layers take priority over packs downloaded from a server.\n\
     Without pack flags and server packs the clean-room fallback atlas is used.\n\
+    With --server and no --game-dir, an installed Bedrock data directory is\n\
+    auto-detected (BOL_GAME_DATA_DIR or XDG/HOME bedrock-on-linux/games/uwp).\n\
+    When game data is loaded its dynamic terrain atlas is used for server chunk\n\
+    rendering; legacy pack-atlas uploads are skipped while it is active.\n\
     Authentication mode is explicit: without --online, --server uses offline\n\
     username login (online-mode=false servers only); with --online, sign-in\n\
     uses your legitimate Microsoft account and never silently falls back to\n\
@@ -159,6 +166,9 @@ pub struct AppConfig {
     /// Optional directory for the bounded on-disk cache of verified server
     /// resource packs (`--pack-cache-dir DIR`).
     pub pack_cache_dir: Option<PathBuf>,
+    /// Optional Bedrock game `data` directory (`--game-dir DIR`) providing the
+    /// user's own resource packs for dynamic terrain rendering.
+    pub game_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -174,6 +184,7 @@ impl Default for AppConfig {
             capture_last_frame: false,
             pack_sources: Vec::new(),
             pack_cache_dir: None,
+            game_dir: None,
         }
     }
 }
@@ -185,8 +196,8 @@ impl AppConfig {
     /// `--frames N` (with `N >= 1`), `--run-seconds S` (with `S >= 1`),
     /// `--width W`/`--height H` (with `W/H >= 1`), `--capture`,
     /// `--server HOST:PORT`, `--online`, `--username NAME`, repeatable
-    /// `--pack-dir DIR`, repeatable `--pack-file FILE`, and
-    /// `--pack-cache-dir DIR` are accepted. Pack layers are stored in
+    /// `--pack-dir DIR`, repeatable `--pack-file FILE`,
+    /// `--pack-cache-dir DIR`, and `--game-dir DIR` are accepted. Pack layers are stored in
     /// command-line order (first flag = highest priority). `--username`
     /// requires `--server`, `--online` requires `--server` and cannot be
     /// combined with `--username`, and `--server` requires a `host:port`
@@ -307,6 +318,15 @@ impl AppConfig {
                         ));
                     }
                     config.pack_cache_dir = Some(PathBuf::from(value.as_ref()));
+                }
+                "--game-dir" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--game-dir requires a directory\n{USAGE}".to_string())?;
+                    if value.as_ref().is_empty() {
+                        return Err(format!("--game-dir requires a non-empty path\n{USAGE}"));
+                    }
+                    config.game_dir = Some(PathBuf::from(value.as_ref()));
                 }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
@@ -447,60 +467,6 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
     })
 }
 
-/// Bounded FIFO store of decoded server chunk columns.
-///
-/// Both column count and estimated decoded bytes are budgeted so tiny network
-/// payloads that expand into full paletted/biome columns cannot exhaust memory.
-struct ServerChunkStore {
-    max_columns: usize,
-    max_bytes: usize,
-    columns: BTreeMap<[i32; 2], bol_world::ChunkColumn>,
-    order: VecDeque<[i32; 2]>,
-    bytes: usize,
-}
-
-impl ServerChunkStore {
-    fn new() -> Self {
-        Self::with_limits(MAX_STORED_SERVER_CHUNKS, MAX_STORED_SERVER_CHUNK_BYTES)
-    }
-
-    fn with_limits(max_columns: usize, max_bytes: usize) -> Self {
-        Self {
-            max_columns,
-            max_bytes,
-            columns: BTreeMap::new(),
-            order: VecDeque::new(),
-            bytes: 0,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.columns.len()
-    }
-
-    fn insert(&mut self, position: [i32; 2], column: bol_world::ChunkColumn) {
-        let column_bytes = column.estimated_bytes();
-        if let Some(previous) = self.columns.remove(&position) {
-            self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
-            self.order.retain(|entry| *entry != position);
-        }
-        while !self.columns.is_empty()
-            && (self.columns.len() >= self.max_columns
-                || self.bytes.saturating_add(column_bytes) > self.max_bytes)
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(previous) = self.columns.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
-            }
-        }
-        self.order.push_back(position);
-        self.columns.insert(position, column);
-        self.bytes = self.bytes.saturating_add(column_bytes);
-    }
-}
-
 struct ClientApp {
     config: AppConfig,
     wake_proxy: EventLoopProxy<()>,
@@ -525,6 +491,12 @@ struct ClientApp {
     pack_cache: Option<bol_assets::PackCache>,
     cli_pack_layers: Vec<bol_assets::PackLayer>,
     received_chunks: ServerChunkStore,
+    game_assets: Option<bol_assets::GameTerrainAssets>,
+    block_visuals: Option<BlockVisuals>,
+    server_scene_dirty: bool,
+    server_scene_center: Option<[i32; 3]>,
+    server_scene_job: Option<(SceneMeshJob, [i32; 3])>,
+    pending_spawn_view: Option<([f32; 3], f32, f32)>,
 }
 
 impl ClientApp {
@@ -553,6 +525,12 @@ impl ClientApp {
             pack_cache: None,
             cli_pack_layers: Vec::new(),
             received_chunks: ServerChunkStore::new(),
+            game_assets: None,
+            block_visuals: None,
+            server_scene_dirty: false,
+            server_scene_center: None,
+            server_scene_job: None,
+            pending_spawn_view: None,
         }
     }
 
@@ -568,6 +546,12 @@ impl ClientApp {
         };
         if self.server_worker.is_some() {
             return;
+        }
+        if self.block_visuals.is_some()
+            || !self.received_chunks.is_empty()
+            || self.server_scene_center.is_some()
+        {
+            self.reset_server_session("new connection");
         }
         let proxy = self.wake_proxy.clone();
         let wake = Box::new(move || {
@@ -603,7 +587,57 @@ impl ClientApp {
             if let ServerMessage::Chunks { chunks, .. } = message {
                 self.apply_received_chunks(chunks);
             }
+            if let ServerMessage::Event {
+                event: ConnectionEvent::Game(GameSessionEvent::StartGame(start_game)),
+                ..
+            } = message
+            {
+                self.apply_start_game(start_game);
+            }
+            if let ServerMessage::Event {
+                event: ConnectionEvent::Disconnected { .. },
+                ..
+            } = message
+            {
+                self.reset_server_session("disconnected");
+            }
         }
+    }
+
+    /// Clears per-session chunk/scene state so a disconnect, reconnect, or new
+    /// `StartGame` never renders columns uploaded for the previous session.
+    fn reset_server_session(&mut self, reason: &str) {
+        let had_session = self.block_visuals.is_some()
+            || !self.received_chunks.is_empty()
+            || self.server_scene_center.is_some();
+        self.received_chunks.clear();
+        self.block_visuals = None;
+        self.server_scene_center = None;
+        self.server_scene_job = None;
+        self.pending_spawn_view = None;
+        self.server_scene_dirty = false;
+        self.mesh_count = 0;
+        self.subchunk_count = 0;
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(error) = renderer.upload_subchunk_meshes_placed(&[])
+        {
+            self.fail(ClientError::Renderer(error));
+        }
+        if had_session {
+            println!("bol-client: server session reset ({reason})");
+        }
+    }
+
+    fn apply_start_game(&mut self, start_game: &StartGame) {
+        self.reset_server_session("StartGame");
+        let visuals = BlockVisuals::from_start_game(start_game, self.game_assets.as_ref());
+        println!("bol-client: block registry: {}", visuals.summary());
+        self.block_visuals = Some(visuals);
+        self.server_scene_dirty = false;
+        self.server_scene_center = None;
+        self.server_scene_job = None;
+        self.pending_spawn_view =
+            Some((start_game.player_position, start_game.yaw, start_game.pitch));
     }
 
     /// Decodes streamed server `LevelChunk` packets into world columns and
@@ -662,11 +696,14 @@ impl ClientApp {
                 }
             }
         }
+        if decoded > 0 {
+            self.server_scene_dirty = true;
+        }
         println!(
             "bol-client: chunks: decoded {decoded} of {} received ({skipped_sentinel} skipped sentinel, {failed} failed; {subchunks} subchunk(s), {block_entities} block entity(ies), {payload_bytes} payload bytes; {} stored) [{} decoded bytes retained]",
             chunks.len(),
             self.received_chunks.len(),
-            self.received_chunks.bytes
+            self.received_chunks.bytes()
         );
     }
 
@@ -750,14 +787,18 @@ impl ClientApp {
                 return;
             }
         };
-        let upload = match self.renderer.as_mut() {
-            Some(renderer) => renderer.upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba),
-            None => return,
-        };
-        if let Err(error) = upload {
-            self.fail(ClientError::Renderer(error));
-            event_loop.exit();
-            return;
+        if self.game_assets.is_none() {
+            let upload = match self.renderer.as_mut() {
+                Some(renderer) => {
+                    renderer.upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba)
+                }
+                None => return,
+            };
+            if let Err(error) = upload {
+                self.fail(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
         }
         let origin = if self.cli_pack_layers.is_empty() {
             format!(
@@ -783,6 +824,11 @@ impl ClientApp {
             println!(
                 "bol-client: pack atlas fallback {}: {}",
                 fallback.block_id, fallback.reason
+            );
+        }
+        if self.game_assets.is_some() {
+            println!(
+                "bol-client: pack atlas: dynamic game-data atlas active; server pack atlas upload deferred"
             );
         }
     }
@@ -865,12 +911,91 @@ impl ClientApp {
             return;
         };
         let mut camera = *renderer.camera();
+        if let Some((position, yaw, pitch)) = self.pending_spawn_view.take() {
+            let (position, yaw, pitch) = camera_pose_from_spawn(position, yaw, pitch);
+            camera.position = position;
+            camera.yaw = yaw;
+            camera.pitch = pitch;
+        }
         self.controller.apply_movement(&mut camera, dt);
         renderer.update_camera(&camera);
 
-        if let Some(streamer) = self.streamer.as_mut()
+        if self.config.server_address.is_some() {
+            let camera_section = [
+                (camera.position.x / 16.0).floor() as i32,
+                (camera.position.y / 16.0).floor() as i32,
+                (camera.position.z / 16.0).floor() as i32,
+            ];
+            let camera_position = [camera.position.x, camera.position.y, camera.position.z];
+            let scene_center_changed = self.server_scene_center != Some(camera_section);
+            let job_active = self.server_scene_job.is_some();
+            let job_matches_center = self
+                .server_scene_job
+                .as_ref()
+                .is_some_and(|(_, center)| *center == camera_section);
+            let restart_for_center = job_active && !job_matches_center;
+            let start_job = !job_active && (self.server_scene_dirty || scene_center_changed);
+            if !self.received_chunks.is_empty()
+                && (restart_for_center || start_job)
+                && let Some(_visuals) = &self.block_visuals
+            {
+                self.server_scene_job = Some((
+                    self.received_chunks
+                        .start_scene_mesh(camera_position, SceneMeshLimits::default()),
+                    camera_section,
+                ));
+                self.server_scene_dirty = false;
+            }
+            let mut completed_center = None;
+            if let Some((job, job_center)) = self.server_scene_job.as_mut()
+                && let Some(visuals) = &self.block_visuals
+            {
+                let done = self.received_chunks.step_scene_mesh(
+                    visuals,
+                    job,
+                    SCENE_MESH_STEP_CANDIDATES,
+                    SCENE_MESH_STEP_TIME_BUDGET,
+                );
+                if done {
+                    completed_center = Some(*job_center);
+                }
+            }
+            if let Some(center) = completed_center
+                && let Some((job, _)) = self.server_scene_job.take()
+            {
+                let scene = job.into_result();
+                let subchunk_count = scene.entries.len();
+                let mesh_count = match renderer.upload_subchunk_meshes_placed(&scene.entries) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        self.fatal_error = Some(ClientError::Renderer(error));
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                println!(
+                    "bol-client: server scene: {} subchunk(s), {} mesh bucket(s) (opaque={} cutout={} translucent={}) [{} mesh bytes, {}/{} candidate(s) processed/in window{}]",
+                    subchunk_count,
+                    mesh_count,
+                    renderer.mesh_count_for_pass(MaterialPass::Opaque),
+                    renderer.mesh_count_for_pass(MaterialPass::Cutout),
+                    renderer.mesh_count_for_pass(MaterialPass::Translucent),
+                    scene.mesh_bytes,
+                    scene.processed_candidates,
+                    scene.candidate_subchunks,
+                    if scene.truncated {
+                        ", budget truncated"
+                    } else {
+                        ""
+                    },
+                );
+                self.mesh_count = mesh_count;
+                self.subchunk_count = subchunk_count;
+                self.server_scene_center = Some(center);
+            }
+        } else if let Some(streamer) = self.streamer.as_mut()
             && let Some(update) =
-                streamer.update(camera.position, |_| Some(demo_scene::build_demo_storage()))
+                update_demo_streamer(streamer, camera.position, self.game_assets.as_ref())
         {
             let scene = streamer.scene();
             let subchunk_count = scene.len();
@@ -1100,10 +1225,56 @@ impl ApplicationHandler for ClientApp {
             }
         }
 
+        let game_data_dir = if let Some(dir) = &self.config.game_dir {
+            Some(dir.clone())
+        } else if self.config.server_address.is_some() {
+            bol_assets::discover_game_data_dir()
+        } else {
+            None
+        };
+        if let Some(dir) = game_data_dir {
+            match bol_assets::GameTerrainAssets::load(&dir) {
+                Ok(assets) => {
+                    if let Err(error) = renderer.upload_terrain_atlas(
+                        assets.atlas.width,
+                        assets.atlas.height,
+                        &assets.atlas.rgba,
+                    ) {
+                        self.fail(ClientError::Renderer(error));
+                        event_loop.exit();
+                        return;
+                    }
+                    println!(
+                        "bol-client: game assets: {} layer(s), {} terrain alias(es), {} block mapping(s), {} atlas tile(s) {}x{} ({} fallback(s)) from {}",
+                        assets.stack.len(),
+                        assets.terrain.entries.len(),
+                        assets.blocks.blocks.len(),
+                        assets.atlas.tile_count,
+                        assets.atlas.width,
+                        assets.atlas.height,
+                        assets.atlas.missing_tile_fallbacks(),
+                        dir.display()
+                    );
+                    self.game_assets = Some(assets);
+                }
+                Err(error) => {
+                    if self.config.game_dir.is_some() {
+                        self.fail(ClientError::Assets(error.to_string()));
+                        event_loop.exit();
+                        return;
+                    }
+                    eprintln!(
+                        "bol-client: game assets auto-detect failed at {}: {error}; using fallback atlas",
+                        dir.display()
+                    );
+                }
+            }
+        }
+
         let mut streamer = ChunkStreamer::new(DEFAULT_STREAM_RADIUS);
-        let initial_stream = streamer
-            .update(camera.position, |_| Some(demo_scene::build_demo_storage()))
-            .expect("first stream update always establishes the center chunk");
+        let initial_stream =
+            update_demo_streamer(&mut streamer, camera.position, self.game_assets.as_ref())
+                .expect("first stream update always establishes the center chunk");
         let scene = streamer.scene();
         let subchunk_count = scene.len();
         debug_assert_eq!(initial_stream.loaded, subchunk_count);
@@ -1191,6 +1362,36 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Converts a `StartGame` spawn pose (Bedrock degrees for yaw/pitch) to camera
+/// eye position and radians.
+fn camera_pose_from_spawn(
+    position: [f32; 3],
+    yaw_degrees: f32,
+    pitch_degrees: f32,
+) -> (Vec3, f32, f32) {
+    (
+        Vec3::new(position[0], position[1] + 1.62, position[2]),
+        yaw_degrees.to_radians() + std::f32::consts::PI,
+        -pitch_degrees.to_radians(),
+    )
+}
+
+/// Updates the demo streamer, resolving demo blocks against the active atlas.
+fn update_demo_streamer(
+    streamer: &mut ChunkStreamer,
+    position: Vec3,
+    assets: Option<&bol_assets::GameTerrainAssets>,
+) -> Option<StreamUpdate> {
+    match assets {
+        Some(assets) => streamer.update_with_resolver(
+            position,
+            |_| Some(demo_scene::build_demo_storage()),
+            |entry| demo_scene::resolve_block_with_assets(entry, Some(assets)),
+        ),
+        None => streamer.update(position, |_| Some(demo_scene::build_demo_storage())),
+    }
+}
+
 /// Returns a human-readable skip reason when a downloaded server pack cannot
 /// participate in the terrain `PackStack`/atlas.
 fn server_pack_skip_reason(pack: &DownloadedResourcePack) -> Option<String> {
@@ -1226,6 +1427,17 @@ fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_view_converts_bedrock_degrees_to_radians() {
+        let (position, yaw, pitch) = camera_pose_from_spawn([1.0, 64.0, -2.0], 90.0, -30.0);
+        assert_eq!(position, Vec3::new(1.0, 65.62, -2.0));
+        assert!((yaw - (std::f32::consts::FRAC_PI_2 + std::f32::consts::PI)).abs() < 1e-6);
+        assert!((pitch - 30.0_f32.to_radians()).abs() < 1e-6);
+        let (_, yaw, pitch) = camera_pose_from_spawn([0.0; 3], 0.0, 0.0);
+        assert!((yaw - std::f32::consts::PI).abs() < 1e-6);
+        assert_eq!(pitch, 0.0);
+    }
 
     #[test]
     fn parse_args_defaults_to_unbounded_run() {
@@ -1468,44 +1680,14 @@ mod tests {
         );
     }
 
-    fn test_column(x: i32, z: i32) -> bol_world::ChunkColumn {
-        bol_world::ChunkColumn::new(
-            bol_world::CHUNK_VERSION_1_21_40,
-            ChunkPos::new(x, z),
-            DimensionId::Overworld,
-        )
-        .unwrap()
-    }
-
     #[test]
-    fn server_chunk_store_evicts_fifo_by_insertion_order_and_byte_budget() {
-        let sample = test_column(0, 0).estimated_bytes();
-        let mut store = ServerChunkStore::with_limits(4096, sample * 2);
-        store.insert([10, 10], test_column(10, 10));
-        store.insert([-5, 3], test_column(-5, 3));
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.bytes, sample * 2);
-        store.insert([0, 0], test_column(0, 0));
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.bytes, sample * 2);
-        assert!(!store.columns.contains_key(&[10, 10]));
-        assert!(store.columns.contains_key(&[-5, 3]));
-        assert!(store.columns.contains_key(&[0, 0]));
-    }
-
-    #[test]
-    fn server_chunk_store_enforces_count_cap_and_refreshes_replaced_position() {
-        let sample = test_column(0, 0).estimated_bytes();
-        let mut store = ServerChunkStore::with_limits(2, sample * 100);
-        store.insert([1, 1], test_column(1, 1));
-        store.insert([2, 2], test_column(2, 2));
-        store.insert([1, 1], test_column(1, 1));
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.bytes, sample * 2);
-        store.insert([3, 3], test_column(3, 3));
-        assert_eq!(store.len(), 2);
-        assert!(!store.columns.contains_key(&[2, 2]));
-        assert!(store.columns.contains_key(&[1, 1]));
-        assert!(store.columns.contains_key(&[3, 3]));
+    fn parse_args_accepts_game_dir_and_rejects_missing_or_empty_path() {
+        let config =
+            AppConfig::parse_args(["--game-dir", "/tmp/bedrock-data"]).expect("valid --game-dir");
+        assert_eq!(config.game_dir, Some(PathBuf::from("/tmp/bedrock-data")));
+        let err = AppConfig::parse_args(["--game-dir", ""]).unwrap_err();
+        assert!(err.contains("--game-dir requires a non-empty path"));
+        let err = AppConfig::parse_args(["--game-dir"]).unwrap_err();
+        assert!(err.contains("--game-dir requires a directory"));
     }
 }

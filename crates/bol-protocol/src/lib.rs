@@ -22,6 +22,7 @@ pub use actor::{
     SET_ACTOR_MOTION_ID, SetActorMotion, animate_action, move_actor_flag,
 };
 pub use batch::BatchCodec;
+pub use bol_nbt::{Tag, canonical_block_state_hash};
 pub use compression::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, compress_raw_deflate, decompress_raw_deflate,
 };

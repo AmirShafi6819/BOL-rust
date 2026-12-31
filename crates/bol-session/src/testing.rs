@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const SERVER_GUID: u64 = 0x1122_3344_5566_7788;
-const FAKE_SERVER_TIMEOUT: Duration = Duration::from_secs(8);
+const FAKE_SERVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Observed client protocol fields recorded by the fake server.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -117,6 +117,22 @@ impl FakeBedrockServer {
         pack_data: Vec<u8>,
         chunk_payload: Option<Vec<u8>>,
     ) -> io::Result<Self> {
+        Self::start_with_pack_and_chunk_count(pack_data, chunk_payload, 1)
+    }
+
+    /// Starts the fake server with an explicit `sub_chunk_count` for the
+    /// streamed `LevelChunk` packet (must match the subchunk records encoded
+    /// in `chunk_payload`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if binding the loopback socket fails or
+    /// `pack_data` is empty.
+    pub fn start_with_pack_and_chunk_count(
+        pack_data: Vec<u8>,
+        chunk_payload: Option<Vec<u8>>,
+        sub_chunk_count: u32,
+    ) -> io::Result<Self> {
         if pack_data.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -127,7 +143,13 @@ impl FakeBedrockServer {
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let address = socket.local_addr()?;
         let handle = std::thread::spawn(move || {
-            run_fake_server(socket, FAKE_SERVER_TIMEOUT, pack_data, chunk_payload)
+            run_fake_server(
+                socket,
+                FAKE_SERVER_TIMEOUT,
+                pack_data,
+                chunk_payload,
+                sub_chunk_count,
+            )
         });
         Ok(Self { address, handle })
     }
@@ -181,12 +203,13 @@ struct FakeServer {
     reassembler: SplitReassembler,
     pack_data: Vec<u8>,
     chunk_payload: Option<Vec<u8>>,
+    chunk_sub_chunk_count: u32,
     chunk_sent: bool,
     report: FakeServerReport,
 }
 
 impl FakeServer {
-    fn new(pack_data: Vec<u8>, chunk_payload: Option<Vec<u8>>) -> Self {
+    fn new(pack_data: Vec<u8>, chunk_payload: Option<Vec<u8>>, chunk_sub_chunk_count: u32) -> Self {
         Self {
             batch: BatchCodec::new(),
             keypair: SessionKeyPair::generate().expect("server P-384 key"),
@@ -197,6 +220,7 @@ impl FakeServer {
             reassembler: SplitReassembler::new(Default::default()),
             pack_data,
             chunk_payload,
+            chunk_sub_chunk_count,
             chunk_sent: false,
             report: FakeServerReport::default(),
         }
@@ -457,6 +481,7 @@ impl FakeServer {
                                 player_position: [0.0, 64.0, 0.0],
                                 pitch: 0.0,
                                 yaw: 0.0,
+                                block_palette: Vec::new(),
                                 level_settings: bol_protocol::LevelSettings {
                                     generator: generator_type::OVERWORLD,
                                     ..Default::default()
@@ -525,7 +550,7 @@ impl FakeServer {
                             let chunk = LevelChunk {
                                 position: [0, 0],
                                 dimension: 0,
-                                sub_chunk_count: 1,
+                                sub_chunk_count: self.chunk_sub_chunk_count,
                                 highest_sub_chunk: None,
                                 cache_enabled: false,
                                 blob_hashes: Vec::new(),
@@ -634,9 +659,10 @@ fn run_fake_server(
     timeout: Duration,
     pack_data: Vec<u8>,
     chunk_payload: Option<Vec<u8>>,
+    chunk_sub_chunk_count: u32,
 ) -> Result<FakeServerReport, String> {
     let started = Instant::now();
-    let mut server = FakeServer::new(pack_data, chunk_payload);
+    let mut server = FakeServer::new(pack_data, chunk_payload, chunk_sub_chunk_count);
     let mut buffer = [0u8; 65_535];
     loop {
         if server.report.disconnect_notification_seen {

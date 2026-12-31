@@ -39,7 +39,7 @@ use bol_protocol::{
     ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
     ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
     SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized, StartGame,
+    SetLocalPlayerAsInitialized,
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -54,7 +54,8 @@ const MAX_RESOURCE_PACK_CHUNKS: u32 = 65_536;
 /// (client layer edges per ADR-0008): streamed chunk packets and their
 /// subchunk-count sentinels.
 pub use bol_protocol::{
-    LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS,
+    BlockPaletteEntry, LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS,
+    StartGame, Tag, canonical_block_state_hash,
 };
 
 /// Result alias for session driver operations.

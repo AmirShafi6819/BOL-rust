@@ -93,6 +93,12 @@ impl GameTerrainAtlas {
         self.missing_tile_fallbacks
     }
 
+    /// Tile index of the missing-texture checkerboard (always tile `0`).
+    #[must_use]
+    pub const fn missing_tile_index(&self) -> u16 {
+        0
+    }
+
     /// Returns the RGBA pixel at tile-local `(tx, ty)` inside `tile_index`.
     #[must_use]
     pub fn tile_pixel(&self, tile_index: u16, tx: u32, ty: u32) -> Option<[u8; 4]> {

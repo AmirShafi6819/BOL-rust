@@ -23,9 +23,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bol_mesh::mesher::{SubChunkNeighbors, mesh_subchunk};
+use bol_mesh::mesher::{BlockRenderInfo, SubChunkNeighbors, mesh_subchunk};
 use bol_render::renderer::PlacedSubChunk;
-use bol_world::subchunk::PalettedStorage;
+use bol_world::subchunk::{PaletteEntry, PalettedStorage};
 use glam::Vec3;
 
 use crate::demo_scene::{SUBCHUNK_SIZE, resolve_block};
@@ -148,9 +148,25 @@ impl ChunkStreamer {
     /// Chunks outside the new window are never used as meshing neighbors even
     /// if they were part of the previous window; `load` is also not called for
     /// them, so exterior faces at the window edge remain visible.
-    pub fn update<F>(&mut self, position: Vec3, mut load: F) -> Option<StreamUpdate>
+    pub fn update<F>(&mut self, position: Vec3, load: F) -> Option<StreamUpdate>
     where
         F: FnMut(ChunkPos) -> Option<PalettedStorage>,
+    {
+        self.update_with_resolver(position, load, resolve_block)
+    }
+
+    /// Like [`Self::update`], but resolves each palette entry with `resolve`
+    /// so the demo streamer can mesh against the active atlas (for example the
+    /// dynamic user game-data atlas instead of the fallback atlas).
+    pub fn update_with_resolver<F, R>(
+        &mut self,
+        position: Vec3,
+        mut load: F,
+        resolve: R,
+    ) -> Option<StreamUpdate>
+    where
+        F: FnMut(ChunkPos) -> Option<PalettedStorage>,
+        R: Fn(&PaletteEntry) -> BlockRenderInfo,
     {
         let new_center = ChunkPos::from_world_position(position);
         if self.center == Some(new_center) {
@@ -198,7 +214,7 @@ impl ChunkStreamer {
                 south: neighbor(0, 1),
                 ..SubChunkNeighbors::default()
             };
-            let mesh = mesh_subchunk(storage, neighbors, resolve_block);
+            let mesh = mesh_subchunk(storage, neighbors, &resolve);
             for buffer in [&mesh.opaque, &mesh.cutout, &mesh.translucent] {
                 if !buffer.vertices.is_empty() && !buffer.indices.is_empty() {
                     mesh_bucket_count += 1;

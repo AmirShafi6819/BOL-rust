@@ -20,11 +20,7 @@
 //! tile on the four horizontal faces. No proprietary assets or hand-authored
 //! quads are involved.
 
-use bol_mesh::mesher::{
-    BlockRenderInfo, BlockRenderLayer, FaceTintOverrides, FaceTintSpec, SubChunkMesh,
-    SubChunkNeighbors, mesh_subchunk,
-};
-use bol_render::atlas::{TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, tile_index_for_block};
+use bol_mesh::mesher::{BlockRenderInfo, SubChunkMesh, SubChunkNeighbors, mesh_subchunk};
 use bol_render::renderer::PlacedSubChunk;
 use bol_world::subchunk::{PaletteEntry, PalettedStorage};
 use bol_world::{SUBCHUNK_VOLUME, yzx_index};
@@ -119,17 +115,6 @@ pub fn build_demo_storage() -> PalettedStorage {
     }
 }
 
-/// Resolves a demo palette entry to its render descriptor.
-///
-/// Known runtime IDs map to their material layer and are textured with
-/// [`bol_render::atlas::tile_index_for_block`]: terrain is
-/// [`BlockRenderLayer::Opaque`], oak leaves are [`BlockRenderLayer::Cutout`],
-/// and water is [`BlockRenderLayer::Translucent`]. `minecraft:grass_block`
-/// uses per-face tiles (`IMPL-022`): [`TILE_GRASS_BLOCK`] on `Up`,
-/// [`TILE_DIRT`] on `Down`, and [`TILE_GRASS_SIDE`] on `North`, `South`,
-/// `West`, and `East`. All other blocks use one tile on every face. Air,
-/// unknown runtime IDs, and persistent (NBT) entries are treated as
-/// [`BlockRenderInfo::AIR`].
 /// Clean-room biome tint palette (`IMPL-037`). Packs cannot express tints in
 /// `terrain_texture.json`, so these are documented clean-room choices (real
 /// biome-driven tinting needs bol-world biome data); the shader multiplies
@@ -143,67 +128,40 @@ pub const LEAVES_TINT_RGB: [u8; 3] = [96, 160, 84];
 /// color.
 pub const WATER_TINT_RGB: [u8; 3] = [44, 110, 200];
 
-/// Resolves a demo palette entry to its render descriptor.
+/// Resolves a demo palette entry to its render descriptor using the fallback
+/// atlas.
 ///
-/// `IMPL-037`: grass blocks tint only their top face (see the per-face
-/// override below) while leaves and water tint every face.
+/// `IMPL-037`: grass blocks tint only their top face while leaves and water
+/// tint every face.
 #[must_use]
 pub fn resolve_block(entry: &PaletteEntry) -> BlockRenderInfo {
-    let (block_id, layer) = match entry {
-        PaletteEntry::Runtime(id) => match u16::try_from(*id) {
-            Ok(BLOCK_BEDROCK) => ("minecraft:bedrock", BlockRenderLayer::Opaque),
-            Ok(BLOCK_STONE) => ("minecraft:stone", BlockRenderLayer::Opaque),
-            Ok(BLOCK_DIRT) => ("minecraft:dirt", BlockRenderLayer::Opaque),
-            Ok(BLOCK_GRASS) => ("minecraft:grass_block", BlockRenderLayer::Opaque),
-            Ok(BLOCK_OAK_PLANKS) => ("minecraft:oak_planks", BlockRenderLayer::Opaque),
-            Ok(BLOCK_SAND) => ("minecraft:sand", BlockRenderLayer::Opaque),
-            Ok(BLOCK_OAK_LEAVES) => ("minecraft:oak_leaves", BlockRenderLayer::Cutout),
-            Ok(BLOCK_WATER) => ("minecraft:water", BlockRenderLayer::Translucent),
-            _ => return BlockRenderInfo::AIR,
-        },
-        PaletteEntry::Persistent(_) => return BlockRenderInfo::AIR,
+    resolve_block_with_assets(entry, None)
+}
+
+/// Resolves a demo palette entry against the active atlas: the dynamic
+/// user game-data atlas when `assets` is present, otherwise the clean-room
+/// fallback atlas. Keeps demo meshes compatible with whichever atlas was
+/// uploaded.
+#[must_use]
+pub fn resolve_block_with_assets(
+    entry: &PaletteEntry,
+    assets: Option<&bol_assets::GameTerrainAssets>,
+) -> BlockRenderInfo {
+    let PaletteEntry::Runtime(id) = entry else {
+        return BlockRenderInfo::AIR;
     };
-    let face_texture_layers = if block_id == "minecraft:grass_block" {
-        // Indexed by Face as usize: Down, Up, North, South, West, East.
-        [
-            TILE_DIRT,
-            TILE_GRASS_BLOCK,
-            TILE_GRASS_SIDE,
-            TILE_GRASS_SIDE,
-            TILE_GRASS_SIDE,
-            TILE_GRASS_SIDE,
-        ]
-    } else {
-        [tile_index_for_block(block_id); 6]
+    let block_id = match u16::try_from(*id) {
+        Ok(BLOCK_BEDROCK) => "minecraft:bedrock",
+        Ok(BLOCK_STONE) => "minecraft:stone",
+        Ok(BLOCK_DIRT) => "minecraft:dirt",
+        Ok(BLOCK_GRASS) => "minecraft:grass_block",
+        Ok(BLOCK_OAK_PLANKS) => "minecraft:oak_planks",
+        Ok(BLOCK_SAND) => "minecraft:sand",
+        Ok(BLOCK_OAK_LEAVES) => "minecraft:oak_leaves",
+        Ok(BLOCK_WATER) => "minecraft:water",
+        _ => return BlockRenderInfo::AIR,
     };
-    // `IMPL-037` biome tints: only the grass TOP face carries the tint (the
-    // side band and dirt tiles are pre-colored); leaves and water tint every
-    // face through the block-level tint path.
-    let (tint_rgb, tinted) = match block_id {
-        "minecraft:oak_leaves" => (LEAVES_TINT_RGB, true),
-        "minecraft:water" => (WATER_TINT_RGB, true),
-        _ => ([255, 255, 255], false),
-    };
-    let face_tint_overrides = if block_id == "minecraft:grass_block" {
-        FaceTintOverrides {
-            top: Some(FaceTintSpec {
-                tint_rgb: GRASS_TINT_RGB,
-                tinted: true,
-            }),
-            bottom: None,
-            sides: None,
-        }
-    } else {
-        FaceTintOverrides::default()
-    };
-    BlockRenderInfo {
-        layer,
-        face_texture_layers,
-        tint_rgb,
-        tinted,
-        emissive_light: 0,
-        face_tint_overrides,
-    }
+    crate::block_registry::resolve_named_block_info(block_id, assets)
 }
 
 /// Builds the demo subchunk and returns its per-material-pass meshes
@@ -274,6 +232,7 @@ pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bol_mesh::mesher::{BlockRenderLayer, FaceTintOverrides, FaceTintSpec};
     use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT, Face};
     use bol_render::atlas::{
         MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE,
