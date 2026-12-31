@@ -680,6 +680,9 @@ impl<'a> ServerWorldView<'a> {
             || !pitch_deg.is_finite()
             || !max_distance.is_finite()
             || max_distance < 0.0
+            || origin
+                .iter()
+                .any(|v| v.abs() > bol_physics::MAX_CORRECTION_COORDINATE)
         {
             return None;
         }
@@ -687,7 +690,9 @@ impl<'a> ServerWorldView<'a> {
         let pitch = pitch_deg.to_radians();
         let (sin_yaw, cos_yaw) = yaw.sin_cos();
         let (sin_pitch, cos_pitch) = pitch.sin_cos();
-        let dir = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch];
+        // Snap trigonometric roundoff before computing both the first and later crossings.
+        let dir = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch]
+            .map(|v| if v.abs() < f32::EPSILON { 0.0 } else { v });
         if dir.iter().all(|value| value.abs() < f32::EPSILON) {
             return None;
         }
@@ -930,6 +935,22 @@ mod tests {
             )
             .unwrap();
         column
+    }
+
+    #[test]
+    fn vertical_ray_on_integer_boundary_does_not_step_sideways() {
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(1, 0, 1, VANILLA_STONE)),
+        );
+        let view = ServerWorldView::new(&store, &visuals);
+        assert!(view.raycast_block([1.5, 2., 1.], 0., 90., 5.).is_some());
+        assert!(
+            view.raycast_block([f32::MAX, 0., 0.], -90., 0., 5.)
+                .is_none()
+        );
     }
 
     #[test]
