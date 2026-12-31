@@ -1,5 +1,12 @@
 # Progress Log
 
+## 2026-12-31 — M2-001 merged (PR #53) and integration docs sync
+
+- **Merged:** PR #53 (`arena/ada16544-bol-rust`) merged as `8e55baf` after three review rounds (Round 3 clean, all findings resolved/irrelevant). PR #67 (`M1-008`, `8fc9f02`) and PR #66 (`IMPL-034`..`036`, `6f1fff6`) were already merged; docs sync marks `M1-008`, `IMPL-034`, `IMPL-035`, `IMPL-036`, and `M2-001` `INTEGRATED`.
+- **Merged-main verification:** full 11-stage `tools/verify.sh` passed on `8e55baf` in 72s (433 tests across workspace + `leveldb-storage`).
+- **Next:** M2 step two — render decoded server columns with runtime-loaded vanilla assets from the user's own `1.21.51.1` game files (auto-detect/`--game-dir`, resource-pack layering, block palette/state textures, biome colors, lighting, fluids, sky); `M1-006` official BDS acceptance remains blocked; live Microsoft sign-in remains user-interactive.
+
+
 ## 2026-12-31 — M2-001 Round 2 fixes: bounded decoded store and poll drain cadence (PR #53)
 
 - **Decoded chunk memory budget:** added `ChunkColumn::estimated_bytes` (inline storage + biome/subchunk heap buffers + block-entity NBT) in `bol-world`; replaced the client's unbounded decoded map with `ServerChunkStore`, a FIFO bounded by 4096 columns and 128 MiB estimated decoded bytes that evicts the oldest-inserted column (not the lowest coordinate). Unit tests cover insertion-order eviction, byte budget, count cap, and replacement refresh.

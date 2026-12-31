@@ -1,9 +1,9 @@
-# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-005`, `M1-007` merged; `M1-008` ready; `M1-006` blocked on BDS / live sign-in)
+# HANDOVER — M1 complete except live BDS (`M1-001`..`M1-005`, `M1-007`, `M1-008` merged; `M1-006` blocked); M2 started (`M2-001` merged)
 
 **Date:** 2026-12-31
-**Main verified at:** `c24230a` (docs sync for M1-005; 11-stage `tools/verify.sh` passed 73s)
+**Main verified at:** `8e55baf` (M2-001 merge; 11-stage `tools/verify.sh` passed on merged `main` in 72s, 433 tests)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `feat/raknet-security-cookie` (RakNet security-cookie handshake + negative client GUID; ready for verify/merge).
+**Active branch:** `docs/m2-001-integrated` (docs sync: M1-008, IMPL-034..036, M2-001 -> `INTEGRATED`; next M2 rendering increment on a feature branch).
 
 ## 1. What is done and verified
 
@@ -66,7 +66,8 @@
 - **Docs:** `EV-054`; parity SYS-02/03/04/08/17; task-registry `M1-005`; README; roadmap; workspace architecture; `UNK-010` partial update.
 - **Limitations / pending:** live sign-in with the user's legitimate Microsoft account requires user interaction; online `clientData` full skin/device field parity unverified/unimplemented; strict online server `DeviceOS` policy unverified; OAuth revocation endpoint not implemented; official BDS online-mode acceptance remains `M1-006`.
 
-### M1-008: RakNet security-cookie handshake + negative client GUID (ready for integration)
+### M1-008: RakNet security-cookie handshake + negative client GUID (merged, PR #67)
+- **Merge:** PR #67 merged as `8fc9f02`; CI green; branch deleted.
 - **Branch:** `feat/raknet-security-cookie` off `main@c24230a`.
 - **Trigger:** live third-party server `play.rlmc.ir:19132` (MOTD `1.26.70` / protocol `2259`) negotiates RakNet with `use_security=1`. Vanilla-modern/go-raknet servers send a per-connection cookie in `OpenConnectionReply1` and require it echoed with a 5-byte security prefix in `OpenConnectionRequest2`; go-raknet also rejects `ClientGUID >= 0` in OCR2 (blocking the IP briefly on error).
 - **`bol-raknet`:** `OfflinePacket::OpenConnectionReply1` carries `cookie: Option<u32>` (encoded only when `use_security`), `OpenConnectionRequest2` carries `cookie: Option<u32>` (4-byte BE cookie + reserved 0 byte before server address), and `OfflinePacket::decode_ocr2(bytes, server_has_security)` decodes the security prefix; `ClientSession` stores the Reply1 cookie and echoes it in Request2 instead of closing with `unsupported RakNet security flag`. Tests: `secure_reply1_and_ocr2_roundtrip_with_cookie` (32-byte secure Reply1, 39-byte IPv4 OCR2) and `security_cookie_reply1_is_echoed_in_ocr2` (`bol-raknet` 14 lib).
@@ -75,12 +76,20 @@
 - **Docs/evidence:** `EV-055` (security-cookie/negative-GUID wire + go-raknet source + live probe), `EV-056`/`UNK-013` (third-party pack stall), task-registry `M1-008`, parity SYS-01, README, roadmap, PROGRESS.
 - **Limitations:** server-side pack stall and `auth1` disconnect unresolved; encrypted pack decryption still unimplemented; official BDS `M1-006` still blocked.
 
+### M2-001: Server `LevelChunk` streaming, network chunk decoding, and client drain (merged, PR #53)
+- **Merge:** `arena/ada16544-bol-rust` merged as PR #53 (`8e55baf`) after three review rounds; CI green; full 11-stage `tools/verify.sh` passed on merged `main` (72s, 433 tests).
+- **`bol-session`:** `LevelChunk` capture in `Spawning`/`Playing` with bounded queue (`MAX_PENDING_CHUNKS = 4096`, `ChunkQueueOverflow`) and aggregate payload byte budget (`MAX_PENDING_CHUNK_BYTES = 64 MiB`, `ChunkQueueBytesExceeded`); `take_chunks`/`pending_chunks`/`pending_chunk_bytes` on `GameClientSession` + `ClientConnection`; `ClientConnection::poll` receive loop is deadline-bound and returns at the half-budget chunk drain threshold (32 MiB) so the worker drains during continuous chunk traffic.
+- **`bol-world`:** network framing verified against pinned PMMP `5.24.0` `ChunkSerializer.php`: concatenated subchunks v8/v9 (`SubChunk::decode_prefix`), per-dimension network biome palette sections (Overworld 24, Nether 8, End 16; `(bpb << 1) + 1` header, packed YZX `u32` LE words, zigzag-varint palette count/IDs), one border-block count byte (must be `0`, else `ChunkError::UnsupportedBorderBlocks`), then Network LE NBT block entities (16 MiB cap); `BiomeSection::decode_network`/`encode_network`, `Data3D::from_network_sections`, `chunk_from_network_payload`, `ChunkColumn::encode_network_payload`, and `ChunkColumn::estimated_bytes`.
+- **`bol-client`:** background worker drains chunks every poll (`ServerMessage::Chunks`); `app.rs` decodes into bounded FIFO `ServerChunkStore` (4096 columns / 128 MiB estimated decoded bytes, oldest-inserted eviction), skips sentinel subchunk counts, and logs received/decoded/failed/subchunk/block-entity/retained-byte totals; real-window `server_smoke` test `client_drains_and_decodes_streamed_server_chunks` streams a synthetic runtime-palette v8 chunk from the fake server.
+- **Docs/evidence:** `EV-059`, `M2-001`, parity `SYS-06`/`SYS-08`, `PROGRESS`.
+- **Limitations / next:** live-BDS wire confirmation and heightmap/sentinel semantics remain pending (`M1-006`); decoded columns are stored but not yet rendered. Next M2 step: render decoded server columns with runtime-loaded vanilla assets from the user's own game files.
+
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
-| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` ready for integration (security cookie + negative GUID); `M1-006` blocked on BDS |
-| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress (only M1-006 blocked)**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` merged (PR #67, security cookie + negative GUID); `M1-006` blocked on official BDS |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); rendering decoded columns with runtime-loaded game assets is next |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
 | M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
@@ -96,15 +105,14 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 - **M1-005 Microsoft sign-in live verification**: deterministic fake-transport coverage is complete; live sign-in requires user interaction with their legitimate Microsoft account. `DeviceOS`/platform-profile policy on strict online servers and revocation endpoint remain unverified (`UNK-010`).
 - **Third-party protocol-2259 server (`play.rlmc.ir:19132`) pack stall (`UNK-013`)**: both our client and reference gophertunnel stall after 7 encrypted pack DataInfos; skipping packs triggers server echo `Connection to auth1 failed: Packet processing error`; server was temporarily unreachable via UDP at end of session. Not an official BDS.
 - **Visual checks**: real-window rendering tests run on the host's `radeonsi` GL; checks needing human visual judgment or a real Bedrock client remain user-side.
-- **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (no open PR); treat as unreviewed and do not merge blindly.
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
 - **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
 
 ## 4. Exact next task
 
-1. Run full 11-stage `tools/verify.sh` on `feat/raknet-security-cookie`, commit/push/PR #?, merge when green, then docs sync (`M1-008` -> `INTEGRATED`).
-2. Ask the user to complete live Microsoft device-code sign-in with their legitimate account (`bol-client --online --server ...`), recording the online-mode acceptance result; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate `UNK-013` (pack-chunk stall/auth1 disconnect) without bypassing auth.
-3. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence (both offline and online mode).
+1. **M2 step two — render decoded server columns with runtime-loaded vanilla assets**: load the user's own Bedrock `1.21.51` game files at runtime (auto-detect `/home/amirhossein/.local/share/bedrock-on-linux/games/uwp/1.21.51.1/data` or a `--game-dir` flag), layer vanilla resource packs into `bol-assets::PackStack`/terrain atlas, map runtime block palette/state IDs from `StartGame` to block textures/models, mesh streamed `ChunkColumn`s, and render them in place of the demo scene. Never commit Mojang assets.
+2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; capture real `LevelChunk` payloads to confirm network framing/heightmap/sentinel semantics plus pack transfer/`StartGame`/persistence evidence (offline and online mode).
+3. **M1-005 live sign-in / `UNK-013`**: ask the user to complete Microsoft device-code sign-in with their legitimate account when needed; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate the third-party pack-chunk stall/auth1 disconnect without bypassing auth.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
 
 ## 5. Useful context
