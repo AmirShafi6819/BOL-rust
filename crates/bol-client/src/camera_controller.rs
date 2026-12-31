@@ -98,6 +98,7 @@ impl CameraController {
                 | KeyCode::Space
                 | KeyCode::ShiftLeft
                 | KeyCode::ShiftRight
+                | KeyCode::ControlLeft
         );
         if !mapped {
             return;
@@ -136,6 +137,12 @@ impl CameraController {
         let sneak = self.pressed.contains(&KeyCode::ShiftLeft)
             || self.pressed.contains(&KeyCode::ShiftRight);
         (-right, forward, jump, sneak)
+    }
+
+    /// Whether the sprint key (left Control) is held.
+    #[must_use]
+    pub fn sprint_held(&self) -> bool {
+        self.pressed.contains(&KeyCode::ControlLeft)
     }
 
     /// Applies a raw mouse motion delta (in device counts) to `camera`'s yaw
@@ -440,5 +447,15 @@ mod tests {
         let controller = CameraController::with_tuning(12.0, 0.01);
         assert_eq!(controller.move_speed(), 12.0);
         assert_eq!(controller.mouse_sensitivity(), 0.01);
+    }
+
+    #[test]
+    fn left_control_is_the_sprint_key() {
+        let mut controller = CameraController::new();
+        assert!(!controller.sprint_held());
+        controller.set_key(KeyCode::ControlLeft, true);
+        assert!(controller.sprint_held());
+        controller.clear_keys();
+        assert!(!controller.sprint_held());
     }
 }

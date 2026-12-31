@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use bol_mesh::PackedChunkVertex;
-use bol_mesh::mesher::{BlockRenderLayer, SubChunkMesh, SubChunkNeighbors, mesh_subchunk};
+use bol_mesh::mesher::{
+    BlockRenderLayer, BlockShape, ModelBox, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
+};
 use bol_protocol::{UBlockPos, UpdateBlock};
 use bol_render::renderer::PlacedSubChunk;
 use bol_world::ChunkColumn;
@@ -193,6 +195,12 @@ impl ServerChunkStore {
             .get(&sy)?
             .layers
             .first()
+    }
+
+    /// Whether the chunk column containing the block coordinates is loaded.
+    pub(crate) fn has_column_at(&self, x: i32, z: i32) -> bool {
+        self.columns
+            .contains_key(&[x.div_euclid(16), z.div_euclid(16)])
     }
 
     /// Returns the layer-0 palette entry at world block coordinates.
@@ -454,6 +462,34 @@ impl ServerChunkStore {
     }
 }
 
+/// Blocks without a collision box that the registry still renders as cubes.
+fn is_passable(name: &str) -> bool {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(
+        short,
+        "water"
+            | "flowing_water"
+            | "lava"
+            | "flowing_lava"
+            | "bubble_column"
+            | "ladder"
+            | "vine"
+            | "fire"
+            | "soul_fire"
+            | "lever"
+            | "redstone_wire"
+            | "trip_wire"
+            | "portal"
+            | "end_portal"
+    ) || short == "torch"
+        || short.ends_with("_torch")
+        || short.ends_with("rail")
+        || short.ends_with("_button")
+        || short.ends_with("_sign")
+        || short.ends_with("_vines")
+        || short.ends_with("_vine")
+}
+
 /// Read-only world view over the bounded server chunk store and active block
 /// visuals, providing block queries, raycasting, and collision sampling for
 /// player physics and block interaction.
@@ -478,16 +514,47 @@ impl<'a> ServerWorldView<'a> {
         self.store.block_runtime_id(x, y, z)
     }
 
-    /// Whether the block at world coordinates is solid for collision and
-    /// raycast targeting.
-    pub(crate) fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+    /// Collision boxes of one block, in 1/16-block units. Empty for air,
+    /// liquids, plants, and other blocks a player passes through.
+    fn block_boxes(&self, x: i32, y: i32, z: i32) -> Vec<ModelBox> {
+        let Some(entry) = self.store.block_entry(x, y, z) else {
+            return Vec::new();
+        };
+        let info = self.visuals.resolve(entry);
+        if info.layer == BlockRenderLayer::Air
+            || self.visuals.block_name(entry).is_some_and(is_passable)
+        {
+            return Vec::new();
+        }
+        match info.shape {
+            BlockShape::Cube => vec![ModelBox::FULL],
+            BlockShape::Cross => Vec::new(),
+            BlockShape::Boxes(model) => model.boxes().to_vec(),
+        }
+    }
+
+    /// Whether the block has any collision box.
+    #[cfg(test)]
+    fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        !self.block_boxes(x, y, z).is_empty()
+    }
+
+    /// Whether the crosshair can select the block: anything but air and
+    /// liquids, including plants and glass.
+    pub(crate) fn is_targetable(&self, x: i32, y: i32, z: i32) -> bool {
         let Some(entry) = self.store.block_entry(x, y, z) else {
             return false;
         };
-        matches!(
-            self.visuals.resolve(entry).layer,
-            BlockRenderLayer::Opaque | BlockRenderLayer::Cutout
-        )
+        self.visuals.resolve(entry).layer != BlockRenderLayer::Air && !self.is_liquid_at(x, y, z)
+    }
+
+    fn is_liquid_at(&self, x: i32, y: i32, z: i32) -> bool {
+        self.is_water_at(x, y, z)
+            || matches!(
+                self.block_name(x, y, z)
+                    .map(|name| name.strip_prefix("minecraft:").unwrap_or(name)),
+                Some("lava" | "flowing_lava")
+            )
     }
 
     /// Whether the block at world coordinates is air (including air variants).
@@ -516,7 +583,7 @@ impl<'a> ServerWorldView<'a> {
         short == "ladder" || short == "vine" || short == "scaffolding" || short.ends_with("_vine")
     }
 
-    /// Returns full-cube collision AABBs intersecting the broadphase box.
+    /// Returns shape-accurate collision AABBs intersecting the broadphase box.
     pub(crate) fn collision_aabbs(
         &self,
         min: bol_physics::Vec3f,
@@ -538,10 +605,17 @@ impl<'a> ServerWorldView<'a> {
         for y in y0..=y1 {
             for z in z0..=z1 {
                 for x in x0..=x1 {
-                    if self.is_solid(x, y, z) {
+                    for model_box in self.block_boxes(x, y, z) {
+                        let corner = |sixteenths: [u8; 3]| {
+                            bol_physics::Vec3f::new(
+                                x as f32 + f32::from(sixteenths[0]) / 16.0,
+                                y as f32 + f32::from(sixteenths[1]) / 16.0,
+                                z as f32 + f32::from(sixteenths[2]) / 16.0,
+                            )
+                        };
                         out.push(bol_physics::Aabb::new(
-                            bol_physics::Vec3f::new(x as f32, y as f32, z as f32),
-                            bol_physics::Vec3f::new((x + 1) as f32, (y + 1) as f32, (z + 1) as f32),
+                            corner(model_box.min),
+                            corner(model_box.max),
                         ));
                     }
                 }
@@ -552,7 +626,7 @@ impl<'a> ServerWorldView<'a> {
 
     /// Casts a ray from `origin` in the Bedrock look direction described by
     /// `yaw_deg` and `pitch_deg` (Bedrock degrees: yaw `0` faces `+Z` and
-    /// positive pitch looks down) and returns the first solid block hit within
+    /// positive pitch looks down) and returns the first targetable block hit within
     /// `max_distance`, together with the hit face (`0` down, `1` up, `2`
     /// north, `3` south, `4` west, `5` east) and runtime ID.
     pub(crate) fn raycast_block(
@@ -631,7 +705,7 @@ impl<'a> ServerWorldView<'a> {
             if distance > max_distance {
                 return None;
             }
-            if self.is_solid(x, y, z) {
+            if self.is_targetable(x, y, z) {
                 let runtime_id = self.block_runtime_id(x, y, z).unwrap_or(0);
                 return Some((UBlockPos::new(x, y, z), last_face, runtime_id));
             }
@@ -1175,5 +1249,52 @@ mod tests {
         assert!(scene.truncated);
         assert_eq!(scene.entries.len(), 1);
         assert_eq!(scene.processed_candidates, 2);
+    }
+
+    #[test]
+    fn passable_names_do_not_swallow_solid_blocks() {
+        for name in [
+            "minecraft:torch",
+            "minecraft:golden_rail",
+            "minecraft:water",
+        ] {
+            assert!(is_passable(name), "{name}");
+        }
+        for name in [
+            "minecraft:stone",
+            "minecraft:glass",
+            "minecraft:ice",
+            "minecraft:trapdoor",
+        ] {
+            assert!(!is_passable(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn liquids_are_neither_solid_nor_targetable() {
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(1, 1, 1, VANILLA_WATER)),
+        );
+        store.insert(
+            [1, 0],
+            column_with_storage(1, 0, 0, storage_with_block(1, 1, 1, VANILLA_STONE)),
+        );
+        let visuals = visuals();
+        let view = ServerWorldView::new(&store, &visuals);
+        assert!(view.block_boxes(1, 1, 1).is_empty());
+        assert!(!view.is_targetable(1, 1, 1));
+        assert_eq!(view.block_boxes(17, 1, 1), vec![ModelBox::FULL]);
+        assert!(view.is_targetable(17, 1, 1));
+    }
+
+    #[test]
+    fn column_presence_handles_negative_coordinates() {
+        let mut store = ServerChunkStore::new();
+        store.insert([-1, 0], test_column(-1, 0));
+        assert!(store.has_column_at(-1, 15));
+        assert!(!store.has_column_at(0, 0));
+        assert!(!store.has_column_at(-17, 0));
     }
 }

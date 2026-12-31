@@ -28,8 +28,8 @@ use bol_core::{ChunkPos, DimensionId};
 use bol_physics::{PlayerController, PlayerState, StepInput};
 use bol_protocol::{
     InputFlags65, InventoryTransaction, InventoryTransactionData, ItemStack, ItemStackWrapper,
-    PlayerAction, PlayerAuthInput, UBlockPos, input_flag, item_use_action, player_action,
-    predicted_result, trigger_type,
+    MovePlayer, MovePlayerMode, PlayerAction, PlayerAuthInput, UBlockPos, input_flag,
+    item_use_action, player_action, predicted_result, trigger_type,
 };
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
@@ -80,8 +80,11 @@ const SKY_FOG_START: f32 = 48.0;
 const SKY_FOG_END: f32 = 160.0;
 /// Maximum candidate subchunks meshed per frame during scene rebuilding.
 const SCENE_MESH_STEP_CANDIDATES: usize = 8;
-/// Player eye height above the feet, in blocks.
-const PLAYER_EYE_HEIGHT: f32 = 1.62;
+/// Offset between the feet position used by local physics and the eye-level
+/// position Bedrock puts on the wire for players (`StartGame`, `MovePlayer`,
+/// `CorrectPlayerMovePrediction`, `PlayerAuthInput`). It does not change with
+/// the pose.
+const NETWORK_POSITION_OFFSET: f32 = 1.62;
 /// Bedrock server simulation tick rate (`20` TPS).
 const SIMULATION_TICKS_PER_SECOND: f32 = 20.0;
 /// Maximum player simulation ticks advanced in one rendered frame.
@@ -538,6 +541,10 @@ struct ClientApp {
     gameplay: GameplayState,
     player: Option<PlayerController>,
     player_runtime_id: u64,
+    /// Set after a teleport until it is acknowledged to the server.
+    pending_teleport_ack: bool,
+    /// Sprint state of the previous tick, for transition flags.
+    was_sprinting: bool,
     session_playing: bool,
     server_tick: u64,
     tick_accumulator: f32,
@@ -585,6 +592,8 @@ impl ClientApp {
             gameplay: GameplayState::default(),
             player: None,
             player_runtime_id: 0,
+            pending_teleport_ack: false,
+            was_sprinting: false,
             session_playing: false,
             server_tick: 0,
             tick_accumulator: 0.0,
@@ -725,7 +734,7 @@ impl ClientApp {
             GameSessionEvent::CorrectPlayerMovePrediction(prediction) => {
                 if let Some(player) = self.player.as_mut() {
                     let applied = player.apply_server_correction(
-                        prediction.position,
+                        feet_from_network(prediction.position),
                         prediction.delta,
                         prediction.on_ground,
                     );
@@ -739,6 +748,7 @@ impl ClientApp {
                     );
                 }
             }
+            GameSessionEvent::MovePlayer(movement) => self.apply_move_player(&movement),
             GameSessionEvent::Text(packet) => {
                 self.gameplay.on_text(&packet);
                 if let Some(line) = self.gameplay.chat.lines().last() {
@@ -943,10 +953,10 @@ impl ClientApp {
         self.server_scene_dirty = false;
         self.server_scene_center = None;
         self.server_scene_job = None;
-        self.pending_spawn_view =
-            Some((start_game.player_position, start_game.yaw, start_game.pitch));
+        let feet = feet_from_network(start_game.player_position);
+        self.pending_spawn_view = Some((feet, start_game.yaw, start_game.pitch));
         let mut controller = PlayerController::new(PlayerState::default());
-        controller.reset_to_spawn(start_game.player_position, start_game.yaw, start_game.pitch);
+        controller.reset_to_spawn(feet, start_game.yaw, start_game.pitch);
         self.player = Some(controller);
         self.player_runtime_id = start_game.entity_runtime_id;
         println!(
@@ -1408,12 +1418,42 @@ impl ClientApp {
         true
     }
 
+    /// Applies an authoritative `MovePlayer` for the local player and, for
+    /// teleports, arms the acknowledgement sent with the next input tick.
+    /// Without it a server keeps discarding movement after a teleport.
+    fn apply_move_player(&mut self, movement: &MovePlayer) {
+        if movement.entity_runtime_id != self.player_runtime_id
+            || movement.mode == MovePlayerMode::Rotation
+        {
+            return;
+        }
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let feet = feet_from_network(movement.position);
+        if !player.apply_server_correction(feet, [0.0; 3], movement.on_ground) {
+            eprintln!("bol-client: ignoring out-of-range MovePlayer position");
+            return;
+        }
+        self.pending_spawn_view = Some((feet, movement.yaw, movement.pitch));
+        if matches!(
+            movement.mode,
+            MovePlayerMode::Teleport | MovePlayerMode::Reset
+        ) {
+            self.pending_teleport_ack = true;
+        }
+    }
+
     fn raycast_target(&self) -> Option<(UBlockPos, i32, u32)> {
         let player = self.player.as_ref()?;
         let visuals = self.block_visuals.as_ref()?;
         let camera = self.renderer.as_ref().map(|renderer| *renderer.camera())?;
         let state = player.state();
-        let origin = [state.pos.x, state.pos.y + PLAYER_EYE_HEIGHT, state.pos.z];
+        let origin = [
+            state.pos.x,
+            state.pos.y + state.pose.eye_height(),
+            state.pos.z,
+        ];
         let (yaw_deg, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
         ServerWorldView::new(&self.received_chunks, visuals).raycast_block(
             origin,
@@ -1463,7 +1503,7 @@ impl ClientApp {
                 block_face: face,
                 hotbar_slot: i32::from(hotbar_slot),
                 item_in_hand: ItemStackWrapper::new(0, item),
-                player_position: [state.pos.x, state.pos.y, state.pos.z],
+                player_position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
                 clicked_position: [0.5, 0.5, 0.5],
                 block_runtime_id: runtime_id,
                 client_prediction: predicted_result::SUCCESS,
@@ -1572,6 +1612,7 @@ impl ClientApp {
             jump,
             sneak,
             yaw_deg,
+            sprint: self.controller.sprint_held() && forward > 0.0 && !sneak,
             ..StepInput::default()
         };
         let mut outgoing = Vec::with_capacity(ticks as usize * 2);
@@ -1579,12 +1620,25 @@ impl ClientApp {
             let Some(visuals) = self.block_visuals.as_ref() else {
                 break;
             };
+            // Unloaded terrain has no collision; simulating there would make
+            // the player fall through the world and fight server corrections.
+            let Some(feet) = self.player.as_ref().map(|player| player.state().pos) else {
+                break;
+            };
+            if !self
+                .received_chunks
+                .has_column_at(feet.x.floor() as i32, feet.z.floor() as i32)
+            {
+                break;
+            }
             let view = ServerWorldView::new(&self.received_chunks, visuals);
+            let started_jump;
             let (previous, state) = {
                 let Some(player) = self.player.as_mut() else {
                     break;
                 };
                 let previous = player.state().pos;
+                started_jump = input.jump && player.state().on_ground;
                 player.step(input, &view);
                 (previous, player.state())
             };
@@ -1603,10 +1657,14 @@ impl ClientApp {
                 };
                 outgoing.push(action.encode());
             }
+            let was_sprinting = std::mem::replace(&mut self.was_sprinting, input.sprint);
             let frame = AuthInputFrame {
+                sprinting: input.sprint,
+                was_sprinting,
+                started_jump,
                 yaw_deg,
                 pitch_deg,
-                position: [state.pos.x, state.pos.y, state.pos.z],
+                position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
                 delta: [
                     state.pos.x - previous.x,
                     state.pos.y - previous.y,
@@ -1618,6 +1676,7 @@ impl ClientApp {
                 sneak,
                 horizontal_collision: state.horizontal_collision,
                 vertical_collision: state.vertical_collision,
+                handled_teleport: std::mem::take(&mut self.pending_teleport_ack),
                 tick: self.server_tick,
             };
             match build_player_auth_input(&frame).encode() {
@@ -1659,7 +1718,11 @@ impl ClientApp {
         if let Some(player) = self.player.as_ref() {
             let (_, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
             let state = player.state();
-            camera.position = Vec3::new(state.pos.x, state.pos.y + PLAYER_EYE_HEIGHT, state.pos.z);
+            camera.position = Vec3::new(
+                state.pos.x,
+                state.pos.y + state.pose.eye_height(),
+                state.pos.z,
+            );
             if let Some(player) = self.player.as_mut() {
                 player.set_pitch_deg(pitch_deg);
             }
@@ -2154,8 +2217,29 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Converts a player position from the wire (eye level) to feet level.
+fn feet_from_network(position: [f32; 3]) -> [f32; 3] {
+    [
+        position[0],
+        position[1] - NETWORK_POSITION_OFFSET,
+        position[2],
+    ]
+}
+
+/// Converts a feet-level position to the eye-level position sent on the wire.
+fn network_from_feet(position: [f32; 3]) -> [f32; 3] {
+    [
+        position[0],
+        position[1] + NETWORK_POSITION_OFFSET,
+        position[2],
+    ]
+}
+
 /// One client simulation tick's data for an outgoing `PlayerAuthInput`.
 struct AuthInputFrame {
+    sprinting: bool,
+    was_sprinting: bool,
+    started_jump: bool,
     yaw_deg: f32,
     pitch_deg: f32,
     position: [f32; 3],
@@ -2166,6 +2250,7 @@ struct AuthInputFrame {
     sneak: bool,
     horizontal_collision: bool,
     vertical_collision: bool,
+    handled_teleport: bool,
     tick: u64,
 }
 
@@ -2199,6 +2284,22 @@ fn build_player_auth_input(frame: &AuthInputFrame) -> PlayerAuthInput {
     }
     if frame.vertical_collision {
         flags.set(input_flag::VERTICAL_COLLISION);
+    }
+    if frame.sprinting {
+        flags.set(input_flag::SPRINTING);
+    }
+    // Servers such as PocketMine-MP act on the transitions, not the held state.
+    if frame.sprinting && !frame.was_sprinting {
+        flags.set(input_flag::START_SPRINTING);
+    }
+    if !frame.sprinting && frame.was_sprinting {
+        flags.set(input_flag::STOP_SPRINTING);
+    }
+    if frame.started_jump {
+        flags.set(input_flag::START_JUMPING);
+    }
+    if frame.handled_teleport {
+        flags.set(input_flag::HANDLED_TELEPORT);
     }
     let yaw = frame.yaw_deg.to_radians();
     let pitch = frame.pitch_deg.to_radians();
@@ -2290,7 +2391,11 @@ fn camera_pose_from_spawn(
     pitch_degrees: f32,
 ) -> (Vec3, f32, f32) {
     (
-        Vec3::new(position[0], position[1] + 1.62, position[2]),
+        Vec3::new(
+            position[0],
+            position[1] + NETWORK_POSITION_OFFSET,
+            position[2],
+        ),
         yaw_degrees.to_radians() + std::f32::consts::PI,
         -pitch_degrees.to_radians(),
     )
@@ -2425,6 +2530,9 @@ mod tests {
     #[test]
     fn auth_input_uses_bedrock_degrees_and_unit_camera_orientation() {
         let frame = AuthInputFrame {
+            sprinting: false,
+            was_sprinting: true,
+            started_jump: true,
             yaw_deg: 90.0,
             pitch_deg: 0.0,
             position: [1.0, 2.0, 3.0],
@@ -2435,6 +2543,7 @@ mod tests {
             sneak: true,
             horizontal_collision: true,
             vertical_collision: true,
+            handled_teleport: true,
             tick: 7,
         };
         let packet = build_player_auth_input(&frame);
@@ -2466,6 +2575,17 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-5);
         let encoded = packet.encode().expect("pure auth input encodes");
         let decoded = PlayerAuthInput::decode(&encoded).expect("roundtrip");
+        for flag in [input_flag::STOP_SPRINTING, input_flag::START_JUMPING] {
+            assert_ne!(decoded.input_data.low & (1 << flag), 0, "flag {flag}");
+        }
+        assert_eq!(
+            decoded.input_data.low & (1 << input_flag::START_SPRINTING),
+            0
+        );
+        assert_ne!(
+            decoded.input_data.low & (1 << input_flag::HANDLED_TELEPORT),
+            0
+        );
         assert_eq!(decoded, packet);
     }
 
@@ -2739,5 +2859,12 @@ mod tests {
         assert!(err.contains("--game-dir requires a non-empty path"));
         let err = AppConfig::parse_args(["--game-dir"]).unwrap_err();
         assert!(err.contains("--game-dir requires a directory"));
+    }
+
+    #[test]
+    fn network_positions_are_eye_level() {
+        let feet = feet_from_network([4.0, 65.62, -2.0]);
+        assert!((feet[1] - 64.0).abs() < 1e-4);
+        assert!((network_from_feet(feet)[1] - 65.62).abs() < 1e-4);
     }
 }

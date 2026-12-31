@@ -37,14 +37,14 @@ use bol_protocol::{
     ContainerSetData, CorrectPlayerMovePrediction, CraftingData, DISCONNECT_ID, Disconnect,
     INVENTORY_CONTENT_ID, INVENTORY_SLOT_ID, ITEM_STACK_RESPONSE_ID, InventoryContent,
     InventorySlot, ItemStackResponsePacket, LEVEL_CHUNK_ID, Login, MAX_RESOURCE_PACK_CHUNK_BYTES,
-    MODAL_FORM_REQUEST_ID, ModalFormRequest, NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID,
-    PlayStatus, ProtocolError, RESOURCE_PACK_CHUNK_DATA_ID, RESOURCE_PACK_DATA_INFO_ID,
-    RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
-    ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
-    ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SERVER_TO_CLIENT_HANDSHAKE_ID, SET_TIME_ID, SET_TITLE_ID, START_GAME_ID,
-    ServerToClientHandshake, SetLocalPlayerAsInitialized, SetTime, SetTitle, TEXT_ID,
-    TOAST_REQUEST_ID, TextPacket, ToastRequest, UPDATE_BLOCK_ID, UpdateBlock,
+    MODAL_FORM_REQUEST_ID, MOVE_PLAYER_ID, ModalFormRequest, MovePlayer, NETWORK_SETTINGS_ID,
+    NetworkSettings, PLAY_STATUS_ID, PlayStatus, ProtocolError, RESOURCE_PACK_CHUNK_DATA_ID,
+    RESOURCE_PACK_DATA_INFO_ID, RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius,
+    RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
+    ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
+    ResourcePackStack, ResourcePacksInfo, SERVER_TO_CLIENT_HANDSHAKE_ID, SET_TIME_ID, SET_TITLE_ID,
+    START_GAME_ID, ServerToClientHandshake, SetLocalPlayerAsInitialized, SetTime, SetTitle,
+    TEXT_ID, TOAST_REQUEST_ID, TextPacket, ToastRequest, UPDATE_BLOCK_ID, UpdateBlock,
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -221,6 +221,8 @@ pub enum GameSessionEvent {
     SetTime(i32),
     /// Server sent an authoritative movement correction (`0xA1`).
     CorrectPlayerMovePrediction(Box<CorrectPlayerMovePrediction>),
+    /// Authoritative player movement or teleport.
+    MovePlayer(Box<MovePlayer>),
     /// Server sent chat, system, or translated text (`0x09`).
     Text(Box<TextPacket>),
     /// Server opened a container window (`0x2E`).
@@ -734,6 +736,16 @@ impl GameClientSession {
                     events.push(GameSessionEvent::CorrectPlayerMovePrediction(Box::new(
                         CorrectPlayerMovePrediction::decode(&pkt)?,
                     )));
+                }
+                MOVE_PLAYER_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::MovePlayer(Box::new(MovePlayer::decode(
+                        &pkt,
+                    )?)));
                 }
                 TEXT_ID
                     if matches!(
@@ -1633,6 +1645,33 @@ mod tests {
         assert_eq!(
             outcome.events[11],
             GameSessionEvent::CommandOutput(Box::new(output))
+        );
+    }
+
+    #[test]
+    fn move_player_is_surfaced_once_spawning() {
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let movement = MovePlayer {
+            entity_runtime_id: 7,
+            position: [1.0, 65.62, 2.0],
+            pitch: 0.0,
+            yaw: 90.0,
+            head_yaw: 90.0,
+            mode: bol_protocol::MovePlayerMode::Teleport,
+            on_ground: true,
+            ridden_entity_runtime_id: 0,
+            teleport_cause: 1,
+            teleport_source_entity_type: 0,
+            tick: 3,
+        };
+        let batch = server_batch.encode_batch(&[&movement.encode()]).unwrap();
+        client.phase = GameSessionPhase::Spawning;
+        let outcome = client
+            .handle_game_payload_events(&batch, 1_700_000_100)
+            .unwrap();
+        assert_eq!(
+            outcome.events,
+            vec![GameSessionEvent::MovePlayer(Box::new(movement))]
         );
     }
 

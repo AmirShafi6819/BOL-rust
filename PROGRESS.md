@@ -753,3 +753,11 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - **Tests before full verify:** `cargo fmt --all -- --check` + workspace clippy `-D warnings` passed earlier; full `cargo test --workspace` passed (`444 passed`, `2 ignored` local game-data tests, 0 failed). Full 11-stage `tools/verify.sh` passed in 128s (`VERIFY_EXIT=0`, `/tmp/opencode/verify-pr68-integration.log`; 444 workspace tests + 56 `bol-world --features leveldb-storage` tests, 2 ignored local game-data tests, 0 failed; fmt, workspace clippy `-D warnings`, layer/public-tree guards, builds, hardware-GL 5-frame smoke).
 - **Docs/evidence:** `EV-068` (movement/controller/auth input/corrections), `EV-069` (gameplay codecs/events/state/app), task-registry `M3-001`/`M4-001`, parity `SYS-10`/`SYS-13` + PR #68 note, ADR-0010, HANDOVER.
 - **Limitations:** no live BDS/server gameplay verification (`M1-006` still blocked); HUD/chat/inventory/forms are maintained as state + logged events with no native rendered UI yet; no encrypted-pack decryption; movement/simulation simplified beyond this controller slice (no sprint input, no full pose/vehicle/entity physics); live Microsoft sign-in still user-dependent; full gameplay parity remains `0 / 17` verified rows.
+
+## Network movement correctness and RakNet reliability (M1-008 / M3-002 / M3-003)
+
+- RakNet: retransmission timeout floor (100 ms) with exponential backoff and Karn's algorithm; duplicate reliable frames are dropped before split reassembly.
+- Player positions on the wire are eye level (`PocketMine-MP 5.24.0`: `Player::getOffsetPosition`, `InGamePacketHandler::handlePlayerAuthInput`) `[VERIFIED]`; the client now converts both ways.
+- `MovePlayer` is surfaced by the session and applied by the client; teleports are acknowledged with `HandledTeleport`.
+- Collision follows block shapes; plants, liquids, and climbables no longer collide. Prediction waits for the player's chunk. Sprint (left Control) and sprint/jump transition flags are sent.
+- Not verified against a live server. Raycasting still tests whole block cells rather than model boxes.

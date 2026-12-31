@@ -256,6 +256,10 @@ fn format_connection_event(attempt: u32, event: &ConnectionEvent) -> String {
             GameSessionEvent::SetTime(time) => {
                 format!("bol-client: server: [attempt {attempt}] SetTime {time}")
             }
+            GameSessionEvent::MovePlayer(movement) => format!(
+                "move player runtime_id={} mode={:?}",
+                movement.entity_runtime_id, movement.mode
+            ),
             GameSessionEvent::CorrectPlayerMovePrediction(correction) => format!(
                 "bol-client: server: [attempt {attempt}] move correction to ({:.2}, {:.2}, {:.2}) tick {}",
                 correction.position[0],
