@@ -494,6 +494,14 @@ impl InventoryState {
     /// Applies `ContainerOpen`.
     pub fn apply_open(&mut self, packet: &ContainerOpen) {
         let window_id = u32::from(packet.window_id);
+        if window_id != WINDOW_ID_INVENTORY
+            && self
+                .windows
+                .get(&window_id)
+                .is_some_and(|w| w.container_type.is_some())
+        {
+            self.windows.remove(&window_id);
+        }
         let window = self
             .windows
             .entry(window_id)
@@ -1116,6 +1124,31 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn reopening_window_drops_old_properties() {
+        let mut inventory = InventoryState::default();
+        let open = ContainerOpen {
+            window_id: 3,
+            container_type: 0,
+            container_position: UBlockPos::new(0, 0, 0),
+            container_entity_unique_id: -1,
+        };
+        inventory.apply_open(&open);
+        inventory
+            .apply_set_data(&ContainerSetData {
+                window_id: 3,
+                property: 1,
+                value: 8,
+            })
+            .unwrap();
+        inventory.apply_open(&open);
+        assert!(inventory.window(3).unwrap().properties.is_empty());
+        assert_eq!(
+            inventory.window(0).unwrap().slots.len(),
+            MAIN_INVENTORY_SLOTS
+        );
     }
 
     #[test]
