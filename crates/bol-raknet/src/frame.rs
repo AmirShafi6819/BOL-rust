@@ -238,10 +238,13 @@ impl FrameSet {
         if !(0x80..=0x8F).contains(&self.header) {
             return Err(RakNetError::UnknownPacketId(self.header));
         }
+        for frame in &self.frames {
+            frame.checked_bit_len()?;
+        }
         w.write_u8(self.header);
         w.write_u24_le(self.seq_num);
         for frame in &self.frames {
-            frame.encode(w)?;
+            frame.write_body(w, (frame.body.len() * 8) as u16);
         }
         Ok(())
     }
@@ -269,6 +272,15 @@ impl FrameSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_tail_frame_does_not_emit_a_partial_datagram() {
+        let mut set = FrameSet::decode(&[0x84, 0, 0, 0, 0, 0, 8, 1, 0, 0, 8, 2]).unwrap();
+        set.frames[1].body.resize(8192, 0);
+        let mut w = ByteWriter::new();
+        assert!(set.encode(&mut w).is_err());
+        assert!(w.is_empty());
+    }
 
     #[test]
     fn invalid_split_leaves_writer_untouched() {
