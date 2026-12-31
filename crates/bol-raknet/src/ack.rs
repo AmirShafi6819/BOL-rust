@@ -94,6 +94,9 @@ impl AckPacket {
             }
             ranges.push(SeqRange { min, max });
         }
+        if !r.is_empty() {
+            return Err(bol_codec::CodecError::TrailingBytes(r.remaining()).into());
+        }
         Ok(Self { is_ack, ranges })
     }
 }
@@ -101,6 +104,15 @@ impl AckPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ack_datagrams_require_exact_consumption() {
+        for id in [0xa0, 0xc0] {
+            let bytes = [id, 0, 1, 1, 7, 0, 0, 9];
+            assert!(AckPacket::decode(&bytes[..7], 1).is_ok());
+            assert!(AckPacket::decode(&bytes, 1).is_err());
+        }
+    }
 
     #[test]
     fn ack_nack_roundtrip_and_dos_rejection() {
