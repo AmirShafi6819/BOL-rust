@@ -66,10 +66,6 @@ impl PackArchive {
         let entries_total = u16_le(bytes, eocd + 10)?;
         let cd_size = u32_le(bytes, eocd + 12)?;
         let cd_offset = u32_le(bytes, eocd + 16)?;
-        let comment_len = u16_le(bytes, eocd + 20)?;
-        if eocd + EOCD_MIN_LEN + usize::from(comment_len) > bytes.len() {
-            return Err(archive_err("truncated end of central directory comment"));
-        }
         if disk_number != 0 || cd_start_disk != 0 || entries_on_disk != entries_total {
             return Err(archive_err("multi-disk archives are not supported"));
         }
@@ -376,9 +372,11 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
     }
     let earliest = bytes.len().saturating_sub(EOCD_MIN_LEN + 0xFFFF);
     let latest = bytes.len() - EOCD_MIN_LEN;
-    (earliest..=latest)
-        .rev()
-        .find(|&pos| bytes.get(pos..pos + 4) == Some(EOCD_SIGNATURE))
+    (earliest..=latest).rev().find(|&pos| {
+        bytes.get(pos..pos + 4) == Some(EOCD_SIGNATURE)
+            && u16_le(bytes, pos + 20)
+                .is_ok_and(|n| pos + EOCD_MIN_LEN + usize::from(n) == bytes.len())
+    })
 }
 
 fn u16_le(bytes: &[u8], offset: usize) -> Result<u16> {
@@ -470,6 +468,18 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out
+    }
+
+    #[test]
+    fn signature_inside_zip_comment_preserves_files() {
+        let mut bytes = build_zip(&[("a", b"data", false)]);
+        let n = bytes.len();
+        bytes[n - 2..].copy_from_slice(&24u16.to_le_bytes());
+        bytes.extend_from_slice(EOCD_SIGNATURE);
+        bytes.extend([0; 20]);
+        assert_eq!(PackArchive::parse(&bytes).unwrap().len(), 1);
+        bytes.pop();
+        assert!(PackArchive::parse(&bytes).is_err());
     }
 
     #[test]
