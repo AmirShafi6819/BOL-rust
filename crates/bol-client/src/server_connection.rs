@@ -335,8 +335,13 @@ fn format_connection_event(attempt: u32, event: &ConnectionEvent) -> String {
 }
 
 fn log_excerpt(text: &str, max_chars: usize) -> String {
-    let mut excerpt: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
+    let mut chars = text.chars();
+    let mut excerpt: String = chars
+        .by_ref()
+        .take(max_chars)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if chars.next().is_some() {
         excerpt.push_str("...");
     }
     excerpt
@@ -975,6 +980,7 @@ mod tests {
         assert!(text.ends_with(&format!("{}...", "x".repeat(120))));
         assert!(!text.contains(&"x".repeat(121)));
         assert_eq!(log_excerpt("abc", 3), "abc");
+        assert_eq!(log_excerpt("星\n星x", 3), "星 星...");
         assert_eq!(log_excerpt("abcd", 3), "abc...");
     }
 
