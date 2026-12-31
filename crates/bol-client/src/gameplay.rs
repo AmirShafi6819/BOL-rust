@@ -461,6 +461,8 @@ pub struct WindowState {
     pub container: FullContainerName,
     /// Slots (bounded to [`MAX_WINDOW_SLOTS`]).
     pub slots: Vec<Option<ItemStack>>,
+    /// Server stack IDs aligned with slots, zero for empty slots.
+    pub stack_ids: Vec<i32>,
     /// Container integer properties (furnace/brewing stand).
     pub properties: BTreeMap<i32, i32>,
     /// Container type when opened via `ContainerOpen`.
@@ -478,6 +480,7 @@ impl WindowState {
             window_id,
             container,
             slots: Vec::new(),
+            stack_ids: Vec::new(),
             properties: BTreeMap::new(),
             container_type: None,
         }
@@ -498,6 +501,7 @@ impl Default for InventoryState {
         let mut windows = BTreeMap::new();
         let mut main = WindowState::new(WINDOW_ID_INVENTORY);
         main.slots = vec![None; MAIN_INVENTORY_SLOTS];
+        main.stack_ids = vec![0; MAIN_INVENTORY_SLOTS];
         windows.insert(WINDOW_ID_INVENTORY, main);
         Self {
             windows,
@@ -531,6 +535,16 @@ impl InventoryState {
             .filter(|item| !item.is_null())
     }
 
+    /// Returns the item with its network identity, or a canonical empty hand.
+    #[must_use]
+    pub fn held_item(&self) -> bol_protocol::ItemStackWrapper {
+        let slot = usize::from(self.hotbar_slot());
+        let Some(item) = self.slot(WINDOW_ID_INVENTORY, slot) else {
+            return bol_protocol::ItemStackWrapper::new(0, ItemStack::null());
+        };
+        let id = self.windows[&WINDOW_ID_INVENTORY].stack_ids[slot];
+        bol_protocol::ItemStackWrapper::new(id, item.clone())
+    }
     /// Applies `ContainerOpen`.
     pub fn apply_open(&mut self, packet: &ContainerOpen) {
         let window_id = u32::from(packet.window_id);
@@ -574,6 +588,11 @@ impl InventoryState {
         }
         let window = self.packet_window(packet.window_id)?;
         window.container = packet.container_name;
+        window.stack_ids = packet
+            .items
+            .iter()
+            .map(|w| if w.stack.is_null() { 0 } else { w.stack_id })
+            .collect();
         window.slots = packet
             .items
             .iter()
@@ -592,7 +611,13 @@ impl InventoryState {
         window.container = packet.container_name;
         if window.slots.len() <= slot {
             window.slots.resize(slot + 1, None);
+            window.stack_ids.resize(slot + 1, 0);
         }
+        window.stack_ids[slot] = if packet.item.stack.is_null() {
+            0
+        } else {
+            packet.item.stack_id
+        };
         window.slots[slot] = (!packet.item.stack.is_null()).then(|| packet.item.stack.clone());
         Ok(())
     }
@@ -1471,6 +1496,7 @@ mod tests {
         };
         state.on_inventory_content(&content).unwrap();
         assert_eq!(state.inventory.slot(0, 0).unwrap().count, 4);
+        assert_eq!(state.inventory.held_item(), content.items[0]);
         assert!(state.inventory.slot(0, 1).is_none());
 
         let slot = InventorySlot {
@@ -1482,6 +1508,19 @@ mod tests {
         };
         state.on_inventory_slot(&slot).unwrap();
         assert_eq!(state.inventory.slot(0, 1).unwrap().id, 11);
+        let mut selection = state.clone();
+        selection.set_inventory_hotbar_slot(1);
+        assert_eq!(selection.inventory.held_item(), slot.item);
+        selection
+            .on_inventory_slot(&InventorySlot {
+                item: ItemStackWrapper::new(0, ItemStack::null()),
+                ..slot.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            selection.inventory.held_item(),
+            ItemStackWrapper::new(0, ItemStack::null())
+        );
 
         state.on_container_open(&ContainerOpen {
             window_id: 3,
