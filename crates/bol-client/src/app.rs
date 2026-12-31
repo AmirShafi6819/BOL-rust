@@ -393,7 +393,12 @@ fn validate_server_address(server: &str) -> Result<(), String> {
             "invalid --server value '{server}': expected host:port\n{USAGE}"
         ));
     };
-    if host.is_empty() || host == "[]" {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+        || (host.contains([':', '[', ']']) && server.parse::<std::net::SocketAddrV6>().is_err())
+    {
         return Err(format!(
             "invalid --server value '{server}': expected host:port\n{USAGE}"
         ));
@@ -2470,6 +2475,22 @@ fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_endpoints_require_bracketed_ipv6_and_plain_hostnames() {
+        for addr in ["[::1]:19132", "[2001:db8::1]:19132", "example.org:19132"] {
+            assert!(validate_server_address(addr).is_ok());
+        }
+        for addr in [
+            "::1:19132",
+            "[::1:19132",
+            "[invalid]:19132",
+            "https://host:19132",
+            "host/path:19132",
+        ] {
+            assert!(validate_server_address(addr).is_err());
+        }
+    }
 
     #[test]
     fn wheel_stays_in_range_for_large_signed_deltas() {
