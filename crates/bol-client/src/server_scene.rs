@@ -786,11 +786,24 @@ impl bol_physics::BlockWorld for ServerWorldView<'_> {
     }
 
     fn is_in_water(&self, position: bol_physics::Vec3f) -> bool {
-        self.is_water_at(
+        let (x, y, z) = (
             position.x.floor() as i32,
             position.y.floor() as i32,
             position.z.floor() as i32,
-        )
+        );
+        if !self.is_water_at(x, y, z) {
+            return false;
+        }
+        let Some(entry) = self.store.block_entry(x, y, z) else {
+            return false;
+        };
+        match self.visuals.resolve(entry).shape {
+            BlockShape::Boxes(model) => model
+                .boxes()
+                .iter()
+                .any(|b| (position.y - y as f32) * 16.0 < f32::from(b.max[1])),
+            _ => true,
+        }
     }
 
     fn is_climbable(&self, position: bol_physics::Vec3f) -> bool {
@@ -935,6 +948,20 @@ mod tests {
             )
             .unwrap();
         column
+    }
+
+    #[test]
+    fn shallow_water_does_not_submerge_entire_block() {
+        use bol_physics::{BlockWorld as _, Vec3f};
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, -1, storage_with_block(0, 15, 0, VANILLA_WATER + 7)),
+        );
+        let view = ServerWorldView::new(&store, &visuals);
+        assert!(view.is_in_water(Vec3f::new(0.5, -0.99, 0.5)));
+        assert!(!view.is_in_water(Vec3f::new(0.5, -0.1, 0.5)));
     }
 
     #[test]
