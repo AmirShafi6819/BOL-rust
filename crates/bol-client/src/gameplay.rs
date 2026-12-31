@@ -108,20 +108,29 @@ impl ChatLog {
     }
 }
 
+const MAX_TRANSLATED_BYTES: usize = 32 * 1024;
+fn append_bounded(out: &mut String, text: &str) {
+    let available = MAX_TRANSLATED_BYTES.saturating_sub(out.len());
+    let mut n = available.min(text.len());
+    while !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    out.push_str(&text[..n]);
+}
 /// Replaces Bedrock translation placeholders (`%1`..`%N`, `%s`, `%%`) with
 /// `parameters`. When the template has no placeholders but parameters are
 /// present, they are appended separated by spaces (legacy command output
 /// behavior). Placeholders without a matching parameter are left untouched.
 #[must_use]
 pub fn format_translation(template: &str, parameters: &[String]) -> String {
-    if parameters.is_empty() {
-        return template.replace("%%", "%");
-    }
-    let mut out = String::with_capacity(template.len());
+    let mut out = String::with_capacity(template.len().min(MAX_TRANSLATED_BYTES));
     let mut chars = template.chars().peekable();
     let mut next_sequential = 0usize;
     let mut replaced = false;
     while let Some(ch) = chars.next() {
+        if out.len() >= MAX_TRANSLATED_BYTES {
+            break;
+        }
         if ch != '%' {
             out.push(ch);
             continue;
@@ -134,7 +143,7 @@ pub fn format_translation(template: &str, parameters: &[String]) -> String {
             Some('s') => {
                 chars.next();
                 if let Some(parameter) = parameters.get(next_sequential) {
-                    out.push_str(parameter);
+                    append_bounded(&mut out, parameter);
                     next_sequential += 1;
                     replaced = true;
                 } else {
@@ -154,12 +163,12 @@ pub fn format_translation(template: &str, parameters: &[String]) -> String {
                 let index = digits.parse::<usize>().ok().filter(|index| *index >= 1);
                 match index.and_then(|index| parameters.get(index - 1)) {
                     Some(parameter) => {
-                        out.push_str(parameter);
+                        append_bounded(&mut out, parameter);
                         replaced = true;
                     }
                     None => {
                         out.push('%');
-                        out.push_str(&digits);
+                        append_bounded(&mut out, &digits);
                     }
                 }
             }
@@ -167,10 +176,15 @@ pub fn format_translation(template: &str, parameters: &[String]) -> String {
         }
     }
     if !replaced {
-        if !out.is_empty() {
-            out.push(' ');
+        for param in parameters {
+            if !out.is_empty() {
+                append_bounded(&mut out, " ");
+            }
+            append_bounded(&mut out, param);
         }
-        out.push_str(&parameters.join(" "));
+    }
+    if out.len() > MAX_TRANSLATED_BYTES {
+        out.pop();
     }
     out
 }
@@ -1193,6 +1207,14 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn translation_expansion_respects_utf8_budget() {
+        let output = format_translation(&"%1".repeat(1024), &["星".repeat(10000)]);
+        assert!(output.len() <= MAX_TRANSLATED_BYTES);
+        assert!(output.len() >= MAX_TRANSLATED_BYTES - 3);
+        assert_eq!(format_translation("%% %s %1", &[]), "% %s %1");
     }
 
     #[test]
