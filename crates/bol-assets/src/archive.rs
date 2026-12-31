@@ -197,9 +197,21 @@ impl PackArchive {
             let local_method = u16_le(bytes, local + 8)?;
             let local_name_len = usize::from(u16_le(bytes, local + 26)?);
             let local_extra_len = usize::from(u16_le(bytes, local + 28)?);
-            if local_flags & 0x0001 != 0 {
+            if local_flags & (0x0001 | 0x0040 | 0x2000) != 0 {
                 return Err(archive_err(format!(
                     "encrypted archive entry not supported: {name}"
+                )));
+            }
+            if (flags ^ local_flags) & 0x0008 != 0 {
+                return Err(archive_err("inconsistent data descriptor flag"));
+            }
+            if flags & 0x0008 == 0
+                && (u32_le(bytes, local + 14)? != crc_expected
+                    || u32_le(bytes, local + 18)? != compressed_size
+                    || u32_le(bytes, local + 22)? != uncompressed_size)
+            {
+                return Err(archive_err(format!(
+                    "conflicting local size or CRC for {name}"
                 )));
             }
             if local_method != method {
@@ -474,6 +486,26 @@ mod tests {
     }
 
     #[test]
+    fn local_sizes_must_match_unless_a_descriptor_is_declared() {
+        let valid = build_zip(&[("a", b"data", true)]);
+        for offset in [6, 14, 18, 22] {
+            let mut bytes = valid.clone();
+            bytes[offset] ^= if offset == 6 { 8 } else { 1 };
+            assert!(PackArchive::parse(&bytes).is_err());
+        }
+        let mut bytes = valid;
+        let e = find_eocd(&bytes).unwrap();
+        let cd = u32_le(&bytes, e + 16).unwrap() as usize;
+        bytes[6] |= 8;
+        bytes[cd + 8] |= 8;
+        let descriptor = bytes[14..26].to_vec();
+        bytes[14..26].fill(0);
+        bytes[e + 16..e + 20].copy_from_slice(&((cd + 12) as u32).to_le_bytes());
+        bytes.splice(cd..cd, descriptor);
+        assert_eq!(PackArchive::parse(&bytes).unwrap().len(), 1);
+    }
+
+    #[test]
     fn entry_cannot_read_the_central_header_as_data() {
         let mut bytes = build_zip(&[("a", b"1", false)]);
         let e = find_eocd(&bytes).unwrap();
@@ -650,6 +682,7 @@ mod tests {
         let eocd = find_eocd(&lie).unwrap();
         let cd_offset = u32_le(&lie, eocd + 16).unwrap() as usize;
         lie[cd_offset + 24..cd_offset + 28].copy_from_slice(&8u32.to_le_bytes());
+        lie[22..26].copy_from_slice(&8u32.to_le_bytes());
         let err = PackArchive::parse(&lie).unwrap_err();
         assert!(matches!(err, AssetError::Archive(_)), "got {err:?}");
     }
