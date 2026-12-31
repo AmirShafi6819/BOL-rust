@@ -232,7 +232,9 @@ pub fn build_demo_scene() -> Vec<PlacedSubChunk> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bol_mesh::mesher::{BlockRenderLayer, FaceTintOverrides, FaceTintSpec};
+    use bol_mesh::mesher::{
+        BlockRenderLayer, BlockShape, BoxModel, FaceTintOverrides, FaceTintSpec, ModelBox,
+    };
     use bol_mesh::vertex::{FLAG_CUTOUT, FLAG_TRANSLUCENT, Face};
     use bol_render::atlas::{
         MISSING_TILE_INDEX, TILE_BEDROCK, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE,
@@ -521,15 +523,21 @@ mod tests {
                 0
             )
         );
+        let water = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_WATER)));
+        let mut water_model = BoxModel::new().with_uv_crop(0, 0);
+        assert!(water_model.push(ModelBox::from_bounds(0, 0, 0, 16, 16, 16)));
         assert_eq!(
-            resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_WATER))),
-            BlockRenderInfo::uniform(
-                BlockRenderLayer::Translucent,
-                TILE_WATER,
-                WATER_TINT_RGB,
-                true,
-                0
-            )
+            water,
+            BlockRenderInfo {
+                shape: BlockShape::Boxes(water_model),
+                ..BlockRenderInfo::uniform(
+                    BlockRenderLayer::Translucent,
+                    TILE_WATER,
+                    WATER_TINT_RGB,
+                    true,
+                    0
+                )
+            }
         );
         let grass = resolve_block(&PaletteEntry::Runtime(i32::from(BLOCK_GRASS)));
         assert_eq!(

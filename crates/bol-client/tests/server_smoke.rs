@@ -313,7 +313,7 @@ fn client_caches_applies_and_reuses_server_resource_pack() {
             "bol-client: server pack 1 manifest: \"BOL Server Smoke Pack\" version=1.0.0",
             expected_cache_log,
             "bol-client: pack atlas from 1 server pack(s)",
-            "1 tile(s) from pack, 10 fallback tile(s)",
+            "1 tile(s) from pack, 11 fallback tile(s)",
             "bol-client: pack cache:",
             "bol-client: server: disconnected cleanly",
         ] {

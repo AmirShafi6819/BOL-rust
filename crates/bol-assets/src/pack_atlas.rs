@@ -14,9 +14,10 @@
 //! procedural fallback tile for that block. Catalog entry `11`
 //! (`minecraft:grass_block_side`, aliases `grass_side`/`grass_block_side`) is
 //! the per-face side tile for `grass_block` (`IMPL-022`); top uses slot `4`
-//! and bottom reuses dirt slot `3`. Every fallback is reported with a
-//! reason; path traversal or symlink escapes are hard errors, never silently
-//! skipped.
+//! and bottom reuses dirt slot `3`. Catalog entry `12` (`minecraft:lava`,
+//! aliases `lava`/`still_lava`/`lava_still`/`flowing_lava`) carries the
+//! `M2-013` liquid tile. Every fallback is reported with a reason; path
+//! traversal or symlink escapes are hard errors, never silently skipped.
 
 use std::path::Path;
 #[cfg(test)]
@@ -43,11 +44,13 @@ pub const PACK_ATLAS_HEIGHT: u32 = PACK_ATLAS_ROWS * PACK_ATLAS_TILE_SIZE;
 /// alias candidates checked from first to last.
 ///
 /// Slot indices match `bol-render::atlas` (`TILE_STONE = 1`, ...,
-/// `TILE_OAK_LEAVES = 10`, `TILE_GRASS_SIDE = 11`); slot `0` is reserved for
-/// the missing-texture tile. Slots `1..=10` are whole-block tiles; slot `11`
-/// (`minecraft:grass_block_side`) is the side-face tile for `grass_block`
-/// whose top uses slot `4` and bottom reuses dirt slot `3` (`IMPL-022`).
-pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 11] = [
+/// `TILE_OAK_LEAVES = 10`, `TILE_GRASS_SIDE = 11`, `TILE_LAVA = 12`); slot
+/// `0` is reserved for the missing-texture tile. Slots `1..=10` are
+/// whole-block tiles; slot `11` (`minecraft:grass_block_side`) is the
+/// side-face tile for `grass_block` whose top uses slot `4` and bottom reuses
+/// dirt slot `3` (`IMPL-022`); slot `12` (`minecraft:lava`) is the lava tile
+/// (`M2-013`).
+pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 12] = [
     ("minecraft:stone", 1, &["stone"]),
     ("minecraft:cobblestone", 2, &["cobblestone"]),
     ("minecraft:dirt", 3, &["dirt"]),
@@ -74,6 +77,11 @@ pub const PACK_ATLAS_BLOCK_ALIASES: [(&str, u16, &[&str]); 11] = [
         "minecraft:grass_block_side",
         11,
         &["grass_side", "grass_block_side"],
+    ),
+    (
+        "minecraft:lava",
+        12,
+        &["lava", "still_lava", "lava_still", "flowing_lava"],
     ),
 ];
 
@@ -394,7 +402,7 @@ mod tests {
         assert_eq!(atlas.rgba.len(), 64 * 64 * 4);
         assert_eq!(atlas.pack_blocks, vec!["minecraft:stone", "minecraft:sand"]);
         assert_eq!(atlas.pack_tile_count(), 2);
-        assert_eq!(atlas.fallback_tile_count(), 9);
+        assert_eq!(atlas.fallback_tile_count(), 10);
 
         // Pack slots match bol-render layout: stone=slot 1, sand=slot 8.
         for ty in 0..16 {
@@ -421,7 +429,7 @@ mod tests {
             .iter()
             .map(|(_, slot, _)| *slot)
             .collect();
-        assert_eq!(fallback_slots, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(fallback_slots, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     #[test]
@@ -484,7 +492,7 @@ mod tests {
         pack.write("textures/blocks/stone.png", b"definitely not a png");
         let atlas = build_pack_atlas_from_dir(&pack.root).expect("tile fallback");
         assert!(atlas.pack_blocks.is_empty());
-        assert_eq!(atlas.fallback_tile_count(), 11);
+        assert_eq!(atlas.fallback_tile_count(), 12);
         let stone = atlas
             .fallbacks
             .iter()
@@ -636,7 +644,7 @@ mod tests {
         assert_eq!(atlas.tile_pixel(1, 0, 0), Some([1, 2, 3, 255]));
         // Base JSON aliases are not merged: sand falls back to procedural.
         assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
-        assert_eq!(atlas.fallback_tile_count(), 10);
+        assert_eq!(atlas.fallback_tile_count(), 11);
     }
 
     #[test]
@@ -653,7 +661,7 @@ mod tests {
         let atlas = build_pack_atlas_from_stack(&stack).expect("archive pack builds");
         assert_eq!(atlas.pack_blocks, vec!["minecraft:stone"]);
         assert_eq!(atlas.tile_pixel(1, 5, 5), Some(stone_color));
-        assert_eq!(atlas.fallback_tile_count(), 10);
+        assert_eq!(atlas.fallback_tile_count(), 11);
     }
 
     #[test]
@@ -690,7 +698,7 @@ mod tests {
                 "minecraft:grass_block_side"
             ]
         );
-        assert_eq!(atlas.fallback_tile_count(), 8);
+        assert_eq!(atlas.fallback_tile_count(), 9);
         assert_eq!(atlas.tile_pixel(3, 0, 0), Some(dirt_color));
         assert_eq!(atlas.tile_pixel(4, 0, 0), Some(top_color));
         assert_eq!(atlas.tile_pixel(11, 0, 0), Some(side_color));
@@ -746,9 +754,9 @@ mod tests {
             let expected: RgbaTile = generate_fallback_tile(block_id);
             assert_eq!(atlas.tile_pixel(slot, 0, 0), expected.pixel(0, 0));
         }
-        // Unused catalog slots 12..=15 stay on the missing-texture tile.
+        // Unused catalog slots 13..=15 stay on the missing-texture tile.
         let missing = missing_texture_tile();
-        for slot in 12..=15 {
+        for slot in 13..=15 {
             assert_eq!(atlas.tile_pixel(slot, 0, 0), missing.pixel(0, 0));
         }
     }

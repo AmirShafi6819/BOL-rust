@@ -5,12 +5,13 @@
 //! Layout is a row-major grid of `16x16` tiles: texture layer ID `N` maps to
 //! column `N % columns`, row `N / columns`. The default fallback atlas is
 //! `4 x 4` tiles (`64x64` RGBA8): tile `0` is the missing-texture checkerboard
-//! and tiles `1..=11` are the clean-room fallback tiles for the known block
+//! and tiles `1..=12` are the clean-room fallback tiles for the known block
 //! IDs and the `grass_block` side face (tile `10`, `minecraft:oak_leaves`, is
 //! an alpha-cutout tile with transparent gaps; tile `11`,
 //! `minecraft:grass_block_side`, is the dirt-plus-turf side tile introduced
-//! in `IMPL-022`). Unused slots contain the missing-texture tile so an
-//! out-of-catalog layer never renders invisible.
+//! in `IMPL-022`; tile `12`, `minecraft:lava`, is the opaque lava tile
+//! introduced in `M2-013`). Unused slots contain the missing-texture tile so
+//! an out-of-catalog layer never renders invisible.
 //!
 //! Mipmaps are generated **per tile independently** by
 //! [`generate_tile_mip_chain`]: each level halves both atlas dimensions until
@@ -69,9 +70,11 @@ pub const TILE_OAK_LEAVES: u16 = 10;
 /// Layer index for `"minecraft:grass_block_side"` (the `grass_block` side
 /// face tile; top uses [`TILE_GRASS_BLOCK`], bottom reuses [`TILE_DIRT`]).
 pub const TILE_GRASS_SIDE: u16 = 11;
+/// Layer index for `"minecraft:lava"` (`M2-013`).
+pub const TILE_LAVA: u16 = 12;
 
 /// Block/face identifier -> fallback atlas tile index table.
-pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 11] = [
+pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 12] = [
     ("minecraft:stone", TILE_STONE),
     ("minecraft:cobblestone", TILE_COBBLESTONE),
     ("minecraft:dirt", TILE_DIRT),
@@ -83,6 +86,7 @@ pub const FALLBACK_TILE_BLOCKS: [(&str, u16); 11] = [
     ("minecraft:bedrock", TILE_BEDROCK),
     ("minecraft:oak_leaves", TILE_OAK_LEAVES),
     ("minecraft:grass_block_side", TILE_GRASS_SIDE),
+    ("minecraft:lava", TILE_LAVA),
 ];
 
 /// Resolves a block identifier (e.g. `"minecraft:stone"`) to its fallback
@@ -364,6 +368,15 @@ mod tests {
             "slot 11 must contain the generated grass side tile at col 3, row 2"
         );
 
+        // Slot 12 (col 0, row 3): lava fallback matches bol-assets.
+        let lava = generate_fallback_tile("minecraft:lava");
+        let lava_expected = lava.pixel(0, 0).expect("16x16 fallback tile has origin");
+        assert_eq!(
+            atlas_pixel(&atlas, 0, 3 * TILE_SIZE),
+            lava_expected,
+            "slot 12 must contain the generated lava tile at col 0, row 3"
+        );
+
         // Saturated/unused slot 15 (col 3, row 3): missing-texture tile.
         let x = 3 * TILE_SIZE;
         let y = 3 * TILE_SIZE;
@@ -405,6 +418,8 @@ mod tests {
             TILE_GRASS_SIDE
         );
         assert_eq!(TILE_GRASS_SIDE, 11);
+        assert_eq!(TILE_LAVA, 12);
+        assert_eq!(tile_index_for_block("minecraft:lava"), TILE_LAVA);
         assert_eq!(
             tile_index_for_block("minecraft:unknown_block"),
             MISSING_TILE_INDEX

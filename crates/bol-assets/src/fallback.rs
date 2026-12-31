@@ -73,6 +73,7 @@ pub fn generate_fallback_tile(block_id: &str) -> RgbaTile {
         "minecraft:grass_block_side" => dirt,
         "minecraft:oak_planks" | "minecraft:pale_oak_planks" => [0xB4, 0x93, 0x5E, 0xFF],
         "minecraft:water" => [0x2C, 0x6E, 0xC8, 0xCC],
+        "minecraft:lava" => [0xE0, 0x6A, 0x1A, 0xFF],
         "minecraft:sand" => [0xDB, 0xCF, 0x9E, 0xFF],
         "minecraft:oak_leaves" => [0x4E, 0x8F, 0x31, 0xFF],
         "minecraft:bedrock" => [0x45, 0x45, 0x45, 0xFF],
@@ -126,6 +127,20 @@ mod tests {
         let stone = generate_fallback_tile("minecraft:stone");
         assert_eq!(stone.pixels.len(), 1024);
         assert_ne!(stone.pixel(0, 0), stone.pixel(7, 7));
+    }
+
+    #[test]
+    fn lava_tile_is_opaque_orange() {
+        let lava = generate_fallback_tile("minecraft:lava");
+        assert_eq!(lava.pixels.len(), 1024);
+        assert_ne!(lava, missing_texture_tile());
+        for y in 0..FALLBACK_TILE_SIZE {
+            for x in 0..FALLBACK_TILE_SIZE {
+                let px = lava.pixel(x, y).expect("in-bounds pixel");
+                assert_eq!(px[3], 0xFF);
+                assert!(px[0] > px[1] && px[1] > px[2], "not orange: {px:?}");
+            }
+        }
     }
 
     #[test]
