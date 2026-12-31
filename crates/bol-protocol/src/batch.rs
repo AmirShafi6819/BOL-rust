@@ -134,18 +134,27 @@ impl BatchCodec {
             body
         };
 
+        let decompressed;
         let raw_batch = if self.compression.is_some() {
             let (&alg_byte, compressed) = inner
                 .split_first()
                 .ok_or(ProtocolError::InvalidEncryptedFrame)?;
             let alg = CompressionAlgorithm::from_byte(alg_byte)?;
-            decompress_batch(alg, compressed, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+            decompressed = decompress_batch(alg, compressed, DEFAULT_MAX_DECOMPRESSED_BYTES)?;
+            decompressed.as_slice()
         } else {
-            inner.to_vec()
+            if inner.len() > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                return Err(bol_codec::CodecError::LengthLimitExceeded {
+                    actual: inner.len(),
+                    limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
+                }
+                .into());
+            }
+            inner
         };
 
         let slices = decode_raw_batch(
-            &raw_batch,
+            raw_batch,
             DEFAULT_MAX_BATCH_PACKETS,
             DEFAULT_MAX_PACKET_BYTES,
         )?;
@@ -158,6 +167,17 @@ mod tests {
     use super::*;
     use crate::packets::{ClientToServerHandshake, Login, NetworkSettings, RequestNetworkSettings};
     use zeroize::Zeroizing;
+
+    #[test]
+    fn plaintext_budget_precedes_packet_parsing() {
+        let mut frame = vec![0; DEFAULT_MAX_DECOMPRESSED_BYTES + 2];
+        frame[0] = GAME_PACKET_WRAPPER;
+        let err = BatchCodec::new().decode_batch(&frame).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&DEFAULT_MAX_DECOMPRESSED_BYTES.to_string())
+        );
+    }
 
     #[test]
     fn aggregate_limit_includes_framing() {
