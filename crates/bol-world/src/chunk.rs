@@ -30,7 +30,7 @@ use crate::data3d::{
     BIOME_SECTION_COUNT, BiomeSection, Data3D, Data3DError, WORLD_MAX_Y_EXCLUSIVE, WORLD_MIN_Y,
 };
 use crate::keys::{ChunkKeyTag, LevelDbKey, encode_chunk_key};
-use crate::subchunk::{PaletteEntry, SubChunk, SubChunkError};
+use crate::subchunk::{PaletteEntry, PalettedStorage, SubChunk, SubChunkError};
 
 /// Chunk format version byte of `1.18.30` (`24`-section modern layout).
 pub const CHUNK_VERSION_1_18_30: u8 = 40;
@@ -321,6 +321,73 @@ impl ChunkColumn {
             finalization: ChunkFinalization::Done,
             block_entities: Vec::new(),
         })
+    }
+
+    /// Approximate retained memory footprint of this column in bytes.
+    ///
+    /// Counts inline struct storage plus heap buffers of biome sections,
+    /// paletted subchunk layers, and block-entity NBT values. Intended for
+    /// memory budgets on long-lived decoded-column stores, not exact allocator
+    /// accounting.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        if let Some(data3d) = &self.data3d {
+            total = total.saturating_add(std::mem::size_of::<Data3D>());
+            total = total.saturating_add(
+                data3d
+                    .sections
+                    .len()
+                    .saturating_mul(std::mem::size_of::<BiomeSection>()),
+            );
+            for section in &data3d.sections {
+                total = total.saturating_add(
+                    section
+                        .indices
+                        .len()
+                        .saturating_mul(std::mem::size_of::<u16>()),
+                );
+                total = total.saturating_add(
+                    section
+                        .palette
+                        .len()
+                        .saturating_mul(std::mem::size_of::<i32>()),
+                );
+            }
+        }
+        for subchunk in self.subchunks.values() {
+            total = total.saturating_add(std::mem::size_of::<SubChunk>());
+            total = total.saturating_add(
+                subchunk
+                    .layers
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PalettedStorage>()),
+            );
+            for layer in &subchunk.layers {
+                total = total.saturating_add(
+                    layer
+                        .indices
+                        .len()
+                        .saturating_mul(std::mem::size_of::<u16>()),
+                );
+                total = total.saturating_add(
+                    layer
+                        .palette
+                        .len()
+                        .saturating_mul(std::mem::size_of::<PaletteEntry>()),
+                );
+                for entry in &layer.palette {
+                    if let PaletteEntry::Persistent(map) = entry {
+                        total = total.saturating_add(compound_heap_bytes(map));
+                    }
+                }
+            }
+        }
+        for entity in &self.block_entities {
+            total = total.saturating_add(std::mem::size_of::<BTreeMap<String, Tag>>());
+            total = total.saturating_add(compound_heap_bytes(entity));
+        }
+        total
     }
 
     /// Maps a world Y coordinate (`-64..=319`) to its signed section Y (`-4..=19`).
@@ -821,6 +888,34 @@ pub fn delete_chunk(
         .apply_chunk_writes(&writes)
         .map_err(ChunkError::Record)?;
     Ok(existed)
+}
+
+fn tag_heap_bytes(tag: &Tag) -> usize {
+    let inline = std::mem::size_of::<Tag>();
+    inline.saturating_add(match tag {
+        Tag::Byte(_)
+        | Tag::Short(_)
+        | Tag::Int(_)
+        | Tag::Long(_)
+        | Tag::Float(_)
+        | Tag::Double(_) => 0,
+        Tag::ByteArray(bytes) | Tag::RawString(bytes) => bytes.len(),
+        Tag::String(text) => text.len(),
+        Tag::List(items) => items
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(tag_heap_bytes(item))),
+        Tag::Compound(map) => compound_heap_bytes(map),
+        Tag::IntArray(items) => items.len().saturating_mul(std::mem::size_of::<i32>()),
+        Tag::LongArray(items) => items.len().saturating_mul(std::mem::size_of::<i64>()),
+    })
+}
+
+fn compound_heap_bytes(map: &BTreeMap<String, Tag>) -> usize {
+    map.iter().fold(0usize, |acc, (key, tag)| {
+        acc.saturating_add(std::mem::size_of::<(String, Tag)>())
+            .saturating_add(key.len())
+            .saturating_add(tag_heap_bytes(tag))
+    })
 }
 
 #[cfg(test)]
@@ -1620,5 +1715,45 @@ mod tests {
         let mut truncated = bytes;
         truncated.pop();
         assert!(decode_block_entities(&truncated).is_err());
+    }
+
+    #[test]
+    fn estimated_bytes_counts_subchunks_biomes_and_block_entities() {
+        let mut column = ChunkColumn::new(
+            CHUNK_VERSION_1_21_40,
+            ChunkPos::new(0, 0),
+            DimensionId::Overworld,
+        )
+        .unwrap();
+        let empty = column.estimated_bytes();
+        column
+            .set_subchunk(
+                MIN_SUBCHUNK_Y,
+                SubChunk {
+                    version: 8,
+                    subchunk_y: None,
+                    layers: vec![PalettedStorage {
+                        is_runtime: true,
+                        bits_per_block: 0,
+                        palette: vec![PaletteEntry::Runtime(0)],
+                        indices: vec![0; SUBCHUNK_VOLUME],
+                    }],
+                },
+            )
+            .unwrap();
+        let with_subchunk = column.estimated_bytes();
+        assert!(with_subchunk > empty + SUBCHUNK_VOLUME * 2);
+        column.data3d = Some(Data3D {
+            heightmap: [0; 256],
+            sections: vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+        });
+        let with_biomes = column.estimated_bytes();
+        assert!(with_biomes > with_subchunk + BIOME_SECTION_COUNT * SUBCHUNK_VOLUME * 2);
+        let mut entity = BTreeMap::new();
+        entity.insert("id".to_string(), Tag::String("minecraft:chest".to_string()));
+        entity.insert("payload".to_string(), Tag::ByteArray(vec![7; 1024]));
+        column.block_entities.push(entity);
+        let with_entity = column.estimated_bytes();
+        assert!(with_entity > with_biomes + 1024);
     }
 }

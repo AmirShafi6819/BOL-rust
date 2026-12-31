@@ -1,5 +1,12 @@
 # Progress Log
 
+## 2026-12-31 — M2-001 Round 2 fixes: bounded decoded store and poll drain cadence (PR #53)
+
+- **Decoded chunk memory budget:** added `ChunkColumn::estimated_bytes` (inline storage + biome/subchunk heap buffers + block-entity NBT) in `bol-world`; replaced the client's unbounded decoded map with `ServerChunkStore`, a FIFO bounded by 4096 columns and 128 MiB estimated decoded bytes that evicts the oldest-inserted column (not the lowest coordinate). Unit tests cover insertion-order eviction, byte budget, count cap, and replacement refresh.
+- **Poll drain cadence:** `ClientConnection::poll` now checks the poll deadline inside the receive loop and returns once `pending_chunk_bytes` reaches half of `MAX_PENDING_CHUNK_BYTES` (32 MiB), letting the worker drain before the 64 MiB session cap can trip; added `ClientConnection::pending_chunk_bytes()` passthrough.
+- **Verification:** `bol-world` 34 lib, `bol-session` 5 lib + 4 integration, `bol-client` 46 lib + 3 `server_smoke`; targeted tests pass locally, full `tools/verify.sh` re-run before push.
+
+
 ## 2026-12-31 — M2-001 review fixes: verified network chunk framing, byte budget, client drain (PR #53)
 
 - **Network framing verified + fixed:** cross-checked pinned PMMP `5.24.0` `ChunkSerializer.php` (`gh api` fetch); protocol-766 `LevelChunk` payloads are subchunk records, then per-dimension network biome palette sections (Overworld 24 / Nether 8 / End 16; `(bpb << 1) + 1` header, packed YZX `u32` LE words, zigzag-varint palette count and biome IDs), then one border-block count byte (must be 0), then Network LE NBT block entities. Replaced the incorrect disk-style `Data3D` parser with `BiomeSection::decode_network`/`encode_network`, `Data3D::from_network_sections`, `chunk_from_network_payload`, and `ChunkColumn::encode_network_payload`; added `ChunkError::UnsupportedBorderBlocks`; tests cover v8/v9, compact uniform biomes, Nether/End counts, border rejection, encoder roundtrip, and exact network biome bytes.
