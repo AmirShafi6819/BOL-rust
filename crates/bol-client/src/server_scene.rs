@@ -275,6 +275,7 @@ impl ServerChunkStore {
         let Some(storage) = subchunk.layers.get_mut(layer) else {
             return Ok(false);
         };
+        let old_len = storage.palette.len();
         set_storage_runtime_block(
             storage,
             world_x.rem_euclid(16) as usize,
@@ -282,6 +283,17 @@ impl ServerChunkStore {
             world_z.rem_euclid(16) as usize,
             runtime_id,
         )?;
+        let growth =
+            storage.palette.len().saturating_sub(old_len) * std::mem::size_of::<PaletteEntry>();
+        self.bytes = self.bytes.saturating_add(growth);
+        while self.bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.columns.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
+            }
+        }
         Ok(true)
     }
 
@@ -918,6 +930,23 @@ mod tests {
             )
             .unwrap();
         column
+    }
+
+    #[test]
+    fn palette_growth_is_accounted_and_evicts_oldest() {
+        let column = column_with_storage(1, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE));
+        let size = column.estimated_bytes();
+        let mut store = ServerChunkStore::with_limits(3, size * 2);
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE)),
+        );
+        store.insert([1, 0], column);
+        assert!(store.set_block(16, 0, 0, 0, VANILLA_WATER).unwrap());
+        assert!(!store.has_column_at(0, 0));
+        assert_eq!(store.bytes(), store.columns[&[1, 0]].estimated_bytes());
+        store.set_block(16, 0, 0, 0, VANILLA_STONE).unwrap();
+        assert_eq!(store.bytes(), size + std::mem::size_of::<PaletteEntry>());
     }
 
     #[test]
