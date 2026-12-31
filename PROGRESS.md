@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-31 — M2-014: bounded local block/sky lighting + emissive mapping (`feat/m2-014-local-lighting`)
+
+- **Branch/verify:** `feat/m2-014-local-lighting` from `main@da67c5e`; full 11-stage `tools/verify.sh` passed in 345s (`/tmp/opencode/verify-m2-014.log`): 488 workspace tests passed (5 ignored local, 0 failed) + 70 storage tests; hardware-GL 5-frame smoke passed; fmt/clippy clean.
+- **Solver (`bol-mesh::lighting`):** bounded `16^3` `SubChunkLighting` over subchunk + 6 neighbor storages; block light seeds own emitters and touching neighbor boundary emitters at `emission - 1`, cardinal BFS attenuates 1/block through non-opaque layers (opaque blocks propagation but still emits); sky light top-down column scan with `neighbors.up` occlusion, 15 direct, scattered BFS 1/block; missing neighbors/top = open sky. +6 tests (34 mesh total).
+- **Mesher (`bol-mesh::mesher`):** writes real `(block_light, sky_light)` into all cube/cross/box/fence/pane vertices; face sample = own + adjacent cell (outside = `(0,15)` unless immediate cardinal neighbor opaque -> `(0,0)`; own emission maxed in).
+- **Emissive table (`bol-client::block_registry`):** clean-room state-aware `emissive_light_for` for torches/lanterns/fire/lava/glowstone/froglights/campfires/candles/candle cakes/glow lichen/sea pickles/copper bulbs/respawn anchors/enchanting/brewing/portals/sculk sensors/etc.; +1 test; +1 `server_scene` lava/roof vertex-light test; `bol-client` lib 112 passed / 4 ignored.
+- **GPU test:** `renderer_api` extended capture asserts `(0,0)` dark and `(15,0)`/`(0,15)` match full light.
+- **Docs/evidence:** task-registry `M2-014` (`READY_FOR_REVIEW`), `EV-077`, parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER. Next: commit/push, PR, CI, merge, post-merge verify, docs sync.
+
 ## 2026-12-31 — M2-013: `liquid_depth` water/lava surfaces, lava tile, and fluid face culling (merged PR #92, `b1ac10d`)
 
 - **Branch/verify:** `feat/m2-013-liquid-geometry` (`f280cf6`) from `main@75edfc8`; full 11-stage `tools/verify.sh` passed in 179s (`/tmp/opencode/verify-m2-013.log`): 480 workspace tests passed (5 ignored local, 0 failed) + 70 storage tests; hardware-GL 5-frame smoke passed; fmt/clippy clean. PR #92 opened.

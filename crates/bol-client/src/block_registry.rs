@@ -452,7 +452,7 @@ fn resolve_block_info(
         face_texture_layers,
         tint_rgb: [255, 255, 255],
         tinted: false,
-        emissive_light: 0,
+        emissive_light: emissive_light_for(short, states),
         face_tint_overrides: FaceTintOverrides::default(),
         shape,
     };
@@ -473,6 +473,132 @@ fn resolve_block_info(
         info.tinted = true;
     }
     (info, from_game_data)
+}
+
+/// Clean-room block light emission (0..=15) for the bounded mesher light
+/// solver (`M2-014`).
+///
+/// Values follow public Bedrock block-light mechanics. State-dependent
+/// emitters (campfires, candles, glow lichen, sea pickles, copper bulbs,
+/// respawn anchors) are resolved from the block's state map; unlit or dead
+/// variants stay at zero.
+fn emissive_light_for(short: &str, states: &BTreeMap<String, Tag>) -> u8 {
+    let lit = |flag: &str| state_flag_any(states, flag);
+    let has_lit_state = states.contains_key("lit") || states.contains_key("minecraft:lit");
+    match short {
+        "torch"
+        | "underwater_torch"
+        | "colored_torch_red"
+        | "colored_torch_green"
+        | "colored_torch_blue"
+        | "colored_torch_purple" => 14,
+        "soul_torch" => 10,
+        "redstone_torch" => 7,
+        "unlit_redstone_torch" => 0,
+        "lantern" => 15,
+        "soul_lantern" => 10,
+        "glowstone"
+        | "sea_lantern"
+        | "shroomlight"
+        | "lit_pumpkin"
+        | "beacon"
+        | "conduit"
+        | "ochre_froglight"
+        | "verdant_froglight"
+        | "pearlescent_froglight" => 15,
+        "lit_redstone_lamp" => 15,
+        "redstone_lamp" => 0,
+        "lava" | "flowing_lava" => 15,
+        "fire" => 15,
+        "soul_fire" => 10,
+        "campfire" => {
+            if lit("extinguished") {
+                0
+            } else {
+                15
+            }
+        }
+        "soul_campfire" => {
+            if lit("extinguished") {
+                0
+            } else {
+                10
+            }
+        }
+        "magma" => 3,
+        "crying_obsidian" => 10,
+        "end_rod" => 14,
+        "brewing_stand" => 1,
+        "enchanting_table" | "ender_chest" => 7,
+        "portal" => 11,
+        "end_portal" | "end_gateway" => 15,
+        "sculk_sensor" => 1,
+        "calibrated_sculk_sensor" => 2,
+        "glow_lichen" => {
+            if state_u8_any(states, "multi_face_direction_bits").unwrap_or(0) != 0 {
+                7
+            } else {
+                0
+            }
+        }
+        "sea_pickle" => {
+            if lit("dead_bit") {
+                0
+            } else {
+                let count = state_u8_any(states, "cluster_count").unwrap_or(0);
+                if count == 0 {
+                    0
+                } else {
+                    6 + 3 * (count.min(4) - 1)
+                }
+            }
+        }
+        "candle_cake"
+        | "white_candle_cake"
+        | "orange_candle_cake"
+        | "magenta_candle_cake"
+        | "light_blue_candle_cake"
+        | "yellow_candle_cake"
+        | "lime_candle_cake"
+        | "pink_candle_cake"
+        | "gray_candle_cake"
+        | "light_gray_candle_cake"
+        | "cyan_candle_cake"
+        | "purple_candle_cake"
+        | "blue_candle_cake"
+        | "brown_candle_cake"
+        | "green_candle_cake"
+        | "red_candle_cake"
+        | "black_candle_cake" => {
+            if lit("lit") {
+                3
+            } else {
+                0
+            }
+        }
+        "respawn_anchor" => {
+            let charge = state_u8_any(states, "respawn_anchor_charge").unwrap_or(0);
+            if charge == 0 {
+                0
+            } else {
+                3 + 4 * (charge.min(4) - 1)
+            }
+        }
+        _ => {
+            if short == "candle" || short.ends_with("_candle") {
+                if lit("lit") {
+                    let count = state_u8_any(states, "candles").unwrap_or(1).clamp(1, 4);
+                    count * 3
+                } else {
+                    0
+                }
+            } else if short.ends_with("_copper_bulb") || short == "copper_bulb" {
+                if has_lit_state && lit("lit") { 15 } else { 0 }
+            } else {
+                0
+            }
+        }
+    }
 }
 
 fn biome_tint_kind(name: &str) -> BiomeTintKind {
@@ -1582,6 +1708,115 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), Tag::String((*value).to_owned())))
             .collect()
+    }
+
+    #[test]
+    fn emissive_light_covers_static_and_state_dependent_emitters() {
+        let resolve = |name: &str, states: &[(&str, &str)]| {
+            resolve_block_info(name, &state_map(states), None)
+                .0
+                .emissive_light
+        };
+        assert_eq!(
+            resolve("minecraft:stone", &[]),
+            0,
+            "ordinary opaque blocks emit no light"
+        );
+        assert_eq!(
+            resolve("minecraft:torch", &[("torch_facing_direction", "west")]),
+            14
+        );
+        assert_eq!(resolve("minecraft:soul_torch", &[]), 10);
+        assert_eq!(resolve("minecraft:redstone_torch", &[]), 7);
+        assert_eq!(resolve("minecraft:unlit_redstone_torch", &[]), 0);
+        assert_eq!(resolve("minecraft:lantern", &[("hanging", "1")]), 15);
+        assert_eq!(resolve("minecraft:soul_lantern", &[]), 10);
+        assert_eq!(resolve("minecraft:glowstone", &[]), 15);
+        assert_eq!(resolve("minecraft:lava", &[("liquid_depth", "0")]), 15);
+        assert_eq!(resolve("minecraft:fire", &[("age", "3")]), 15);
+        assert_eq!(resolve("minecraft:soul_fire", &[("age", "0")]), 10);
+        assert_eq!(resolve("minecraft:magma", &[]), 3);
+        assert_eq!(resolve("minecraft:crying_obsidian", &[]), 10);
+        assert_eq!(resolve("minecraft:end_rod", &[]), 14);
+        assert_eq!(resolve("minecraft:sea_lantern", &[]), 15);
+        assert_eq!(resolve("minecraft:shroomlight", &[]), 15);
+        assert_eq!(resolve("minecraft:lit_pumpkin", &[]), 15);
+        assert_eq!(resolve("minecraft:lit_redstone_lamp", &[]), 15);
+        assert_eq!(resolve("minecraft:redstone_lamp", &[]), 0);
+        assert_eq!(resolve("minecraft:ochre_froglight", &[]), 15);
+        assert_eq!(resolve("minecraft:beacon", &[]), 15);
+        assert_eq!(resolve("minecraft:conduit", &[]), 15);
+        assert_eq!(resolve("minecraft:enchanting_table", &[]), 7);
+        assert_eq!(resolve("minecraft:brewing_stand", &[]), 1);
+        assert_eq!(resolve("minecraft:campfire", &[("extinguished", "0")]), 15);
+        assert_eq!(resolve("minecraft:campfire", &[("extinguished", "1")]), 0);
+        assert_eq!(
+            resolve("minecraft:soul_campfire", &[("extinguished", "0")]),
+            10
+        );
+        assert_eq!(
+            resolve("minecraft:candle", &[("candles", "3"), ("lit", "1")]),
+            9
+        );
+        assert_eq!(
+            resolve("minecraft:red_candle", &[("candles", "0"), ("lit", "1")]),
+            3
+        );
+        assert_eq!(
+            resolve("minecraft:candle", &[("candles", "4"), ("lit", "0")]),
+            0
+        );
+        assert_eq!(resolve("minecraft:candle_cake", &[("lit", "1")]), 3);
+        assert_eq!(resolve("minecraft:candle_cake", &[("lit", "0")]), 0);
+        assert_eq!(
+            resolve(
+                "minecraft:glow_lichen",
+                &[("multi_face_direction_bits", "0")]
+            ),
+            0
+        );
+        assert_eq!(
+            resolve(
+                "minecraft:glow_lichen",
+                &[("multi_face_direction_bits", "5")]
+            ),
+            7
+        );
+        assert_eq!(
+            resolve(
+                "minecraft:sea_pickle",
+                &[("cluster_count", "3"), ("dead_bit", "0")]
+            ),
+            12
+        );
+        assert_eq!(
+            resolve(
+                "minecraft:sea_pickle",
+                &[("cluster_count", "3"), ("dead_bit", "1")]
+            ),
+            0
+        );
+        assert_eq!(
+            resolve(
+                "minecraft:copper_bulb",
+                &[("lit", "1"), ("powered_bit", "1")]
+            ),
+            15
+        );
+        assert_eq!(
+            resolve(
+                "minecraft:copper_bulb",
+                &[("lit", "0"), ("powered_bit", "0")]
+            ),
+            0
+        );
+        assert_eq!(
+            resolve(
+                "minecraft:respawn_anchor",
+                &[("respawn_anchor_charge", "4")]
+            ),
+            15
+        );
     }
 
     fn box_bounds(info: &BlockRenderInfo) -> Vec<([u8; 3], [u8; 3])> {

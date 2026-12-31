@@ -851,6 +851,8 @@ fn bits_for_palette_len(len: usize) -> u8 {
 mod tests {
     use super::*;
     use bol_core::{ChunkPos, DimensionId};
+    use bol_mesh::vertex::Face;
+    use bol_render::atlas::TILE_STONE;
     use bol_session::StartGame;
     use bol_world::subchunk::{PaletteEntry, SUBCHUNK_VOLUME, SubChunk, yzx_index};
     use bol_world::{CHUNK_VERSION_1_21_40, ChunkColumn};
@@ -1480,6 +1482,126 @@ mod tests {
         assert!(!view.is_targetable(1, 1, 1));
         assert_eq!(view.block_boxes(17, 1, 1), vec![ModelBox::FULL]);
         assert!(view.is_targetable(17, 1, 1));
+    }
+
+    #[test]
+    fn mesh_scene_writes_block_light_from_emitters_and_sky_light_into_vertices() {
+        // Lava (runtime ID 5127, liquid_depth=0, emission 15) next to stone:
+        // the stone cell receives block light 14 and its faces sample the
+        // adjacent air cell (13) plus its own 14, so every stone vertex is 14.
+        let mut indices = vec![0u16; SUBCHUNK_VOLUME];
+        indices[yzx_index(2, 4, 2)] = 1;
+        indices[yzx_index(3, 4, 2)] = 2;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 2,
+            palette: vec![
+                PaletteEntry::Runtime(VANILLA_AIR),
+                PaletteEntry::Runtime(5_127),
+                PaletteEntry::Runtime(VANILLA_STONE),
+            ],
+            indices,
+        };
+        let mut store = ServerChunkStore::new();
+        store.insert([0, 0], column_with_storage(0, 0, 4, storage));
+        let scene = store.mesh_scene(&visuals(), [0.0, 65.0, 0.0]);
+        assert_eq!(scene.entries.len(), 1);
+        let vertices = &scene.entries[0].mesh.opaque.vertices;
+        let stone_vertices: Vec<_> = vertices
+            .iter()
+            .filter(|v| v.texture_layer() == TILE_STONE)
+            .collect();
+        // Lava is a height-adjusted liquid box, so it does not occlude the
+        // touching stone face; the stone keeps all six faces (24 vertices).
+        assert_eq!(stone_vertices.len(), 24);
+        for face in [Face::Up, Face::North, Face::South] {
+            let face_lights: Vec<_> = stone_vertices
+                .iter()
+                .filter(|v| v.face() == face)
+                .map(|v| v.light())
+                .collect();
+            assert_eq!(
+                face_lights,
+                vec![(13, 15); 4],
+                "expected {face:?} faces lit to (13,15) around the lava, got {face_lights:?}"
+            );
+        }
+        // The cell under the stone is shadowed from direct sky by the stone
+        // itself and receives one-level-scattered sky light 14 from the open
+        // column beside it.
+        let down_lights: Vec<_> = stone_vertices
+            .iter()
+            .filter(|v| v.face() == Face::Down)
+            .map(|v| v.light())
+            .collect();
+        assert_eq!(
+            down_lights,
+            vec![(13, 14); 4],
+            "expected stone bottom face to receive scattered sky light 14, got {down_lights:?}"
+        );
+        let west_lights: Vec<_> = stone_vertices
+            .iter()
+            .filter(|v| v.face() == Face::West)
+            .map(|v| v.light())
+            .collect();
+        assert_eq!(
+            west_lights,
+            vec![(15, 0); 4],
+            "expected stone face touching lava to read the lava cell light (15,0), got {west_lights:?}"
+        );
+        let east_lights: Vec<_> = stone_vertices
+            .iter()
+            .filter(|v| v.face() == Face::East)
+            .map(|v| v.light())
+            .collect();
+        assert_eq!(
+            east_lights,
+            vec![(11, 15); 4],
+            "expected stone east face to wrap light around the opaque block to (11,15), got {east_lights:?}"
+        );
+
+        // Under a full opaque roof the sky light drops to zero; an isolated
+        // block under open sky keeps sky light 15 on every face.
+        let mut roofed_cells = Vec::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                roofed_cells.push((x, 8, z, 1));
+            }
+        }
+        let mut roofed_indices = vec![0u16; SUBCHUNK_VOLUME];
+        for &(x, y, z, value) in &roofed_cells {
+            roofed_indices[yzx_index(x, y, z)] = value;
+        }
+        roofed_indices[yzx_index(8, 4, 8)] = 1;
+        let roofed = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![
+                PaletteEntry::Runtime(VANILLA_AIR),
+                PaletteEntry::Runtime(VANILLA_STONE),
+            ],
+            indices: roofed_indices,
+        };
+        let mut store = ServerChunkStore::new();
+        store.insert([0, 0], column_with_storage(0, 0, 4, roofed));
+        let scene = store.mesh_scene(&visuals(), [0.0, 65.0, 0.0]);
+        assert_eq!(scene.entries.len(), 1);
+        let vertices = &scene.entries[0].mesh.opaque.vertices;
+        let under_roof: Vec<_> = vertices
+            .iter()
+            .filter(|v| {
+                let p = v.pos_units();
+                (7 * 16..=9 * 16).contains(&p[0])
+                    && (3 * 16..=5 * 16).contains(&p[1])
+                    && (7 * 16..=9 * 16).contains(&p[2])
+            })
+            .collect();
+        assert!(!under_roof.is_empty());
+        assert!(
+            under_roof.iter().all(|v| v.light().1 == 0),
+            "expected roofed stone sky light 0, got {:?}",
+            under_roof.iter().map(|v| v.light()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

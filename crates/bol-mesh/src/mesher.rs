@@ -1,6 +1,7 @@
 //! Pure CPU subchunk mesher with neighbor culling, AO diagonal flip, and
 //! separate opaque/cutout/translucent geometry buffers.
 
+use crate::lighting::SubChunkLighting;
 use crate::vertex::{
     COORD_UNITS_PER_BLOCK, FLAG_CUTOUT, FLAG_TINTED, FLAG_TRANSLUCENT, Face, PackedChunkVertex,
     compute_vertex_ao,
@@ -332,7 +333,7 @@ impl SubChunkMesh {
     }
 }
 
-fn sample_entry<'a>(
+pub(crate) fn sample_entry<'a>(
     center: &'a PalettedStorage,
     neighbors: SubChunkNeighbors<'a>,
     x: i32,
@@ -528,6 +529,53 @@ fn box_face_covered_by_column(
     }
 }
 
+fn own_light(lighting: &SubChunkLighting, block_pos: [i32; 3], info: &BlockRenderInfo) -> (u8, u8) {
+    let own = lighting
+        .cell_light(block_pos[0], block_pos[1], block_pos[2])
+        .unwrap_or((0, 15));
+    (own.0.max(info.emissive_light.min(15)), own.1)
+}
+
+fn face_light(
+    lighting: &SubChunkLighting,
+    storage: &PalettedStorage,
+    neighbors: SubChunkNeighbors<'_>,
+    block_pos: [i32; 3],
+    face: Face,
+    info: &BlockRenderInfo,
+    resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+) -> (u8, u8) {
+    let own = own_light(lighting, block_pos, info);
+    let off = face.offset();
+    let adjacent_pos = [
+        block_pos[0] + off[0],
+        block_pos[1] + off[1],
+        block_pos[2] + off[2],
+    ];
+    let adjacent = if let Some(light) =
+        lighting.cell_light(adjacent_pos[0], adjacent_pos[1], adjacent_pos[2])
+    {
+        light
+    } else if let Some(entry) = sample_entry(
+        storage,
+        neighbors,
+        adjacent_pos[0],
+        adjacent_pos[1],
+        adjacent_pos[2],
+    ) {
+        let adjacent_info = resolve(entry);
+        let sky = if adjacent_info.layer == BlockRenderLayer::Opaque {
+            0
+        } else {
+            15
+        };
+        (adjacent_info.emissive_light.min(15), sky)
+    } else {
+        (0, 15)
+    };
+    (own.0.max(adjacent.0), own.1.max(adjacent.1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_quad(
     bucket: &mut MeshBuffer,
@@ -535,7 +583,7 @@ fn emit_quad(
     face: Face,
     aos: [u8; 4],
     uv_corners: [u8; 4],
-    info: &BlockRenderInfo,
+    light: (u8, u8),
     texture_layer: u16,
     flags: u16,
     tint: FaceTintSpec,
@@ -557,8 +605,8 @@ fn emit_quad(
             face,
             aos[i],
             uv_corners[i],
-            info.emissive_light,
-            15,
+            light.0,
+            light.1,
             texture_layer,
             face_flags,
             tint.tint_rgb,
@@ -604,6 +652,7 @@ fn emit_box_model(
     storage: &PalettedStorage,
     neighbors: SubChunkNeighbors<'_>,
     resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+    lighting: &SubChunkLighting,
     skip_boundary_faces: [bool; 6],
 ) {
     for model_box in model.boxes() {
@@ -636,13 +685,14 @@ fn emit_box_model(
             let (u_crop, v_crop) = model
                 .uv_crop()
                 .unwrap_or_else(|| box_face_uv_crops(face, *model_box));
+            let light = face_light(lighting, storage, neighbors, block_pos, face, info, resolve);
             emit_quad(
                 bucket,
                 positions,
                 face,
                 [3; 4],
                 [0, 1, 2, 3],
-                info,
+                light,
                 info.texture_layer_for_face(face),
                 flags,
                 tint,
@@ -745,6 +795,7 @@ fn emit_non_cube(
     storage: &PalettedStorage,
     neighbors: SubChunkNeighbors<'_>,
     resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+    lighting: &SubChunkLighting,
 ) {
     let bucket = match info.layer {
         BlockRenderLayer::Opaque => &mut mesh.opaque,
@@ -762,6 +813,7 @@ fn emit_non_cube(
             let face = Face::North;
             let tint = info.tint_for_face(face);
             let texture_layer = info.texture_layer_for_face(face);
+            let light = own_light(lighting, block_pos, info);
             for plane in planes {
                 let positions = plane.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
                 emit_quad(
@@ -770,7 +822,7 @@ fn emit_non_cube(
                     face,
                     [3; 4],
                     [0, 1, 2, 3],
-                    info,
+                    light,
                     texture_layer,
                     flags,
                     tint,
@@ -785,7 +837,7 @@ fn emit_non_cube(
                     face,
                     [3; 4],
                     [0, 1, 2, 3],
-                    info,
+                    light,
                     texture_layer,
                     flags,
                     tint,
@@ -799,7 +851,7 @@ fn emit_non_cube(
         BlockShape::Boxes(model) => {
             emit_box_model(
                 bucket, info, &model, base, flags, block_pos, storage, neighbors, resolve,
-                [false; 6],
+                lighting, [false; 6],
             );
         }
         BlockShape::Fence | BlockShape::Pane => {
@@ -815,6 +867,7 @@ fn emit_non_cube(
                 storage,
                 neighbors,
                 resolve,
+                lighting,
                 skip_boundary,
             );
         }
@@ -856,6 +909,8 @@ pub fn mesh_subchunk_with_tint(
         return mesh;
     }
 
+    let lighting = SubChunkLighting::compute(storage, neighbors, &palette_info, &mut resolve);
+
     let is_opaque_cube_at =
         |x: i32, y: i32, z: i32, r: &mut dyn FnMut(&PaletteEntry) -> BlockRenderInfo| {
             sample_entry(storage, neighbors, x, y, z).is_some_and(|e| r(e).is_opaque_cube())
@@ -894,6 +949,7 @@ pub fn mesh_subchunk_with_tint(
                         storage,
                         neighbors,
                         &mut resolve,
+                        &lighting,
                     );
                     continue;
                 }
@@ -973,13 +1029,22 @@ pub fn mesh_subchunk_with_tint(
                         ],
                     ];
                     let tint = info.tint_for_face(face);
+                    let light = face_light(
+                        &lighting,
+                        storage,
+                        neighbors,
+                        [x as i32, y as i32, z as i32],
+                        face,
+                        &info,
+                        &mut resolve,
+                    );
                     emit_quad(
                         bucket,
                         positions,
                         face,
                         aos,
                         [0, 1, 2, 3],
-                        &info,
+                        light,
                         info.texture_layer_for_face(face),
                         flags,
                         tint,
