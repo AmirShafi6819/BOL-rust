@@ -550,14 +550,13 @@ fn push_issue(issues: &mut Vec<GameAtlasIssue>, alias: &str, path: &str, reason:
 
 fn texture_path_candidates(raw_path: &str) -> Vec<String> {
     let lower = raw_path.to_ascii_lowercase();
-    if raw_path.len() >= 4 {
+    if lower.ends_with(".png") {
         let stem = &raw_path[..raw_path.len() - 4];
-        if lower.ends_with(".png") {
-            return vec![raw_path.to_owned(), format!("{stem}.tga")];
-        }
-        if lower.ends_with(".tga") {
-            return vec![raw_path.to_owned(), format!("{stem}.png")];
-        }
+        return vec![raw_path.to_owned(), format!("{stem}.tga")];
+    }
+    if lower.ends_with(".tga") {
+        let stem = &raw_path[..raw_path.len() - 4];
+        return vec![raw_path.to_owned(), format!("{stem}.png")];
     }
     vec![format!("{raw_path}.png"), format!("{raw_path}.tga")]
 }
@@ -566,26 +565,28 @@ fn load_texture_tile(
     stack: &PackStack,
     candidates: &[String],
 ) -> std::result::Result<Vec<u8>, String> {
-    for path in candidates {
-        let is_tga = path.to_ascii_lowercase().ends_with(".tga");
-        let max_bytes = if is_tga { MAX_TGA_BYTES } else { MAX_PNG_BYTES };
-        let Some(bytes) = stack
-            .read_bounded(path, max_bytes)
-            .map_err(|e| format!("read failed: {e}"))?
-        else {
-            continue;
-        };
-        let image = if is_tga {
-            let tga = decode_tga(&bytes).map_err(|e| format!("decode failed: {e}"))?;
-            PngImage {
-                width: tga.width,
-                height: tga.height,
-                rgba: tga.rgba,
-            }
-        } else {
-            decode_png(&bytes).map_err(|e| format!("decode failed: {e}"))?
-        };
-        return Ok(resample_tile(&image));
+    for layer in stack.layers() {
+        for path in candidates {
+            let is_tga = path.to_ascii_lowercase().ends_with(".tga");
+            let max_bytes = if is_tga { MAX_TGA_BYTES } else { MAX_PNG_BYTES };
+            let Some(bytes) = layer
+                .read_bounded(path, max_bytes)
+                .map_err(|e| format!("read failed: {e}"))?
+            else {
+                continue;
+            };
+            let image = if is_tga {
+                let tga = decode_tga(&bytes).map_err(|e| format!("decode failed: {e}"))?;
+                PngImage {
+                    width: tga.width,
+                    height: tga.height,
+                    rgba: tga.rgba,
+                }
+            } else {
+                decode_png(&bytes).map_err(|e| format!("decode failed: {e}"))?
+            };
+            return Ok(resample_tile(&image));
+        }
     }
     Err(format!(
         "file not found in any layer (tried {})",
@@ -960,6 +961,48 @@ mod tests {
         assert_ne!(tallgrass, fern);
         assert_ne!(tallgrass, reeds);
         assert_eq!(atlas.tile_pixel(tallgrass, 0, 0), Some([60, 150, 50, 255]));
+    }
+
+    #[test]
+    fn extensionless_unicode_texture_paths_do_not_panic() {
+        let root = TempData::new("unicode");
+        let base = "resource_packs/vanilla";
+        root.write(
+            &format!("{base}/textures/terrain_texture.json"),
+            r#"{
+                "texture_data": {"unicode": {"textures": "textures/blocks/石頭"}}
+            }"#
+            .as_bytes(),
+        );
+        root.write(&format!("{base}/blocks.json"), b"{}");
+        let assets = GameTerrainAssets::load(&root.root).expect("load Unicode alias");
+        assert_eq!(assets.atlas.missing_tile_fallbacks(), 1);
+        assert_eq!(assets.atlas.issues().len(), 1);
+        assert_eq!(assets.atlas.issues()[0].path, "textures/blocks/石頭.png");
+    }
+
+    #[test]
+    fn higher_priority_tga_overrides_lower_priority_png() {
+        let root = TempData::new("tga-override");
+        write_pack_files(&root);
+        let base = GameTerrainAssets::load(&root.root).expect("load base vanilla assets");
+        let dirt = base.atlas.tile_for_alias("dirt", 0).unwrap();
+        assert_eq!(base.atlas.tile_pixel(dirt, 0, 0), Some([100, 70, 50, 255]));
+
+        let extra = "user_pack";
+        root.write(
+            &format!("{extra}/textures/blocks/dirt.tga"),
+            &encode_solid_tga(16, 16, [42, 24, 12, 255]),
+        );
+        let layer = PackLayer::from_dir("user", &root.root.join(extra)).expect("open extra pack");
+        let layered = base
+            .with_higher_priority_layers(std::slice::from_ref(&layer))
+            .expect("layer extra pack");
+        let dirt = layered.atlas.tile_for_alias("dirt", 0).unwrap();
+        assert_eq!(
+            layered.atlas.tile_pixel(dirt, 0, 0),
+            Some([42, 24, 12, 255])
+        );
     }
 
     #[test]
