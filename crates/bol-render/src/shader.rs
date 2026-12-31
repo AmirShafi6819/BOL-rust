@@ -48,9 +48,10 @@ pub fn compile_wgsl(
 /// shading, and linear distance fog, then samples the tile selected by
 /// `texture_layer_id` from the bound terrain atlas.
 ///
-/// Bit layout (must stay in lockstep with `bol-mesh`'s `PackedChunkVertex::pack`):
-/// - `word0`: `x:5 | y:5 | z:5 | normal:3 | ao:2 | uv:2 | block_light:4 | sky_light:4`
-/// - `word1`: `texture_layer_id:16 | flags:16`
+/// Bit layout (must stay in lockstep with `bol-mesh`'s `PackedChunkVertex::pack_units`):
+/// - `word0`: `x:9 | y:9 | z:9 | normal:3 | ao:2` (coordinates in 1/16-block units)
+/// - `word1`: `texture_layer_id:16 | flags:16` (`flags` bits `0..=2` pass/tint,
+///   `3..=4` `uv_corner`, `5..=8` `block_light`, `9..=12` `sky_light`)
 /// - `word2`: `r:8 | g:8 | b:8 | spare:8`
 ///
 /// The face normal also selects a classic directional face shade (`Up` 1.0,
@@ -132,14 +133,15 @@ fn ao_factor(ao_level: u32) -> f32 {
 
 @vertex
 fn vs_main(model: VertexInput) -> VertexOutput {
-    let x = f32(model.word0 & 0x1Fu);
-    let y = f32((model.word0 >> 5u) & 0x1Fu);
-    let z = f32((model.word0 >> 10u) & 0x1Fu);
-    let face = (model.word0 >> 15u) & 0x07u;
-    let ao = (model.word0 >> 18u) & 0x03u;
-    let uv_corner = (model.word0 >> 20u) & 0x03u;
-    let block_light = f32((model.word0 >> 22u) & 0x0Fu);
-    let sky_light = f32((model.word0 >> 26u) & 0x0Fu);
+    let x = f32(model.word0 & 0x1FFu) / 16.0;
+    let y = f32((model.word0 >> 9u) & 0x1FFu) / 16.0;
+    let z = f32((model.word0 >> 18u) & 0x1FFu) / 16.0;
+    let face = (model.word0 >> 27u) & 0x07u;
+    let ao = (model.word0 >> 30u) & 0x03u;
+    let flags = model.word1 >> 16u;
+    let uv_corner = (flags >> 3u) & 0x03u;
+    let block_light = f32((flags >> 5u) & 0x0Fu);
+    let sky_light = f32((flags >> 9u) & 0x0Fu);
 
     let r = f32(model.word2 & 0xFFu) / 255.0;
     let g = f32((model.word2 >> 8u) & 0xFFu) / 255.0;

@@ -16,7 +16,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bol_assets::GameTerrainAssets;
-use bol_mesh::mesher::{BlockRenderInfo, BlockRenderLayer, FaceTintOverrides, FaceTintSpec};
+use bol_mesh::mesher::{
+    BlockRenderInfo, BlockRenderLayer, BlockShape, BoxModel, FaceTintOverrides, FaceTintSpec,
+    ModelBox,
+};
 use bol_render::atlas::{
     MISSING_TILE_INDEX, TILE_DIRT, TILE_GRASS_BLOCK, TILE_GRASS_SIDE, tile_index_for_block,
 };
@@ -316,9 +319,12 @@ fn resolve_block_info(
     if is_air_block(short) {
         return (BlockRenderInfo::AIR, false);
     }
+    let shape = resolve_block_shape(short, states);
+    let cutout_shape =
+        shape == BlockShape::Cross || is_door_block(short) || is_trapdoor_block(short);
     let layer = if is_translucent_block(short) {
         BlockRenderLayer::Translucent
-    } else if is_cutout_block(short) {
+    } else if is_cutout_block(short) || cutout_shape {
         BlockRenderLayer::Cutout
     } else {
         BlockRenderLayer::Opaque
@@ -331,6 +337,7 @@ fn resolve_block_info(
         tinted: false,
         emissive_light: 0,
         face_tint_overrides: FaceTintOverrides::default(),
+        shape,
     };
     if matches!(short, "grass" | "grass_block") {
         info.face_tint_overrides = FaceTintOverrides {
@@ -349,6 +356,189 @@ fn resolve_block_info(
         info.tinted = true;
     }
     (info, from_game_data)
+}
+
+fn state_text(states: &BTreeMap<String, Tag>, key: &str) -> Option<String> {
+    state_as_text(states.get(key)?)
+}
+
+fn state_u8(states: &BTreeMap<String, Tag>, key: &str) -> Option<u8> {
+    state_text(states, key)?.parse::<u8>().ok()
+}
+
+fn state_flag(states: &BTreeMap<String, Tag>, key: &str) -> bool {
+    state_text(states, key).is_some_and(|text| matches!(text.as_str(), "1" | "true"))
+}
+
+fn single_box(shape_box: ModelBox) -> BlockShape {
+    let mut model = BoxModel::new();
+    model.push(shape_box);
+    BlockShape::Boxes(model)
+}
+
+fn resolve_block_shape(short: &str, states: &BTreeMap<String, Tag>) -> BlockShape {
+    if short.ends_with("_double_slab") || short.ends_with("double_cut_copper_slab") {
+        return BlockShape::Cube;
+    }
+    if short.ends_with("_slab") {
+        let top = state_text(states, "minecraft:vertical_half")
+            .or_else(|| state_text(states, "vertical_half"))
+            .is_some_and(|half| half == "top");
+        return single_box(if top {
+            ModelBox::from_bounds(0, 8, 0, 16, 16, 16)
+        } else {
+            ModelBox::from_bounds(0, 0, 0, 16, 8, 16)
+        });
+    }
+    if short.ends_with("_stairs") {
+        let upside_down = state_flag(states, "upside_down_bit");
+        let direction = state_u8(states, "weirdo_direction").unwrap_or(0) & 0x03;
+        let (base_y0, base_y1, step_y0, step_y1) = if upside_down {
+            (8, 16, 0, 8)
+        } else {
+            (0, 8, 8, 16)
+        };
+        // Bedrock `weirdo_direction`: 0=East, 1=West, 2=South, 3=North —
+        // the direction the stairs' full-block side faces, so the half-width
+        // step sits on that half of the block.
+        let step = match direction {
+            0 => ModelBox::from_bounds(8, step_y0, 0, 16, step_y1, 16),
+            1 => ModelBox::from_bounds(0, step_y0, 0, 8, step_y1, 16),
+            2 => ModelBox::from_bounds(0, step_y0, 8, 16, step_y1, 16),
+            _ => ModelBox::from_bounds(0, step_y0, 0, 16, step_y1, 8),
+        };
+        let mut model = BoxModel::new();
+        model.push(ModelBox::from_bounds(0, base_y0, 0, 16, base_y1, 16));
+        model.push(step);
+        return BlockShape::Boxes(model);
+    }
+    if is_cross_plant(short) {
+        return BlockShape::Cross;
+    }
+    if short.ends_with("_carpet") || matches!(short, "moss_carpet" | "pale_moss_carpet") {
+        return single_box(ModelBox::from_bounds(0, 0, 0, 16, 1, 16));
+    }
+    if short == "snow_layer" {
+        let height = state_u8(states, "height").unwrap_or(0).min(7);
+        let top = (height + 1) * 2;
+        if top >= 16 {
+            return BlockShape::Cube;
+        }
+        return single_box(ModelBox::from_bounds(0, 0, 0, 16, top, 16));
+    }
+    if is_door_block(short) {
+        let direction = state_u8(states, "direction").unwrap_or(0) & 0x03;
+        let open = state_flag(states, "open_bit");
+        let hinge = state_flag(states, "door_hinge_bit");
+        if !open {
+            // Closed door panel sits on the edge opposite the door's "inside"
+            // facing: direction 0=South, 1=West, 2=North, 3=East. The hinge
+            // only chooses the open rotation side, not the closed panel edge.
+            return single_box(match direction {
+                0 => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+                1 => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+                2 => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+                _ => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+            });
+        }
+        return single_box(match (direction, hinge) {
+            (0, false) => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+            (0, true) => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+            (1, false) => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+            (1, true) => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+            (2, false) => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+            (2, true) => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+            (3, false) => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+            _ => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+        });
+    }
+    if is_trapdoor_block(short) {
+        let direction = state_u8(states, "direction").unwrap_or(0) & 0x03;
+        let open = state_flag(states, "open_bit");
+        let upside_down = state_flag(states, "upside_down_bit");
+        if !open {
+            let y0 = if upside_down { 13 } else { 0 };
+            return single_box(ModelBox::from_bounds(0, y0, 0, 16, y0 + 3, 16));
+        }
+        return single_box(match direction {
+            0 => ModelBox::from_bounds(0, 0, 13, 16, 16, 16),
+            1 => ModelBox::from_bounds(13, 0, 0, 16, 16, 16),
+            2 => ModelBox::from_bounds(0, 0, 0, 16, 16, 3),
+            _ => ModelBox::from_bounds(0, 0, 0, 3, 16, 16),
+        });
+    }
+    BlockShape::Cube
+}
+
+fn is_door_block(short: &str) -> bool {
+    short.ends_with("_door") || matches!(short, "wooden_door" | "iron_door" | "copper_door")
+}
+
+fn is_trapdoor_block(short: &str) -> bool {
+    short.ends_with("_trapdoor") || short == "trapdoor"
+}
+
+fn is_cross_plant(short: &str) -> bool {
+    matches!(
+        short,
+        "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "deadbush"
+            | "dandelion"
+            | "poppy"
+            | "blue_orchid"
+            | "allium"
+            | "azure_bluet"
+            | "oxeye_daisy"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "sunflower"
+            | "lilac"
+            | "rose_bush"
+            | "peony"
+            | "torchflower"
+            | "closed_eyeblossom"
+            | "open_eyeblossom"
+            | "brown_mushroom"
+            | "red_mushroom"
+            | "crimson_fungus"
+            | "warped_fungus"
+            | "crimson_roots"
+            | "warped_roots"
+            | "nether_sprouts"
+            | "sweet_berry_bush"
+            | "bamboo_sapling"
+            | "bamboo"
+            | "sugar_cane"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroot"
+            | "melon_stem"
+            | "pumpkin_stem"
+            | "nether_wart"
+            | "torchflower_crop"
+            | "pitcher_crop"
+            | "spore_blossom"
+            | "glow_lichen"
+            | "hanging_roots"
+            | "short_dry_grass"
+            | "tall_dry_grass"
+            | "bush"
+            | "firefly_bush"
+            | "wildflowers"
+            | "pink_petals"
+            | "leaf_litter"
+            | "kelp"
+            | "seagrass"
+    ) || short.ends_with("_sapling")
+        || short.ends_with("_tulip")
+        || short.ends_with("_coral_fan")
+        || short.ends_with("_coral_wall_fan")
+        || short.contains("vine")
 }
 
 fn resolve_face_tiles(
@@ -380,41 +570,145 @@ pub(crate) fn resolve_named_block_info(
     resolve_block_info(name, &states, assets).0
 }
 
+fn push_candidate(out: &mut Vec<(String, usize)>, key: &str, candidate_variant: usize) {
+    let key = key.to_owned();
+    if !out.iter().any(|(existing, existing_variant)| {
+        *existing == key && *existing_variant == candidate_variant
+    }) {
+        out.push((key, candidate_variant));
+    }
+}
+
 fn candidate_blocks(name: &str, short: &str, variant: usize) -> Vec<(String, usize)> {
     let mut out = vec![(name.to_owned(), variant)];
-    let mut push = |key: &str, candidate_variant: usize| {
-        let key = key.to_owned();
-        if !out.iter().any(|(existing, existing_variant)| {
-            *existing == key && *existing_variant == candidate_variant
-        }) {
-            out.push((key, candidate_variant));
-        }
-    };
     if short == "grass_block" {
-        push("grass", variant);
+        push_candidate(&mut out, "grass", variant);
     }
     if let Some(stem) = short.strip_suffix("_planks") {
         if let Some(index) = wood_variant(stem) {
-            push("planks", index);
+            push_candidate(&mut out, "planks", index);
         }
     } else if let Some(stem) = short.strip_suffix("_log") {
         if let Some(index) = wood_variant(stem) {
             if index < 4 {
-                push("log", index);
+                push_candidate(&mut out, "log", index);
             } else {
-                push("log2", index - 4);
+                push_candidate(&mut out, "log2", index - 4);
             }
         }
     } else if let Some(stem) = short.strip_suffix("_leaves") {
         if let Some(index) = wood_variant(stem) {
             if index < 4 {
-                push("leaves", index);
+                push_candidate(&mut out, "leaves", index);
             } else {
-                push("leaves2", index - 4);
+                push_candidate(&mut out, "leaves2", index - 4);
             }
         }
     }
+    if let Some(stem) = short.strip_suffix("_double_slab") {
+        push_slab_candidates(&mut out, stem, variant);
+    } else if let Some(stem) = short.strip_suffix("_slab") {
+        push_slab_candidates(&mut out, stem, variant);
+    } else if let Some(stem) = short.strip_suffix("_stairs") {
+        if let Some(index) = wood_variant(stem) {
+            push_candidate(&mut out, "planks", index);
+        }
+        push_candidate(&mut out, stem, variant);
+        if let Some(alias) = legacy_material_alias(stem) {
+            push_candidate(&mut out, alias, variant);
+        }
+    } else if let Some(stem) = short.strip_suffix("_carpet") {
+        if let Some(index) = wool_color_index(stem) {
+            push_candidate(&mut out, "carpet", index);
+        }
+    }
+    match short {
+        "short_grass" | "tall_grass" => push_candidate(&mut out, "tallgrass", 0),
+        "fern" | "large_fern" => push_candidate(&mut out, "tallgrass", 2),
+        "dandelion" => push_candidate(&mut out, "yellow_flower", 0),
+        "brown_mushroom" => push_candidate(&mut out, "mushroom_brown", 0),
+        "red_mushroom" => push_candidate(&mut out, "mushroom_red", 0),
+        "dead_bush" | "deadbush" => push_candidate(&mut out, "deadbush", 0),
+        "sugar_cane" => push_candidate(&mut out, "reeds", 0),
+        "oak_door" => push_candidate(&mut out, "wooden_door", 0),
+        "oak_trapdoor" => push_candidate(&mut out, "trapdoor", 0),
+        _ => {}
+    }
+    if let Some(index) = flower_variant(short) {
+        push_candidate(&mut out, "red_flower", index);
+    }
+    if let Some(stem) = short.strip_suffix("_sapling") {
+        if let Some(index) = wood_variant(stem) {
+            push_candidate(&mut out, "sapling", index);
+        }
+    }
     out
+}
+
+fn push_slab_candidates(out: &mut Vec<(String, usize)>, stem: &str, variant: usize) {
+    if let Some(index) = wood_variant(stem) {
+        push_candidate(out, "wooden_slab", index);
+        push_candidate(out, "planks", index);
+    }
+    if stem == "smooth_stone" || stem == "stone" {
+        push_candidate(out, "stone_slab", 0);
+    }
+    push_candidate(out, stem, variant);
+    if let Some(alias) = legacy_material_alias(stem) {
+        push_candidate(out, alias, variant);
+    }
+}
+
+fn legacy_material_alias(stem: &str) -> Option<&'static str> {
+    match stem {
+        "stone_brick" => Some("stonebrick"),
+        "smooth_stone" => Some("stone"),
+        "cobbled_deepslate" | "deepslate" => Some("deepslate"),
+        "prismarine_brick" => Some("prismarine_bricks"),
+        "smooth_sandstone" | "cut_sandstone" => Some("sandstone_normal"),
+        "smooth_red_sandstone" | "cut_red_sandstone" => Some("red_sandstone_normal"),
+        "smooth_quartz" => Some("quartz_block_top"),
+        _ => None,
+    }
+}
+
+fn flower_variant(short: &str) -> Option<usize> {
+    match short {
+        "poppy" => Some(0),
+        "blue_orchid" => Some(1),
+        "allium" => Some(2),
+        "azure_bluet" => Some(3),
+        "red_tulip" => Some(4),
+        "orange_tulip" => Some(5),
+        "white_tulip" => Some(6),
+        "pink_tulip" => Some(7),
+        "oxeye_daisy" => Some(8),
+        "cornflower" => Some(9),
+        "lily_of_the_valley" => Some(10),
+        _ => None,
+    }
+}
+
+fn wool_color_index(color: &str) -> Option<usize> {
+    match color {
+        "white" => Some(0),
+        "orange" => Some(1),
+        "magenta" => Some(2),
+        "light_blue" => Some(3),
+        "yellow" => Some(4),
+        "lime" => Some(5),
+        "pink" => Some(6),
+        "gray" => Some(7),
+        "light_gray" | "silver" => Some(8),
+        "cyan" => Some(9),
+        "purple" => Some(10),
+        "blue" => Some(11),
+        "brown" => Some(12),
+        "green" => Some(13),
+        "red" => Some(14),
+        "black" => Some(15),
+        _ => None,
+    }
 }
 
 fn wood_variant(stem: &str) -> Option<usize> {
@@ -778,5 +1072,408 @@ mod tests {
             fnv1_64_block_name("minecraft:cyan_terracotta"),
             35_106_087_384_923_613
         );
+    }
+
+    fn state_map(pairs: &[(&str, &str)]) -> BTreeMap<String, Tag> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), Tag::String((*value).to_owned())))
+            .collect()
+    }
+
+    fn box_bounds(info: &BlockRenderInfo) -> Vec<([u8; 3], [u8; 3])> {
+        match info.shape {
+            BlockShape::Boxes(model) => model
+                .boxes()
+                .iter()
+                .map(|model_box| (model_box.min, model_box.max))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn slab_and_double_slab_shapes_follow_vertical_half_state() {
+        let bottom = resolve_block_info(
+            "minecraft:oak_slab",
+            &state_map(&[("minecraft:vertical_half", "bottom")]),
+            None,
+        )
+        .0;
+        assert_eq!(bottom.layer, BlockRenderLayer::Opaque);
+        assert_eq!(
+            box_bounds(&bottom),
+            vec![([0, 0, 0], [16, 8, 16])],
+            "bottom slab"
+        );
+        let top = resolve_block_info(
+            "minecraft:oak_slab",
+            &state_map(&[("minecraft:vertical_half", "top")]),
+            None,
+        )
+        .0;
+        assert_eq!(box_bounds(&top), vec![([0, 8, 0], [16, 16, 16])]);
+        for name in [
+            "minecraft:oak_double_slab",
+            "minecraft:double_cut_copper_slab",
+            "minecraft:exposed_double_cut_copper_slab",
+            "minecraft:oxidized_double_cut_copper_slab",
+            "minecraft:weathered_double_cut_copper_slab",
+            "minecraft:waxed_double_cut_copper_slab",
+            "minecraft:waxed_exposed_double_cut_copper_slab",
+            "minecraft:waxed_oxidized_double_cut_copper_slab",
+            "minecraft:waxed_weathered_double_cut_copper_slab",
+        ] {
+            let double = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(double.shape, BlockShape::Cube, "{name}");
+        }
+        let single_copper = resolve_block_info(
+            "minecraft:cut_copper_slab",
+            &state_map(&[("minecraft:vertical_half", "bottom")]),
+            None,
+        )
+        .0;
+        assert_eq!(box_bounds(&single_copper), vec![([0, 0, 0], [16, 8, 16])]);
+    }
+
+    #[test]
+    fn stairs_shape_follows_weirdo_direction_and_upside_down_bit() {
+        for (direction, step_min, step_max) in [
+            ("0", [8, 8, 0], [16, 16, 16]),
+            ("1", [0, 8, 0], [8, 16, 16]),
+            ("2", [0, 8, 8], [16, 16, 16]),
+            ("3", [0, 8, 0], [16, 16, 8]),
+        ] {
+            let info = resolve_block_info(
+                "minecraft:stone_stairs",
+                &state_map(&[("weirdo_direction", direction), ("upside_down_bit", "0")]),
+                None,
+            )
+            .0;
+            assert_eq!(
+                box_bounds(&info),
+                vec![([0, 0, 0], [16, 8, 16]), (step_min, step_max)],
+                "direction {direction}"
+            );
+        }
+        let upside_down = resolve_block_info(
+            "minecraft:stone_stairs",
+            &state_map(&[("weirdo_direction", "0"), ("upside_down_bit", "1")]),
+            None,
+        )
+        .0;
+        assert_eq!(
+            box_bounds(&upside_down),
+            vec![([0, 8, 0], [16, 16, 16]), ([8, 0, 0], [16, 8, 16])]
+        );
+    }
+
+    #[test]
+    fn plants_use_cross_shape_and_cutout_layer() {
+        for name in [
+            "minecraft:poppy",
+            "minecraft:short_grass",
+            "minecraft:oak_sapling",
+            "minecraft:crimson_roots",
+            "minecraft:white_tulip",
+        ] {
+            let info = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(info.shape, BlockShape::Cross, "{name}");
+            assert_eq!(info.layer, BlockRenderLayer::Cutout, "{name}");
+        }
+        let lily = resolve_block_info("minecraft:waterlily", &BTreeMap::new(), None).0;
+        assert_eq!(lily.shape, BlockShape::Cube);
+        assert_eq!(lily.layer, BlockRenderLayer::Cutout);
+    }
+
+    #[test]
+    fn carpet_and_snow_layer_heights_map_to_box_models() {
+        for name in ["minecraft:white_carpet", "minecraft:moss_carpet"] {
+            let info = resolve_block_info(name, &BTreeMap::new(), None).0;
+            assert_eq!(info.layer, BlockRenderLayer::Opaque);
+            assert_eq!(box_bounds(&info), vec![([0, 0, 0], [16, 1, 16])], "{name}");
+        }
+        let snow0 =
+            resolve_block_info("minecraft:snow_layer", &state_map(&[("height", "0")]), None).0;
+        assert_eq!(box_bounds(&snow0), vec![([0, 0, 0], [16, 2, 16])]);
+        let snow3 =
+            resolve_block_info("minecraft:snow_layer", &state_map(&[("height", "3")]), None).0;
+        assert_eq!(box_bounds(&snow3), vec![([0, 0, 0], [16, 8, 16])]);
+        let snow7 =
+            resolve_block_info("minecraft:snow_layer", &state_map(&[("height", "7")]), None).0;
+        assert_eq!(snow7.shape, BlockShape::Cube);
+    }
+
+    #[test]
+    fn door_and_trapdoor_shapes_follow_orientation_states() {
+        for (direction, expected_min, expected_max) in [
+            ("0", [0, 0, 0], [16, 16, 3]),
+            ("1", [13, 0, 0], [16, 16, 16]),
+            ("2", [0, 0, 13], [16, 16, 16]),
+            ("3", [0, 0, 0], [3, 16, 16]),
+        ] {
+            for hinge in ["0", "1"] {
+                let closed = resolve_block_info(
+                    "minecraft:wooden_door",
+                    &state_map(&[
+                        ("direction", direction),
+                        ("open_bit", "0"),
+                        ("door_hinge_bit", hinge),
+                        ("upper_block_bit", "0"),
+                    ]),
+                    None,
+                )
+                .0;
+                assert_eq!(closed.layer, BlockRenderLayer::Cutout);
+                assert_eq!(
+                    box_bounds(&closed),
+                    vec![(expected_min, expected_max)],
+                    "closed direction={direction} hinge={hinge}"
+                );
+            }
+        }
+        for (direction, hinge, expected_min, expected_max) in [
+            ("0", "0", [13, 0, 0], [16, 16, 16]),
+            ("0", "1", [0, 0, 0], [3, 16, 16]),
+            ("1", "0", [0, 0, 13], [16, 16, 16]),
+            ("1", "1", [0, 0, 0], [16, 16, 3]),
+            ("2", "0", [0, 0, 0], [3, 16, 16]),
+            ("2", "1", [13, 0, 0], [16, 16, 16]),
+            ("3", "0", [0, 0, 0], [16, 16, 3]),
+            ("3", "1", [0, 0, 13], [16, 16, 16]),
+        ] {
+            let opened = resolve_block_info(
+                "minecraft:wooden_door",
+                &state_map(&[
+                    ("direction", direction),
+                    ("open_bit", "1"),
+                    ("door_hinge_bit", hinge),
+                    ("upper_block_bit", "0"),
+                ]),
+                None,
+            )
+            .0;
+            assert_eq!(
+                box_bounds(&opened),
+                vec![(expected_min, expected_max)],
+                "open direction={direction} hinge={hinge}"
+            );
+        }
+
+        let trapdoor_closed = resolve_block_info(
+            "minecraft:trapdoor",
+            &state_map(&[
+                ("direction", "0"),
+                ("open_bit", "0"),
+                ("upside_down_bit", "0"),
+            ]),
+            None,
+        )
+        .0;
+        assert_eq!(trapdoor_closed.layer, BlockRenderLayer::Cutout);
+        assert_eq!(box_bounds(&trapdoor_closed), vec![([0, 0, 0], [16, 3, 16])]);
+        let trapdoor_top = resolve_block_info(
+            "minecraft:trapdoor",
+            &state_map(&[
+                ("direction", "0"),
+                ("open_bit", "0"),
+                ("upside_down_bit", "1"),
+            ]),
+            None,
+        )
+        .0;
+        assert_eq!(box_bounds(&trapdoor_top), vec![([0, 13, 0], [16, 16, 16])]);
+        let trapdoor_open = resolve_block_info(
+            "minecraft:trapdoor",
+            &state_map(&[
+                ("direction", "0"),
+                ("open_bit", "1"),
+                ("upside_down_bit", "0"),
+            ]),
+            None,
+        )
+        .0;
+        assert_eq!(box_bounds(&trapdoor_open), vec![([0, 0, 13], [16, 16, 16])]);
+    }
+
+    #[test]
+    #[ignore = "requires local Bedrock game data (set BOL_GAME_DATA_DIR or install game files)"]
+    fn local_game_data_resolves_non_cube_shape_tiles() {
+        let dir = bol_assets::discover_game_data_dir().expect("local Bedrock game data directory");
+        let assets = GameTerrainAssets::load(&dir).expect("load local Bedrock game data");
+        let missing = assets.atlas.missing_tile_index();
+        let cases: Vec<(&str, BTreeMap<String, Tag>)> = vec![
+            (
+                "minecraft:oak_slab",
+                state_map(&[("minecraft:vertical_half", "bottom")]),
+            ),
+            (
+                "minecraft:smooth_stone_slab",
+                state_map(&[("minecraft:vertical_half", "top")]),
+            ),
+            (
+                "minecraft:oak_stairs",
+                state_map(&[("weirdo_direction", "0"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:spruce_stairs",
+                state_map(&[("weirdo_direction", "1"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:stone_stairs",
+                state_map(&[("weirdo_direction", "2"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:brick_stairs",
+                state_map(&[("weirdo_direction", "1"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:sandstone_stairs",
+                state_map(&[("weirdo_direction", "3"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:granite_stairs",
+                state_map(&[("weirdo_direction", "0"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:cobblestone_stairs",
+                state_map(&[("weirdo_direction", "0"), ("upside_down_bit", "0")]),
+            ),
+            (
+                "minecraft:stone_brick_stairs",
+                state_map(&[("weirdo_direction", "0"), ("upside_down_bit", "0")]),
+            ),
+            ("minecraft:white_carpet", BTreeMap::new()),
+            ("minecraft:black_carpet", BTreeMap::new()),
+            ("minecraft:red_carpet", BTreeMap::new()),
+            ("minecraft:snow_layer", state_map(&[("height", "3")])),
+            ("minecraft:poppy", BTreeMap::new()),
+            ("minecraft:blue_orchid", BTreeMap::new()),
+            ("minecraft:allium", BTreeMap::new()),
+            ("minecraft:azure_bluet", BTreeMap::new()),
+            ("minecraft:red_tulip", BTreeMap::new()),
+            ("minecraft:orange_tulip", BTreeMap::new()),
+            ("minecraft:white_tulip", BTreeMap::new()),
+            ("minecraft:pink_tulip", BTreeMap::new()),
+            ("minecraft:oxeye_daisy", BTreeMap::new()),
+            ("minecraft:cornflower", BTreeMap::new()),
+            ("minecraft:lily_of_the_valley", BTreeMap::new()),
+            ("minecraft:dandelion", BTreeMap::new()),
+            ("minecraft:short_grass", BTreeMap::new()),
+            // Fern and sugar cane reference TGA textures (`fern.tga`,
+            // `reeds.tga`) that the PNG-only atlas decoder does not decode yet.
+            ("minecraft:oak_sapling", BTreeMap::new()),
+            ("minecraft:spruce_sapling", BTreeMap::new()),
+            ("minecraft:brown_mushroom", BTreeMap::new()),
+            ("minecraft:red_mushroom", BTreeMap::new()),
+            ("minecraft:dead_bush", BTreeMap::new()),
+            (
+                "minecraft:wooden_door",
+                state_map(&[
+                    ("direction", "0"),
+                    ("open_bit", "0"),
+                    ("door_hinge_bit", "0"),
+                    ("upper_block_bit", "0"),
+                ]),
+            ),
+            (
+                "minecraft:spruce_door",
+                state_map(&[
+                    ("direction", "1"),
+                    ("open_bit", "0"),
+                    ("door_hinge_bit", "0"),
+                    ("upper_block_bit", "0"),
+                ]),
+            ),
+            (
+                "minecraft:iron_door",
+                state_map(&[
+                    ("direction", "0"),
+                    ("open_bit", "0"),
+                    ("door_hinge_bit", "0"),
+                    ("upper_block_bit", "0"),
+                ]),
+            ),
+            (
+                "minecraft:trapdoor",
+                state_map(&[
+                    ("direction", "0"),
+                    ("open_bit", "0"),
+                    ("upside_down_bit", "0"),
+                ]),
+            ),
+            (
+                "minecraft:spruce_trapdoor",
+                state_map(&[
+                    ("direction", "0"),
+                    ("open_bit", "1"),
+                    ("upside_down_bit", "0"),
+                ]),
+            ),
+            (
+                "minecraft:iron_trapdoor",
+                state_map(&[
+                    ("direction", "0"),
+                    ("open_bit", "0"),
+                    ("upside_down_bit", "1"),
+                ]),
+            ),
+        ];
+        let mut resolved = 0usize;
+        let mut unresolved = Vec::new();
+        for (name, states) in &cases {
+            let (info, from_game_data) = resolve_block_info(name, states, Some(&assets));
+            let has_missing = info.face_texture_layers.contains(&missing);
+            if from_game_data && !has_missing {
+                resolved += 1;
+            } else {
+                unresolved.push((*name, info.face_texture_layers));
+            }
+        }
+        println!(
+            "non-cube local tiles: resolved {resolved}/{} unresolved={unresolved:?}",
+            cases.len()
+        );
+        assert_eq!(
+            unresolved.len(),
+            0,
+            "unresolved non-cube tiles: {unresolved:?}"
+        );
+    }
+
+    #[test]
+    fn non_cube_names_map_to_legacy_texture_aliases() {
+        for (name, short, expected_key, expected_variant) in [
+            ("minecraft:oak_slab", "oak_slab", "wooden_slab", 0),
+            ("minecraft:spruce_slab", "spruce_slab", "wooden_slab", 1),
+            ("minecraft:white_carpet", "white_carpet", "carpet", 0),
+            ("minecraft:black_carpet", "black_carpet", "carpet", 15),
+            ("minecraft:short_grass", "short_grass", "tallgrass", 0),
+            ("minecraft:fern", "fern", "tallgrass", 2),
+            ("minecraft:poppy", "poppy", "red_flower", 0),
+            ("minecraft:white_tulip", "white_tulip", "red_flower", 6),
+            ("minecraft:oak_sapling", "oak_sapling", "sapling", 0),
+            ("minecraft:spruce_sapling", "spruce_sapling", "sapling", 1),
+            (
+                "minecraft:stone_brick_stairs",
+                "stone_brick_stairs",
+                "stonebrick",
+                0,
+            ),
+            (
+                "minecraft:smooth_stone_slab",
+                "smooth_stone_slab",
+                "stone_slab",
+                0,
+            ),
+        ] {
+            let candidates = candidate_blocks(name, short, 0);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(key, variant)| key == expected_key && *variant == expected_variant),
+                "{name} candidates {candidates:?} missing {expected_key}:{expected_variant}"
+            );
+        }
     }
 }

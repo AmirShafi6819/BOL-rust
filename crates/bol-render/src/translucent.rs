@@ -102,8 +102,12 @@ fn quad_centroid(
         seen[seen_len] = index;
         seen_len += 1;
         // Validation ran before this helper, so every index is in bounds.
-        let pos = vertices[index as usize].pos();
-        local_sum += Vec3::new(f32::from(pos[0]), f32::from(pos[1]), f32::from(pos[2]));
+        let pos = vertices[index as usize].pos_units();
+        local_sum += Vec3::new(
+            f32::from(pos[0]) / 16.0,
+            f32::from(pos[1]) / 16.0,
+            f32::from(pos[2]) / 16.0,
+        );
     }
     // `seen_len >= 1` because a quad always has six indices.
     let centroid = local_sum / seen_len as f32;

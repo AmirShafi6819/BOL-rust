@@ -2,9 +2,131 @@
 //! separate opaque/cutout/translucent geometry buffers.
 
 use crate::vertex::{
-    FLAG_CUTOUT, FLAG_TINTED, FLAG_TRANSLUCENT, Face, PackedChunkVertex, compute_vertex_ao,
+    COORD_UNITS_PER_BLOCK, FLAG_CUTOUT, FLAG_TINTED, FLAG_TRANSLUCENT, Face, PackedChunkVertex,
+    compute_vertex_ao,
 };
 use bol_world::subchunk::{PaletteEntry, PalettedStorage};
+
+/// One axis-aligned cuboid of a non-cube block model, in 1/16-block units
+/// (`0..=16` on each axis).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelBox {
+    /// Minimum corner (`[x, y, z]` in 1/16-block units).
+    pub min: [u8; 3],
+    /// Maximum corner (`[x, y, z]` in 1/16-block units).
+    pub max: [u8; 3],
+}
+
+impl ModelBox {
+    /// Full-block box `[0, 0, 0]..[16, 16, 16]`.
+    pub const FULL: Self = Self {
+        min: [0, 0, 0],
+        max: [16, 16, 16],
+    };
+
+    /// Creates a box from clamped 1/16-block bounds.
+    #[must_use]
+    pub const fn new(min: [u8; 3], max: [u8; 3]) -> Self {
+        Self {
+            min: [
+                if min[0] > 16 { 16 } else { min[0] },
+                if min[1] > 16 { 16 } else { min[1] },
+                if min[2] > 16 { 16 } else { min[2] },
+            ],
+            max: [
+                if max[0] > 16 { 16 } else { max[0] },
+                if max[1] > 16 { 16 } else { max[1] },
+                if max[2] > 16 { 16 } else { max[2] },
+            ],
+        }
+    }
+
+    /// Convenience constructor from scalar bounds in 1/16-block units.
+    #[must_use]
+    pub const fn from_bounds(x0: u8, y0: u8, z0: u8, x1: u8, y1: u8, z1: u8) -> Self {
+        Self::new([x0, y0, z0], [x1, y1, z1])
+    }
+}
+
+/// Maximum number of boxes in one [`BoxModel`] (stairs need 2, fences/walls
+/// up to 5).
+pub const MAX_MODEL_BOXES: usize = 6;
+
+/// Compact list of axis-aligned model boxes for a non-cube block shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxModel {
+    boxes: [ModelBox; MAX_MODEL_BOXES],
+    len: u8,
+}
+
+impl Default for BoxModel {
+    fn default() -> Self {
+        Self {
+            boxes: [ModelBox::FULL; MAX_MODEL_BOXES],
+            len: 0,
+        }
+    }
+}
+
+impl BoxModel {
+    /// Empty box list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            boxes: [ModelBox::FULL; MAX_MODEL_BOXES],
+            len: 0,
+        }
+    }
+
+    /// Appends a box if capacity remains; returns `false` when full.
+    pub fn push(&mut self, model_box: ModelBox) -> bool {
+        let index = usize::from(self.len);
+        if index >= MAX_MODEL_BOXES {
+            return false;
+        }
+        self.boxes[index] = model_box;
+        self.len += 1;
+        true
+    }
+
+    /// Returns the boxes in insertion order.
+    #[must_use]
+    pub fn boxes(&self) -> &[ModelBox] {
+        &self.boxes[..usize::from(self.len)]
+    }
+
+    /// Returns the number of boxes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `true` when the model has no boxes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Geometry model for a block state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlockShape {
+    /// Full `16x16x16` cube (default; culls against opaque cubes and computes AO).
+    #[default]
+    Cube,
+    /// Two crossed diagonal quads (plants/flowers/saplings), emitted double-sided.
+    Cross,
+    /// One or more axis-aligned boxes in 1/16-block units (slabs, stairs, doors, ...).
+    Boxes(BoxModel),
+}
+
+impl BlockShape {
+    /// Returns `true` for the full-cube shape.
+    #[must_use]
+    pub const fn is_cube(self) -> bool {
+        matches!(self, Self::Cube)
+    }
+}
 
 /// Render pass bucket for a block state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +186,8 @@ pub struct BlockRenderInfo {
     /// Per-face tint overrides (`IMPL-037`); faces without an override fall
     /// back to the block-level `tint_rgb`/`tinted` values.
     pub face_tint_overrides: FaceTintOverrides,
+    /// Non-cube geometry descriptor (`M2-006`); defaults to a full cube.
+    pub shape: BlockShape,
 }
 
 impl BlockRenderInfo {
@@ -79,6 +203,7 @@ impl BlockRenderInfo {
             bottom: None,
             sides: None,
         },
+        shape: BlockShape::Cube,
     };
 
     /// Creates a descriptor that uses `texture_layer` on all six faces.
@@ -101,7 +226,15 @@ impl BlockRenderInfo {
                 bottom: None,
                 sides: None,
             },
+            shape: BlockShape::Cube,
         }
+    }
+
+    /// Returns `true` when this descriptor is an opaque full cube that fully
+    /// occludes a touching neighbor face.
+    #[must_use]
+    pub const fn is_opaque_cube(&self) -> bool {
+        matches!(self.layer, BlockRenderLayer::Opaque) && self.shape.is_cube()
     }
 
     /// Returns the atlas tile index for `face`.
@@ -246,6 +379,206 @@ fn face_corners(face: Face) -> FaceCorners {
     FaceCorners { corners, us, vs }
 }
 
+fn layer_flags(layer: BlockRenderLayer) -> u16 {
+    match layer {
+        BlockRenderLayer::Cutout => FLAG_CUTOUT,
+        BlockRenderLayer::Translucent => FLAG_TRANSLUCENT,
+        BlockRenderLayer::Opaque | BlockRenderLayer::Air => 0,
+    }
+}
+
+fn box_face_corners(face: Face, model_box: ModelBox) -> [[u16; 3]; 4] {
+    let [x0, y0, z0] = model_box.min.map(u16::from);
+    let [x1, y1, z1] = model_box.max.map(u16::from);
+    match face {
+        Face::Down => [[x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1]],
+        Face::Up => [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+        Face::North => [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+        Face::South => [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+        Face::West => [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+        Face::East => [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+    }
+}
+
+fn box_face_on_boundary(face: Face, model_box: ModelBox) -> bool {
+    match face {
+        Face::Down => model_box.min[1] == 0,
+        Face::Up => model_box.max[1] == 16,
+        Face::North => model_box.min[2] == 0,
+        Face::South => model_box.max[2] == 16,
+        Face::West => model_box.min[0] == 0,
+        Face::East => model_box.max[0] == 16,
+    }
+}
+
+fn neighbor_is_opaque_cube(
+    storage: &PalettedStorage,
+    neighbors: SubChunkNeighbors<'_>,
+    x: i32,
+    y: i32,
+    z: i32,
+    resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+) -> bool {
+    sample_entry(storage, neighbors, x, y, z).is_some_and(|e| resolve(e).is_opaque_cube())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_quad(
+    bucket: &mut MeshBuffer,
+    positions: [[u16; 3]; 4],
+    face: Face,
+    aos: [u8; 4],
+    uv_corners: [u8; 4],
+    info: &BlockRenderInfo,
+    texture_layer: u16,
+    flags: u16,
+    tint: FaceTintSpec,
+    reverse_winding: bool,
+    flip_diagonal: bool,
+) {
+    let base = bucket.vertices.len() as u32;
+    let mut face_flags = flags;
+    if tint.tinted {
+        face_flags |= FLAG_TINTED;
+    }
+    for i in 0..4 {
+        bucket.vertices.push(PackedChunkVertex::pack_units(
+            positions[i][0],
+            positions[i][1],
+            positions[i][2],
+            face,
+            aos[i],
+            uv_corners[i],
+            info.emissive_light,
+            15,
+            texture_layer,
+            face_flags,
+            tint.tint_rgb,
+        ));
+    }
+    if reverse_winding {
+        if flip_diagonal {
+            bucket
+                .indices
+                .extend_from_slice(&[base + 2, base + 1, base, base + 3, base + 2, base]);
+        } else {
+            bucket.indices.extend_from_slice(&[
+                base + 1,
+                base + 3,
+                base + 2,
+                base + 1,
+                base,
+                base + 3,
+            ]);
+        }
+    } else if flip_diagonal {
+        // Flip diagonal when needed to eliminate AO interpolation anisotropy.
+        bucket
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 3, base]);
+    } else {
+        bucket
+            .indices
+            .extend_from_slice(&[base + 1, base + 2, base + 3, base + 3, base, base + 1]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_non_cube(
+    mesh: &mut SubChunkMesh,
+    info: &BlockRenderInfo,
+    base: [u16; 3],
+    flags: u16,
+    block_pos: [i32; 3],
+    storage: &PalettedStorage,
+    neighbors: SubChunkNeighbors<'_>,
+    resolve: &mut impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+) {
+    let bucket = match info.layer {
+        BlockRenderLayer::Opaque => &mut mesh.opaque,
+        BlockRenderLayer::Cutout => &mut mesh.cutout,
+        BlockRenderLayer::Translucent => &mut mesh.translucent,
+        BlockRenderLayer::Air => return,
+    };
+    match info.shape {
+        BlockShape::Cube => {}
+        BlockShape::Cross => {
+            let planes = [
+                [[0u16, 0, 0], [16, 0, 16], [16, 16, 16], [0, 16, 0]],
+                [[16, 0, 0], [0, 0, 16], [0, 16, 16], [16, 16, 0]],
+            ];
+            let face = Face::North;
+            let tint = info.tint_for_face(face);
+            let texture_layer = info.texture_layer_for_face(face);
+            for plane in planes {
+                let positions = plane.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
+                emit_quad(
+                    bucket,
+                    positions,
+                    face,
+                    [3; 4],
+                    [0, 1, 2, 3],
+                    info,
+                    texture_layer,
+                    flags,
+                    tint,
+                    false,
+                    false,
+                );
+                emit_quad(
+                    bucket,
+                    positions,
+                    face,
+                    [3; 4],
+                    [0, 1, 2, 3],
+                    info,
+                    texture_layer,
+                    flags,
+                    tint,
+                    true,
+                    false,
+                );
+            }
+        }
+        BlockShape::Boxes(model) => {
+            for model_box in model.boxes() {
+                for face in Face::ALL {
+                    if box_face_on_boundary(face, *model_box) {
+                        let off = face.offset();
+                        if neighbor_is_opaque_cube(
+                            storage,
+                            neighbors,
+                            block_pos[0] + off[0],
+                            block_pos[1] + off[1],
+                            block_pos[2] + off[2],
+                            resolve,
+                        ) {
+                            continue;
+                        }
+                    }
+                    let corners = box_face_corners(face, *model_box);
+                    let positions =
+                        corners.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
+                    let tint = info.tint_for_face(face);
+                    emit_quad(
+                        bucket,
+                        positions,
+                        face,
+                        [3; 4],
+                        [0, 1, 2, 3],
+                        info,
+                        info.texture_layer_for_face(face),
+                        flags,
+                        tint,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Meshes one `16x16x16` subchunk into packed opaque/cutout/translucent buffers.
 pub fn mesh_subchunk(
     storage: &PalettedStorage,
@@ -264,10 +597,9 @@ pub fn mesh_subchunk(
         return mesh;
     }
 
-    let is_opaque_at =
+    let is_opaque_cube_at =
         |x: i32, y: i32, z: i32, r: &mut dyn FnMut(&PaletteEntry) -> BlockRenderInfo| {
-            sample_entry(storage, neighbors, x, y, z)
-                .is_some_and(|e| r(e).layer == BlockRenderLayer::Opaque)
+            sample_entry(storage, neighbors, x, y, z).is_some_and(|e| r(e).is_opaque_cube())
         };
 
     for x in 0..16usize {
@@ -283,11 +615,24 @@ pub fn mesh_subchunk(
                 if info.layer == BlockRenderLayer::Air {
                     continue;
                 }
-                let mut flags = 0u16;
-                if info.layer == BlockRenderLayer::Cutout {
-                    flags |= FLAG_CUTOUT;
-                } else if info.layer == BlockRenderLayer::Translucent {
-                    flags |= FLAG_TRANSLUCENT;
+                let flags = layer_flags(info.layer);
+                let base_units = [
+                    x as u16 * COORD_UNITS_PER_BLOCK,
+                    y as u16 * COORD_UNITS_PER_BLOCK,
+                    z as u16 * COORD_UNITS_PER_BLOCK,
+                ];
+                if !info.shape.is_cube() {
+                    emit_non_cube(
+                        &mut mesh,
+                        &info,
+                        base_units,
+                        flags,
+                        [x as i32, y as i32, z as i32],
+                        storage,
+                        neighbors,
+                        &mut resolve,
+                    );
+                    continue;
                 }
 
                 for face in Face::ALL {
@@ -297,12 +642,14 @@ pub fn mesh_subchunk(
                     let nz = z as i32 + off[2];
                     if let Some(n_entry) = sample_entry(storage, neighbors, nx, ny, nz) {
                         let n_info = resolve(n_entry);
-                        // Cull internal opaque-to-opaque and same-material translucent
-                        // faces. Translucency compares the touching face pair: this
-                        // block's `face` tile against the neighbor's `face.opposite()`.
-                        if n_info.layer == BlockRenderLayer::Opaque
+                        // Cull internal opaque-cube-to-opaque-cube and same-material
+                        // translucent-cube faces. Translucency compares the touching face
+                        // pair: this block's `face` tile against the neighbor's
+                        // `face.opposite()`. Non-cube shapes never fully occlude a cube face.
+                        if n_info.is_opaque_cube()
                             || (info.layer == BlockRenderLayer::Translucent
                                 && n_info.layer == BlockRenderLayer::Translucent
+                                && n_info.shape.is_cube()
                                 && n_info.texture_layer_for_face(face.opposite())
                                     == info.texture_layer_for_face(face))
                         {
@@ -313,11 +660,19 @@ pub fn mesh_subchunk(
                     let FaceCorners { corners, us, vs } = face_corners(face);
                     let mut aos = [3u8; 4];
                     for i in 0..4 {
-                        let s1 =
-                            is_opaque_at(nx + us[i][0], ny + us[i][1], nz + us[i][2], &mut resolve);
-                        let s2 =
-                            is_opaque_at(nx + vs[i][0], ny + vs[i][1], nz + vs[i][2], &mut resolve);
-                        let cr = is_opaque_at(
+                        let s1 = is_opaque_cube_at(
+                            nx + us[i][0],
+                            ny + us[i][1],
+                            nz + us[i][2],
+                            &mut resolve,
+                        );
+                        let s2 = is_opaque_cube_at(
+                            nx + vs[i][0],
+                            ny + vs[i][1],
+                            nz + vs[i][2],
+                            &mut resolve,
+                        );
+                        let cr = is_opaque_cube_at(
                             nx + us[i][0] + vs[i][0],
                             ny + us[i][1] + vs[i][1],
                             nz + us[i][2] + vs[i][2],
@@ -332,47 +687,42 @@ pub fn mesh_subchunk(
                         BlockRenderLayer::Translucent => &mut mesh.translucent,
                         BlockRenderLayer::Air => unreachable!(),
                     };
-                    let base = bucket.vertices.len() as u32;
+                    let positions = [
+                        [
+                            base_units[0] + u16::from(corners[0][0]) * COORD_UNITS_PER_BLOCK,
+                            base_units[1] + u16::from(corners[0][1]) * COORD_UNITS_PER_BLOCK,
+                            base_units[2] + u16::from(corners[0][2]) * COORD_UNITS_PER_BLOCK,
+                        ],
+                        [
+                            base_units[0] + u16::from(corners[1][0]) * COORD_UNITS_PER_BLOCK,
+                            base_units[1] + u16::from(corners[1][1]) * COORD_UNITS_PER_BLOCK,
+                            base_units[2] + u16::from(corners[1][2]) * COORD_UNITS_PER_BLOCK,
+                        ],
+                        [
+                            base_units[0] + u16::from(corners[2][0]) * COORD_UNITS_PER_BLOCK,
+                            base_units[1] + u16::from(corners[2][1]) * COORD_UNITS_PER_BLOCK,
+                            base_units[2] + u16::from(corners[2][2]) * COORD_UNITS_PER_BLOCK,
+                        ],
+                        [
+                            base_units[0] + u16::from(corners[3][0]) * COORD_UNITS_PER_BLOCK,
+                            base_units[1] + u16::from(corners[3][1]) * COORD_UNITS_PER_BLOCK,
+                            base_units[2] + u16::from(corners[3][2]) * COORD_UNITS_PER_BLOCK,
+                        ],
+                    ];
                     let tint = info.tint_for_face(face);
-                    let mut face_flags = flags;
-                    if tint.tinted {
-                        face_flags |= FLAG_TINTED;
-                    }
-                    for i in 0..4 {
-                        bucket.vertices.push(PackedChunkVertex::pack(
-                            x as u8 + corners[i][0],
-                            y as u8 + corners[i][1],
-                            z as u8 + corners[i][2],
-                            face,
-                            aos[i],
-                            i as u8,
-                            info.emissive_light,
-                            15,
-                            info.texture_layer_for_face(face),
-                            face_flags,
-                            tint.tint_rgb,
-                        ));
-                    }
-                    // Flip diagonal when needed to eliminate AO interpolation anisotropy.
-                    if aos[0] + aos[2] > aos[1] + aos[3] {
-                        bucket.indices.extend_from_slice(&[
-                            base,
-                            base + 1,
-                            base + 2,
-                            base + 2,
-                            base + 3,
-                            base,
-                        ]);
-                    } else {
-                        bucket.indices.extend_from_slice(&[
-                            base + 1,
-                            base + 2,
-                            base + 3,
-                            base + 3,
-                            base,
-                            base + 1,
-                        ]);
-                    }
+                    emit_quad(
+                        bucket,
+                        positions,
+                        face,
+                        aos,
+                        [0, 1, 2, 3],
+                        &info,
+                        info.texture_layer_for_face(face),
+                        flags,
+                        tint,
+                        false,
+                        aos[0] + aos[2] > aos[1] + aos[3],
+                    );
                 }
             }
         }
@@ -403,6 +753,7 @@ mod tests {
                 tinted: false,
                 emissive_light: 0,
                 face_tint_overrides: FaceTintOverrides::default(),
+                shape: BlockShape::Cube,
             },
             _ => BlockRenderInfo::AIR,
         }
@@ -558,6 +909,7 @@ mod tests {
                 tinted: false,
                 emissive_light: 0,
                 face_tint_overrides: FaceTintOverrides::default(),
+                shape: BlockShape::Cube,
             },
             _ => BlockRenderInfo::AIR,
         };
@@ -620,6 +972,7 @@ mod tests {
                     bottom: None,
                     sides: None,
                 },
+                shape: BlockShape::Cube,
             },
             _ => BlockRenderInfo::AIR,
         };
@@ -666,5 +1019,158 @@ mod tests {
             assert_eq!(v.tint_rgb(), [44, 110, 200]);
             assert_eq!(((v.word1 >> 16) as u16) & FLAG_TINTED, FLAG_TINTED);
         }
+    }
+
+    fn single_block_storage(entry: PaletteEntry) -> PalettedStorage {
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(4, 4, 4)] = 1;
+        PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), entry],
+            indices: idx,
+        }
+    }
+
+    #[test]
+    fn slab_box_uses_sub_block_precision_and_emits_closed_cuboid() {
+        let slab = BlockRenderInfo {
+            shape: BlockShape::Boxes({
+                let mut model = BoxModel::new();
+                assert!(model.push(ModelBox::from_bounds(0, 0, 0, 16, 8, 16)));
+                model
+            }),
+            ..BlockRenderInfo::uniform(BlockRenderLayer::Opaque, 1, [255, 255, 255], false, 0)
+        };
+        let storage = single_block_storage(PaletteEntry::Runtime(1));
+        let mesh = mesh_subchunk(
+            &storage,
+            SubChunkNeighbors::default(),
+            |entry| match entry {
+                PaletteEntry::Runtime(1) => slab,
+                _ => BlockRenderInfo::AIR,
+            },
+        );
+        assert_eq!(mesh.opaque.indices.len() / 6, 6);
+        assert_eq!(mesh.opaque.vertices.len(), 24);
+        for v in &mesh.opaque.vertices {
+            let [x, y, z] = v.pos_units();
+            assert!((64..=80).contains(&x), "x units {x}");
+            assert!(y == 64 || y == 72, "y units {y}");
+            assert!((64..=80).contains(&z), "z units {z}");
+        }
+        // Every face has exactly one quad.
+        for face in Face::ALL {
+            assert_eq!(
+                mesh.opaque
+                    .vertices
+                    .iter()
+                    .filter(|v| v.face() == face)
+                    .count(),
+                4,
+                "face {face:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_cube_neighbor_does_not_cull_adjacent_cube_face() {
+        let cube = BlockRenderInfo::uniform(BlockRenderLayer::Opaque, 1, [255, 255, 255], false, 0);
+        let slab = BlockRenderInfo {
+            shape: BlockShape::Boxes({
+                let mut model = BoxModel::new();
+                model.push(ModelBox::from_bounds(0, 0, 0, 16, 8, 16));
+                model
+            }),
+            ..cube
+        };
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(4, 4, 4)] = 1;
+        idx[yzx_index(5, 4, 4)] = 2;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 2,
+            palette: vec![
+                PaletteEntry::Runtime(0),
+                PaletteEntry::Runtime(1),
+                PaletteEntry::Runtime(2),
+            ],
+            indices: idx,
+        };
+        let mesh = mesh_subchunk(
+            &storage,
+            SubChunkNeighbors::default(),
+            |entry| match entry {
+                PaletteEntry::Runtime(1) => cube,
+                PaletteEntry::Runtime(2) => slab,
+                _ => BlockRenderInfo::AIR,
+            },
+        );
+        // Cube keeps all 6 faces; slab keeps 5 (its west face is culled against
+        // the opaque cube). If the cube face were wrongly culled against the
+        // non-cube slab, the total would be 10.
+        assert_eq!(mesh.opaque.indices.len() / 6, 11);
+        assert_eq!(
+            mesh.opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::East && v.pos_units()[0] == 80)
+                .count(),
+            4,
+            "cube's east face must remain at x = 4*16 + 16"
+        );
+        // The slab's west face at local x = 5*16 would have face West; only
+        // the cube has a West face (at x = 4*16 = 64).
+        for v in mesh
+            .opaque
+            .vertices
+            .iter()
+            .filter(|v| v.face() == Face::West)
+        {
+            assert_eq!(v.pos_units()[0], 64);
+        }
+    }
+
+    #[test]
+    fn cross_plant_emits_double_sided_planes_without_culling_against_neighbor() {
+        let plant = BlockRenderInfo {
+            shape: BlockShape::Cross,
+            ..BlockRenderInfo::uniform(BlockRenderLayer::Cutout, 2, [255, 255, 255], false, 0)
+        };
+        let cube = BlockRenderInfo::uniform(BlockRenderLayer::Opaque, 1, [255, 255, 255], false, 0);
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(2, 3, 4)] = 1;
+        idx[yzx_index(3, 3, 4)] = 2;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 2,
+            palette: vec![
+                PaletteEntry::Runtime(0),
+                PaletteEntry::Runtime(1),
+                PaletteEntry::Runtime(2),
+            ],
+            indices: idx,
+        };
+        let mesh = mesh_subchunk(
+            &storage,
+            SubChunkNeighbors::default(),
+            |entry| match entry {
+                PaletteEntry::Runtime(1) => plant,
+                PaletteEntry::Runtime(2) => cube,
+                _ => BlockRenderInfo::AIR,
+            },
+        );
+        // Two crossed planes, each emitted with both windings = 4 quads.
+        assert_eq!(mesh.cutout.indices.len() / 6, 4);
+        assert_eq!(mesh.cutout.vertices.len(), 16);
+        for v in &mesh.cutout.vertices {
+            assert_eq!(v.flags(), FLAG_CUTOUT);
+            let [x, y, z] = v.pos_units();
+            assert!((32..=48).contains(&x), "x units {x}");
+            assert!((48..=64).contains(&y), "y units {y}");
+            assert!((64..=80).contains(&z), "z units {z}");
+        }
+        // Neighbor opaque cube still emits its 6 faces (not culled by plant).
+        assert_eq!(mesh.opaque.indices.len() / 6, 6);
     }
 }

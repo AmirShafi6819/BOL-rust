@@ -67,6 +67,34 @@ fn top_quad() -> MeshBuffer {
     }
 }
 
+fn slab_quad() -> MeshBuffer {
+    let v = |x: u16, y: u16, z: u16, uv_corner: u8| {
+        PackedChunkVertex::pack_units(
+            x,
+            y,
+            z,
+            Face::South,
+            3,
+            uv_corner,
+            15,
+            15,
+            bol_render::atlas::TILE_STONE,
+            0,
+            [255, 255, 255],
+        )
+    };
+    MeshBuffer {
+        // Bottom slab half (`y = 0..8` blocks) expressed in 1/16-block units.
+        vertices: vec![
+            v(64, 0, 128, 0),
+            v(192, 0, 128, 1),
+            v(192, 128, 128, 2),
+            v(64, 128, 128, 3),
+        ],
+        indices: vec![0, 1, 2, 2, 3, 0],
+    }
+}
+
 fn pixel_at(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * frame.width + x) * 4) as usize;
     let px = &frame.pixels[idx..idx + 4];
@@ -293,7 +321,28 @@ fn drive_renderer(renderer: &mut Renderer) -> Result<Vec<CapturedFrame>, String>
         "expected at least one lit quad when two overlapping meshes are drawn"
     );
 
-    Ok(vec![lit, top, away, resized, cleared, sky, fogged, multi])
+    // 7. Sub-block geometry: a quad occupying only the bottom half of a block
+    //    (`y = 0..8`, packed in 1/16-block units) renders in the lower half of
+    //    the view while the upper half stays background.
+    assert_eq!(renderer.upload_chunk_meshes(&[slab_quad()]), 1);
+    let subblock = renderer
+        .render_and_capture()
+        .map_err(|e| format!("sub-block capture: {e}"))?;
+    let lower_px = pixel_at(&subblock, subblock.width / 2, subblock.height * 3 / 4);
+    let upper_px = pixel_at(&subblock, subblock.width / 2, subblock.height / 4);
+    let background_px = pixel_at(&subblock, 0, 0);
+    assert!(
+        brightness(lower_px) > brightness(background_px) + 40,
+        "expected lit bottom-slab half in lower screen, got lower={lower_px:?} background={background_px:?}"
+    );
+    assert!(
+        brightness(upper_px) <= brightness(background_px) + 3,
+        "expected background above the half-height slab, got upper={upper_px:?} background={background_px:?}"
+    );
+
+    Ok(vec![
+        lit, top, away, resized, cleared, sky, fogged, multi, subblock,
+    ])
 }
 
 #[test]
@@ -324,5 +373,5 @@ fn renderer_public_api_drives_camera_meshes_resize_and_capture() {
         Some(Err(e)) => panic!("renderer scenario failed: {e}"),
         None => panic!("harness never ran its scenario"),
     };
-    assert_eq!(frames.len(), 8);
+    assert_eq!(frames.len(), 9);
 }
