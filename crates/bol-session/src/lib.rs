@@ -1649,6 +1649,33 @@ mod tests {
     }
 
     #[test]
+    fn move_player_is_surfaced_once_spawning() {
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        let movement = MovePlayer {
+            entity_runtime_id: 7,
+            position: [1.0, 65.62, 2.0],
+            pitch: 0.0,
+            yaw: 90.0,
+            head_yaw: 90.0,
+            mode: bol_protocol::MovePlayerMode::Teleport,
+            on_ground: true,
+            ridden_entity_runtime_id: 0,
+            teleport_cause: 1,
+            teleport_source_entity_type: 0,
+            tick: 3,
+        };
+        let batch = server_batch.encode_batch(&[&movement.encode()]).unwrap();
+        client.phase = GameSessionPhase::Spawning;
+        let outcome = client
+            .handle_game_payload_events(&batch, 1_700_000_100)
+            .unwrap();
+        assert_eq!(
+            outcome.events,
+            vec![GameSessionEvent::MovePlayer(Box::new(movement))]
+        );
+    }
+
+    #[test]
     fn gameplay_events_are_ignored_before_spawning_or_playing() {
         let (mut client, mut server_batch) = encrypted_session_before_packs();
         assert_eq!(client.phase(), GameSessionPhase::NegotiatingPacks);
