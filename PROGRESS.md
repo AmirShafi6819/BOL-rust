@@ -1,13 +1,14 @@
 # Progress Log
 
-## 2026-12-31 — M2-013: `liquid_depth` water/lava surfaces, lava tile, and fluid face culling (PR #92, in review)
+## 2026-12-31 — M2-013: `liquid_depth` water/lava surfaces, lava tile, and fluid face culling (merged PR #92, `b1ac10d`)
 
 - **Branch/verify:** `feat/m2-013-liquid-geometry` (`f280cf6`) from `main@75edfc8`; full 11-stage `tools/verify.sh` passed in 179s (`/tmp/opencode/verify-m2-013.log`): 480 workspace tests passed (5 ignored local, 0 failed) + 70 storage tests; hardware-GL 5-frame smoke passed; fmt/clippy clean. PR #92 opened.
 - **Geometry (`bol-client::block_registry`):** `water`/`flowing_water`/`lava`/`flowing_lava` resolve to a single full-footprint `Boxes` column from `liquid_depth`: falling bit `0x8` or level `0` -> 16/16, levels `1..=7` -> `16 - 2*level` (14..2), full-tile UV crop `(0,0)`. Water stays Translucent+biome-tinted; lava Opaque+untinted with fallback tile `minecraft:lava`.
 - **Lava tile/atlas (`bol-assets`/`bol-render`):** opaque orange `minecraft:lava` fallback tile; `TILE_LAVA = 12` (`FALLBACK_TILE_BLOCKS` 11 -> 12); pack atlas slot 12 aliases `lava`/`still_lava`/`lava_still`/`flowing_lava` (11 -> 12 table); fallback counts updated (no-pack 12 fallback, 1 pack + 11 fallback).
 - **Mesher (`bol-mesh`):** `emit_box_model` culls boundary faces between adjacent/stacked full-column `Boxes` with same layer and touching-face texture when the neighbor covers the face interval; opaque cube culling unchanged; +2 tests (adjacent/stacked internal culling, mixed-height/other-material strips + full-tile UV; 28 total).
 - **Tests:** +1 `bol-assets` fallback test (57 lib, 1 ignored local), +2 `bol-mesh` (28), +2 `bol-client` lib (110 passed, 4 ignored incl. new local all-64-liquid-state resolution check), extended atlas/pack/smoke counts; `bol-render` 48 lib + 10 integration.
-- **Docs/evidence:** `EV-076`, task-registry `M2-013` (`READY_FOR_REVIEW`), parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER; docs commit next; after PR #92 merge run post-merge verify and docs sync.
+- **Merge/post-merge verify:** PR #92 CI all green (build 4m53s + both checks); merged as `b1ac10d`; post-merge full 11-stage `tools/verify.sh` on `main` passed in 450s (`/tmp/opencode/verify-main-post-92.log`, 480 workspace tests / 5 ignored local + 70 storage tests; `bol-assets` 57/1 ignored, `bol-client` lib 110/4 ignored, `bol-mesh` 28, `bol-render` 48 lib + 10 integration; hardware-GL smoke passed).
+- **Docs/evidence:** `EV-076`, task-registry `M2-013` (`INTEGRATED`, merged PR #92, `b1ac10d`), parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER; docs sync PR next.
 - **Limitations / next:** clean-room `2/16`-per-level height approximation without neighbor/corner height blending, flow-direction UVs, animated fluid frames, or fluid simulation; taller column keeps full side quad against shorter neighbor; lava emission/lighting pending. Next: lighting.
 
 ## 2026-12-31 — M2-012: chunk-biome-driven grass/foliage/water tint (merged PR #90, `344a844`)
