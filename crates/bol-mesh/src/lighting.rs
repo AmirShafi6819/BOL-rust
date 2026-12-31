@@ -236,6 +236,43 @@ mod tests {
     }
 
     #[test]
+    fn every_cardinal_neighbor_seeds_the_matching_boundary() {
+        let air = storage(1, &[]);
+        let emitter = storage(
+            3,
+            &[
+                (0, 8, 8, 2),
+                (15, 8, 8, 2),
+                (8, 0, 8, 2),
+                (8, 15, 8, 2),
+                (8, 8, 0, 2),
+                (8, 8, 15, 2),
+            ],
+        );
+        let light = compute(
+            &air,
+            SubChunkNeighbors {
+                west: Some(&emitter),
+                east: Some(&emitter),
+                up: Some(&emitter),
+                down: Some(&emitter),
+                north: Some(&emitter),
+                south: Some(&emitter),
+            },
+        );
+        for (x, y, z) in [
+            (0, 8, 8),
+            (15, 8, 8),
+            (8, 0, 8),
+            (8, 15, 8),
+            (8, 8, 0),
+            (8, 8, 15),
+        ] {
+            assert_eq!(light.cell_light(x, y, z).unwrap().0, 14);
+        }
+    }
+
+    #[test]
     fn open_sky_fast_path_preserves_emitter_light() {
         let lit = compute(&storage(4, &[(8, 8, 8, 3)]), SubChunkNeighbors::default());
         assert_eq!(lit.cell_light(8, 8, 8), Some((14, 15)));
