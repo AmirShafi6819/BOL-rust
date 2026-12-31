@@ -16,7 +16,14 @@
 //!   `--pack-file` resource-pack layers (directories or in-memory
 //!   `.mcpack`/`.zip` archives, first flag highest priority) resolved into a
 //!   PNG terrain atlas through `bol-assets`.
+//! - [`streaming`] — dynamic horizontal subchunk-window streaming (`IMPL-025`):
+//!   `ChunkPos` floor-divides the camera position, `ChunkStreamer` loads and
+//!   neighbor-meshes the window through a caller-supplied loader, skips
+//!   rebuilds while the center chunk is unchanged, and replaces the window
+//!   when the camera crosses a subchunk boundary.
 
 pub mod app;
 pub mod camera_controller;
 pub mod demo_scene;
+pub mod server_connection;
+pub mod streaming;

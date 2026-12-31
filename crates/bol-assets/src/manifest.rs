@@ -59,6 +59,25 @@ fn is_valid_uuid(s: &str) -> bool {
 }
 
 impl PackManifest {
+    /// Parses and validates `manifest.json` bytes bounded to
+    /// [`MAX_MANIFEST_JSON_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetError::InvalidManifest`] if the bytes exceed
+    /// [`MAX_MANIFEST_JSON_BYTES`] or are not valid UTF-8, and the same
+    /// errors as [`PackManifest::parse_json`] otherwise.
+    pub fn parse_bytes(raw: &[u8]) -> Result<Self> {
+        if raw.len() > MAX_MANIFEST_JSON_BYTES {
+            return Err(AssetError::InvalidManifest(
+                "manifest.json exceeds size cap",
+            ));
+        }
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| AssetError::InvalidManifest("manifest.json is not valid UTF-8"))?;
+        Self::parse_json(text)
+    }
+
     /// Parses and validates a Bedrock `manifest.json` string.
     pub fn parse_json(raw: &str) -> Result<Self> {
         if raw.len() > MAX_MANIFEST_JSON_BYTES {
@@ -116,5 +135,18 @@ mod tests {
             )
             .is_err()
         );
+
+        // Byte-slice entry point enforces UTF-8 and the byte cap.
+        let parsed = PackManifest::parse_bytes(json.as_bytes()).unwrap();
+        assert_eq!(parsed, m);
+        assert!(matches!(
+            PackManifest::parse_bytes(&[0xFF, 0xFE]).unwrap_err(),
+            AssetError::InvalidManifest(_)
+        ));
+        let oversized = vec![b' '; MAX_MANIFEST_JSON_BYTES + 1];
+        assert!(matches!(
+            PackManifest::parse_bytes(&oversized).unwrap_err(),
+            AssetError::InvalidManifest(_)
+        ));
     }
 }

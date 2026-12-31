@@ -3,11 +3,14 @@
 //! [`run`] builds a winit 0.30 [`EventLoop`] on the calling (main) thread,
 //! creates the OS window once in [`ApplicationHandler::resumed`], creates the
 //! long-lived [`Renderer`] bound to that window, uploads the world-placed
-//! clean-room demo subchunk scene (`3x1x3` grid at `16`-block spacing), and
-//! then drives frames from `WindowEvent::RedrawRequested` until
-//! `CloseRequested`, Escape, or the optional `--frames N` smoke limit. Each
-//! frame the renderer applies view-frustum culling to placed subchunks; the
-//! first frame logs drawn vs. culled mesh-bucket counts.
+//! clean-room demo subchunk scene (`3x1x3` grid at `16`-block spacing) through
+//! [`crate::streaming::ChunkStreamer`], and then drives frames from
+//! `WindowEvent::RedrawRequested` until `CloseRequested`, Escape, or the
+//! optional `--frames N` smoke limit. When camera movement crosses a subchunk
+//! boundary the streamer rebuilds the loaded window (load/unload + neighbor
+//! remesh) and the renderer replaces the uploaded mesh set. Each frame the
+//! renderer applies view-frustum culling to placed subchunks; the first frame
+//! logs drawn vs. culled mesh-bucket counts.
 //!
 //! Input is wired synchronously: keyboard events feed
 //! [`CameraController::set_key`], raw mouse motion (`DeviceEvent::MouseMotion`
@@ -23,17 +26,20 @@ use std::time::{Duration, Instant};
 
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
-use bol_render::renderer::{Renderer, RendererError};
+use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
+use bol_session::{AuthTitle, ConnectionConfig, DownloadedResourcePack};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
+use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
+use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS};
 
 /// Default inner window width in logical pixels.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 960;
@@ -49,17 +55,42 @@ pub const INITIAL_CAMERA_PITCH: f32 = -0.38;
 pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 /// Maximum per-frame time delta (seconds) used for camera movement.
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
+/// Default offline-mode username used with `--server` when `--username` is absent.
+pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
+/// `resource_pack_type::RESOURCES` from protocol 766 (`ResourcePackDataInfo`).
+const RESOURCE_PACK_TYPE_RESOURCES: u8 = 6;
 /// Command-line usage text (also printed by `--help`).
-pub const USAGE: &str = "usage: bol-client [--frames N] [--pack-dir DIR]... [--pack-file FILE]...\n\n\
+pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--width W] [--height H] \
+    [--capture] [--server HOST:PORT] [--online] [--username NAME] [--pack-dir DIR]... \
+    [--pack-file FILE]... [--pack-cache-dir DIR]\n\n\
     Options:\n  \
       --frames N       render N frames, print a summary, and exit (smoke check)\n  \
+      --run-seconds S  stop after S seconds of rendering (smoke check)\n  \
+      --width W        initial window width in physical pixels (default 960)\n  \
+      --height H       initial window height in physical pixels (default 600)\n  \
+      --capture        with --frames: read back the final frame and print a\n                       \
+                       brightness diagnostic (visible-geometry verification)\n  \
+      --server ADDR    connect to a Bedrock server (host:port)\n  \
+      --online         authenticate with Microsoft/Xbox Live device-code sign-in\n                       \
+                       for --server (no silent offline fallback; refresh token\n                       \
+                       cached in Linux Secret Service)\n  \
+      --username NAME  offline username for --server (default BolPlayer);\n                       \
+                       requires online-mode=false on the server and cannot\n                       \
+                       be combined with --online\n  \
       --pack-dir DIR   load terrain PNG tiles from a resource-pack directory;\n                       \
                        repeatable, earlier flags have higher priority\n  \
       --pack-file FILE load terrain PNG tiles from an in-memory .mcpack/.zip\n                       \
                        archive; repeatable, earlier flags have higher priority\n  \
+      --pack-cache-dir DIR  cache verified server resource packs on disk at DIR\n                       \
+                       (SHA-256 verified, reused when unchanged)\n  \
       -h, --help       show this help\n\n\
     Pack layers are resolved in command-line order (first = highest priority);\n\
-    without pack flags the clean-room fallback atlas is used.\n\n\
+    user-supplied pack layers take priority over packs downloaded from a server.\n\
+    Without pack flags and server packs the clean-room fallback atlas is used.\n\
+    Authentication mode is explicit: without --online, --server uses offline\n\
+    username login (online-mode=false servers only); with --online, sign-in\n\
+    uses your legitimate Microsoft account and never silently falls back to\n\
+    offline mode.\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// One user-supplied resource-pack layer source from the command line.
@@ -91,35 +122,80 @@ impl PackSource {
 }
 
 /// Configuration for one client run.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     /// When set, exit the event loop after rendering this many frames.
     pub max_frames: Option<u32>,
+    /// When set, exit the event loop after rendering for this many seconds.
+    pub run_seconds: Option<u32>,
+    /// Bedrock server (`host:port`) to connect to on startup.
+    pub server_address: Option<String>,
+    /// When `false` (default), `--server` uses explicit offline username login.
+    /// When `true`, `--online` enables Microsoft/Xbox Live device-code sign-in.
+    pub online: bool,
+    /// Offline-mode username used for `--server` logins when `online` is `false`.
+    pub username: String,
+    /// Initial window width in physical pixels.
+    pub width: u32,
+    /// Initial window height in physical pixels.
+    pub height: u32,
+    /// With `max_frames` set, read the final rendered frame back to host
+    /// memory and return it in [`RunSummary::last_frame`] (smoke-test and
+    /// diagnostic path; steady-state frames never pay readback cost).
+    pub capture_last_frame: bool,
     /// Ordered user-supplied resource-pack layers; index `0` (the first pack
     /// flag on the command line) has highest priority. Empty means the
     /// clean-room fallback atlas.
     pub pack_sources: Vec<PackSource>,
+    /// Optional directory for the bounded on-disk cache of verified server
+    /// resource packs (`--pack-cache-dir DIR`).
+    pub pack_cache_dir: Option<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            max_frames: None,
+            run_seconds: None,
+            server_address: None,
+            online: false,
+            username: DEFAULT_OFFLINE_USERNAME.to_string(),
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            capture_last_frame: false,
+            pack_sources: Vec::new(),
+            pack_cache_dir: None,
+        }
+    }
 }
 
 impl AppConfig {
     /// Parses command-line arguments (excluding `argv[0]`).
     ///
     /// `--help` is handled by the binary before calling this; here
-    /// `--frames N` (with `N >= 1`), repeatable `--pack-dir DIR`, and
-    /// repeatable `--pack-file FILE` are accepted. Pack layers are stored in
-    /// command-line order (first flag = highest priority).
+    /// `--frames N` (with `N >= 1`), `--run-seconds S` (with `S >= 1`),
+    /// `--width W`/`--height H` (with `W/H >= 1`), `--capture`,
+    /// `--server HOST:PORT`, `--online`, `--username NAME`, repeatable
+    /// `--pack-dir DIR`, repeatable `--pack-file FILE`, and
+    /// `--pack-cache-dir DIR` are accepted. Pack layers are stored in
+    /// command-line order (first flag = highest priority). `--username`
+    /// requires `--server`, `--online` requires `--server` and cannot be
+    /// combined with `--username`, and `--server` requires a `host:port`
+    /// endpoint.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message for unknown arguments, a missing
-    /// `--frames`/`--pack-dir`/`--pack-file` value, an empty pack path, or a
-    /// non-numeric/zero frame count.
+    /// value, an empty pack path, invalid server endpoint or username,
+    /// `--username` without `--server`, or a non-numeric/zero frame count,
+    /// duration, or window dimension.
     pub fn parse_args<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut config = Self::default();
+        let mut username_set = false;
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             match arg.as_ref() {
@@ -135,6 +211,61 @@ impl AppConfig {
                     }
                     config.max_frames = Some(frames);
                 }
+                "--run-seconds" => {
+                    let value = iter.next().ok_or_else(|| {
+                        "--run-seconds requires a number of seconds\n{USAGE}".to_string()
+                    })?;
+                    let seconds: u32 = value.as_ref().parse().map_err(|_| {
+                        format!("invalid --run-seconds value '{}'\n{USAGE}", value.as_ref())
+                    })?;
+                    if seconds == 0 {
+                        return Err(format!("--run-seconds must be at least 1\n{USAGE}"));
+                    }
+                    config.run_seconds = Some(seconds);
+                }
+                "--server" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--server requires host:port\n{USAGE}".to_string())?;
+                    let server = value.as_ref().trim();
+                    validate_server_address(server)?;
+                    config.server_address = Some(server.to_string());
+                }
+                "--online" => config.online = true,
+                "--username" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--username requires a name\n{USAGE}".to_string())?;
+                    let username = value.as_ref().trim();
+                    if username.is_empty() {
+                        return Err(format!("--username requires a non-empty name\n{USAGE}"));
+                    }
+                    config.username = username.to_string();
+                    username_set = true;
+                }
+                "--width" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--width requires a pixel count\n{USAGE}".to_string())?;
+                    config.width = value.as_ref().parse().map_err(|_| {
+                        format!("invalid --width value '{}'\n{USAGE}", value.as_ref())
+                    })?;
+                    if config.width == 0 {
+                        return Err(format!("--width must be at least 1\n{USAGE}"));
+                    }
+                }
+                "--height" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--height requires a pixel count\n{USAGE}".to_string())?;
+                    config.height = value.as_ref().parse().map_err(|_| {
+                        format!("invalid --height value '{}'\n{USAGE}", value.as_ref())
+                    })?;
+                    if config.height == 0 {
+                        return Err(format!("--height must be at least 1\n{USAGE}"));
+                    }
+                }
+                "--capture" => config.capture_last_frame = true,
                 "--pack-dir" => {
                     let value = iter
                         .next()
@@ -157,10 +288,57 @@ impl AppConfig {
                         .pack_sources
                         .push(PackSource::Archive(PathBuf::from(value.as_ref())));
                 }
+                "--pack-cache-dir" => {
+                    let value = iter.next().ok_or_else(|| {
+                        "--pack-cache-dir requires a directory\n{USAGE}".to_string()
+                    })?;
+                    if value.as_ref().is_empty() {
+                        return Err(format!(
+                            "--pack-cache-dir requires a non-empty path\n{USAGE}"
+                        ));
+                    }
+                    config.pack_cache_dir = Some(PathBuf::from(value.as_ref()));
+                }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
         }
+        if username_set && config.server_address.is_none() {
+            return Err(format!("--username requires --server\n{USAGE}"));
+        }
+        if config.online && config.server_address.is_none() {
+            return Err(format!("--online requires --server\n{USAGE}"));
+        }
+        if config.online && username_set {
+            return Err(format!("--username cannot be used with --online\n{USAGE}"));
+        }
         Ok(config)
+    }
+}
+
+fn validate_server_address(server: &str) -> Result<(), String> {
+    if server.is_empty() {
+        return Err(format!("--server requires a non-empty host:port\n{USAGE}"));
+    }
+    if server.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid --server value '{server}': expected host:port\n{USAGE}"
+        ));
+    }
+    let Some((host, port)) = server.rsplit_once(':') else {
+        return Err(format!(
+            "invalid --server value '{server}': expected host:port\n{USAGE}"
+        ));
+    };
+    if host.is_empty() || host == "[]" {
+        return Err(format!(
+            "invalid --server value '{server}': expected host:port\n{USAGE}"
+        ));
+    }
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => Err(format!(
+            "invalid --server port in '{server}': expected 1-65535\n{USAGE}"
+        )),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -173,10 +351,12 @@ pub enum ClientError {
     Window(winit::error::OsError),
     /// The renderer failed to initialize or render a frame.
     Renderer(RendererError),
-    /// The user-supplied resource-pack terrain atlas failed to load.
+    /// A resource-pack layer, cache, or terrain atlas failed to load.
     Assets(String),
     /// The event loop exited before the window/renderer was ever created.
     NeverResumed,
+    /// The background server-connection worker could not be spawned.
+    ConnectionWorker(std::io::Error),
 }
 
 impl std::fmt::Display for ClientError {
@@ -187,6 +367,9 @@ impl std::fmt::Display for ClientError {
             Self::Renderer(e) => write!(f, "renderer failed: {e}"),
             Self::Assets(msg) => write!(f, "asset pack error: {msg}"),
             Self::NeverResumed => f.write_str("event loop exited before the window was created"),
+            Self::ConnectionWorker(e) => {
+                write!(f, "server connection worker failed to start: {e}")
+            }
         }
     }
 }
@@ -194,10 +377,16 @@ impl std::fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 /// Summary of a completed client run, returned by [`run`].
-#[derive(Debug, Clone)]
+/// Not `Clone`: the optional captured frame owns a large pixel buffer that
+/// must not be duplicated implicitly.
+#[derive(Debug)]
 pub struct RunSummary {
     /// Number of frames rendered and presented.
     pub frames_rendered: u32,
+    /// Wall-clock time from renderer startup to loop exit, when the loop
+    /// ever started. With `--frames N` this is the denominator for
+    /// frames-per-second benchmarking.
+    pub elapsed: Option<Duration>,
     /// Number of GPU chunk mesh buckets uploaded for the demo scene (all
     /// material passes across all placed subchunks).
     pub mesh_count: usize,
@@ -207,6 +396,9 @@ pub struct RunSummary {
     pub adapter_name: String,
     /// Backend + device-type classification of the selected adapter.
     pub adapter_summary: AdapterSummary,
+    /// The final frame's pixels, when `capture_last_frame` was configured and
+    /// the final frame was reached.
+    pub last_frame: Option<CapturedFrame>,
 }
 
 /// Builds the event loop on the current (main) thread and runs the client
@@ -219,11 +411,14 @@ pub struct RunSummary {
 /// initialize or if a frame render fails. Errors are never swallowed: the
 /// run stops and reports the first fatal error.
 pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
-    let event_loop = EventLoop::new().map_err(ClientError::EventLoop)?;
-    let mut app = ClientApp::new(config);
-    event_loop
-        .run_app(&mut app)
+    let event_loop = EventLoop::with_user_event()
+        .build()
         .map_err(ClientError::EventLoop)?;
+    let wake_proxy = event_loop.create_proxy();
+    let mut app = ClientApp::new(config, wake_proxy);
+    let loop_result = event_loop.run_app(&mut app).map_err(ClientError::EventLoop);
+    app.shutdown_server();
+    loop_result?;
     if let Some(error) = app.fatal_error.take() {
         return Err(error);
     }
@@ -234,18 +429,24 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
     };
     Ok(RunSummary {
         frames_rendered: app.frames_rendered,
+        elapsed: app.started_at.map(|started| started.elapsed()),
         mesh_count: app.mesh_count,
         subchunk_count: app.subchunk_count,
         adapter_name,
         adapter_summary,
+        last_frame: app.last_capture,
     })
 }
 
 struct ClientApp {
     config: AppConfig,
+    wake_proxy: EventLoopProxy<()>,
+    server_worker: Option<ServerWorker>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    streamer: Option<ChunkStreamer>,
     controller: CameraController,
+    started_at: Option<Instant>,
     last_frame: Instant,
     frames_rendered: u32,
     mesh_count: usize,
@@ -257,15 +458,22 @@ struct ClientApp {
     cursor_grab_error: Option<String>,
     cursor_grab_warned: bool,
     fatal_error: Option<ClientError>,
+    last_capture: Option<CapturedFrame>,
+    pack_cache: Option<bol_assets::PackCache>,
+    cli_pack_layers: Vec<bol_assets::PackLayer>,
 }
 
 impl ClientApp {
-    fn new(config: AppConfig) -> Self {
+    fn new(config: AppConfig, wake_proxy: EventLoopProxy<()>) -> Self {
         Self {
             config,
+            wake_proxy,
+            server_worker: None,
             window: None,
             renderer: None,
+            streamer: None,
             controller: CameraController::new(),
+            started_at: None,
             last_frame: Instant::now(),
             frames_rendered: 0,
             mesh_count: 0,
@@ -277,6 +485,9 @@ impl ClientApp {
             cursor_grab_error: None,
             cursor_grab_warned: false,
             fatal_error: None,
+            last_capture: None,
+            pack_cache: None,
+            cli_pack_layers: Vec::new(),
         }
     }
 
@@ -286,8 +497,182 @@ impl ClientApp {
         }
     }
 
+    fn start_server(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(server_address) = self.config.server_address.clone() else {
+            return;
+        };
+        if self.server_worker.is_some() {
+            return;
+        }
+        let proxy = self.wake_proxy.clone();
+        let wake = Box::new(move || {
+            let _ = proxy.send_event(());
+        });
+        let spawned = if self.config.online {
+            ServerWorker::spawn_online(server_address, AuthTitle::default(), wake)
+        } else {
+            let config = ConnectionConfig::offline(server_address, self.config.username.clone());
+            ServerWorker::spawn(config, wake)
+        };
+        match spawned {
+            Ok(worker) => self.server_worker = Some(worker),
+            Err(error) => {
+                self.fail(ClientError::ConnectionWorker(error));
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn process_server_messages(&mut self, event_loop: &ActiveEventLoop) {
+        let mut messages = Vec::new();
+        if let Some(worker) = &self.server_worker {
+            while let Some(message) = worker.try_recv() {
+                messages.push(message);
+            }
+        }
+        for message in &messages {
+            println!("{}", format_server_message(message));
+            if let ServerMessage::DownloadedPacks { packs, .. } = message {
+                self.apply_downloaded_packs(packs, event_loop);
+            }
+        }
+    }
+
+    /// Caches verified server resource packs and rebuilds the layered pack
+    /// stack + terrain atlas (user CLI layers first, then server packs in
+    /// download order). Encrypted or non-resource packs are reported and
+    /// skipped; malformed server archives are reported without aborting the
+    /// connection.
+    fn apply_downloaded_packs(
+        &mut self,
+        packs: &[DownloadedResourcePack],
+        event_loop: &ActiveEventLoop,
+    ) {
+        let mut server_layers = Vec::new();
+        for (index, pack) in packs.iter().enumerate() {
+            let ordinal = index + 1;
+            if let Some(reason) = server_pack_skip_reason(pack) {
+                eprintln!(
+                    "bol-client: server pack {ordinal}: {} version={} skipped: {reason}",
+                    pack.pack_id, pack.version
+                );
+                continue;
+            }
+            let label = format!("{}@{}", pack.pack_id, pack.version);
+            let layer = match bol_assets::PackLayer::from_archive_bytes(label, &pack.data) {
+                Ok(layer) => layer,
+                Err(error) => {
+                    eprintln!(
+                        "bol-client: server pack {ordinal}: {} version={} rejected: {error}",
+                        pack.pack_id, pack.version
+                    );
+                    continue;
+                }
+            };
+            println!(
+                "bol-client: server pack {ordinal}: {} version={} type={} ({} bytes, {} file(s))",
+                pack.pack_id,
+                pack.version,
+                pack.pack_type,
+                pack.data.len(),
+                layer.entry_count()
+            );
+            if let Some(manifest) = layer.manifest() {
+                println!(
+                    "bol-client: server pack {ordinal} manifest: {}",
+                    format_layer_manifest(manifest)
+                );
+            }
+            if let Some(cache) = &self.pack_cache {
+                match cache.store(&pack.data) {
+                    Ok(info) => {
+                        println!(
+                            "bol-client: server pack {ordinal} cache: {} verified entry {} (sha256={}, {} bytes)",
+                            if info.reused { "reused" } else { "stored" },
+                            info.path.display(),
+                            info.sha256,
+                            info.size
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "bol-client: server pack {ordinal} cache error: {error} (using in-memory pack)"
+                        );
+                    }
+                }
+            }
+            server_layers.push(layer);
+        }
+        if server_layers.is_empty() {
+            return;
+        }
+        let mut layers = self.cli_pack_layers.clone();
+        layers.extend(server_layers.iter().cloned());
+        let stack = bol_assets::PackStack::new(layers);
+        let atlas = match bol_assets::build_pack_atlas_from_stack(&stack) {
+            Ok(atlas) => atlas,
+            Err(error) => {
+                eprintln!(
+                    "bol-client: server pack atlas error: {error}; keeping the existing atlas"
+                );
+                return;
+            }
+        };
+        let upload = match self.renderer.as_mut() {
+            Some(renderer) => renderer.upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba),
+            None => return,
+        };
+        if let Err(error) = upload {
+            self.fail(ClientError::Renderer(error));
+            event_loop.exit();
+            return;
+        }
+        let origin = if self.cli_pack_layers.is_empty() {
+            format!(
+                "{} server pack(s) (highest priority \"{}\")",
+                server_layers.len(),
+                server_layers[0].name
+            )
+        } else {
+            format!(
+                "{} user layer(s) (highest priority \"{}\") + {} server pack(s) (highest priority \"{}\")",
+                self.cli_pack_layers.len(),
+                self.cli_pack_layers[0].name,
+                server_layers.len(),
+                server_layers[0].name
+            )
+        };
+        println!(
+            "bol-client: pack atlas from {origin}: {} tile(s) from pack, {} fallback tile(s)",
+            atlas.pack_tile_count(),
+            atlas.fallback_tile_count(),
+        );
+        for fallback in &atlas.fallbacks {
+            println!(
+                "bol-client: pack atlas fallback {}: {}",
+                fallback.block_id, fallback.reason
+            );
+        }
+    }
+
+    fn shutdown_server(&mut self) {
+        let Some(mut worker) = self.server_worker.take() else {
+            return;
+        };
+        worker.shutdown();
+        while let Some(message) = worker.try_recv() {
+            println!("{}", format_server_message(&message));
+        }
+    }
+
+    /// Bounded runs (`--frames`/`--run-seconds`) are smoke checks and keep a
+    /// deterministic camera; interactive runs grab the cursor for mouse look.
+    fn accepts_pointer_input(&self) -> bool {
+        self.config.max_frames.is_none() && self.config.run_seconds.is_none()
+    }
+
     fn grab_cursor(&mut self) {
-        if self.cursor_grabbed {
+        if self.cursor_grabbed || !self.accepts_pointer_input() {
             return;
         }
         let Some(window) = &self.window else {
@@ -350,11 +735,59 @@ impl ClientApp {
         let mut camera = *renderer.camera();
         self.controller.apply_movement(&mut camera, dt);
         renderer.update_camera(&camera);
-        let result = renderer.render();
-        if let Err(error) = result {
-            self.fatal_error = Some(ClientError::Renderer(error));
-            event_loop.exit();
-            return;
+
+        if let Some(streamer) = self.streamer.as_mut()
+            && let Some(update) =
+                streamer.update(camera.position, |_| Some(demo_scene::build_demo_storage()))
+        {
+            let scene = streamer.scene();
+            let subchunk_count = scene.len();
+            let mesh_count = match renderer.upload_subchunk_meshes_placed(scene) {
+                Ok(count) => count,
+                Err(error) => {
+                    self.fatal_error = Some(ClientError::Renderer(error));
+                    event_loop.exit();
+                    return;
+                }
+            };
+            println!(
+                "bol-client: stream window -> chunk ({}, {}): {} subchunk(s), {} mesh bucket(s) \
+                 (opaque={} cutout={} translucent={}; +{} loaded, -{} unloaded, generation {})",
+                update.center.x,
+                update.center.z,
+                subchunk_count,
+                mesh_count,
+                renderer.mesh_count_for_pass(MaterialPass::Opaque),
+                renderer.mesh_count_for_pass(MaterialPass::Cutout),
+                renderer.mesh_count_for_pass(MaterialPass::Translucent),
+                update.added,
+                update.removed,
+                update.generation,
+            );
+            self.mesh_count = mesh_count;
+            self.subchunk_count = subchunk_count;
+        }
+
+        // On the configured final frame, read the frame back (visible-
+        // geometry verification / screenshots); every other frame takes the
+        // cheap present-only path.
+        let is_final_frame = self
+            .config
+            .max_frames
+            .is_some_and(|max| self.frames_rendered + 1 >= max);
+        let result = if is_final_frame && self.config.capture_last_frame {
+            renderer.render_and_capture().map(Some)
+        } else {
+            renderer.render().map(|()| None)
+        };
+        match result {
+            Ok(Some(frame)) => self.last_capture = Some(frame),
+            Ok(None) => {}
+            Err(error) => {
+                self.fatal_error = Some(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
         }
 
         self.frames_rendered += 1;
@@ -371,16 +804,28 @@ impl ClientApp {
             // before the window is mapped; retry for the first few frames and
             // warn once if the desktop still refuses to confine the pointer.
             self.grab_cursor();
-            if !self.cursor_grabbed && self.frames_rendered >= 3 && !self.cursor_grab_warned {
+            if self.accepts_pointer_input()
+                && !self.cursor_grabbed
+                && self.frames_rendered >= 3
+                && !self.cursor_grab_warned
+            {
                 self.cursor_grab_warned = true;
                 let reason = self.cursor_grab_error.as_deref().unwrap_or("unknown error");
                 eprintln!("bol-client: cursor grab unavailable ({reason}); mouse look disabled");
             }
         }
+        let run_seconds_elapsed =
+            self.config
+                .run_seconds
+                .zip(self.started_at)
+                .is_some_and(|(seconds, started)| {
+                    started.elapsed() >= Duration::from_secs(u64::from(seconds))
+                });
         if self
             .config
             .max_frames
             .is_some_and(|max| self.frames_rendered >= max)
+            || run_seconds_elapsed
         {
             event_loop.exit();
             return;
@@ -402,10 +847,7 @@ impl ApplicationHandler for ClientApp {
 
         let attributes = WindowAttributes::default()
             .with_title(WINDOW_TITLE)
-            .with_inner_size(PhysicalSize::new(
-                DEFAULT_WINDOW_WIDTH,
-                DEFAULT_WINDOW_HEIGHT,
-            ))
+            .with_inner_size(PhysicalSize::new(self.config.width, self.config.height))
             .with_visible(true);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
@@ -431,6 +873,26 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
+        if let Some(cache_dir) = &self.config.pack_cache_dir {
+            match bol_assets::PackCache::new(cache_dir) {
+                Ok(cache) => {
+                    println!(
+                        "bol-client: pack cache: {} (max {} entries, {} bytes/entry, {} bytes total)",
+                        cache.root().display(),
+                        cache.max_entries(),
+                        cache.max_entry_bytes(),
+                        cache.max_total_bytes(),
+                    );
+                    self.pack_cache = Some(cache);
+                }
+                Err(error) => {
+                    self.fail(ClientError::Assets(error.to_string()));
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+
         if !self.config.pack_sources.is_empty() {
             let sources = self.config.pack_sources.clone();
             let mut layers = Vec::with_capacity(sources.len());
@@ -451,6 +913,13 @@ impl ApplicationHandler for ClientApp {
                             source.path().display(),
                             layer.entry_count()
                         );
+                        if let Some(manifest) = layer.manifest() {
+                            println!(
+                                "bol-client: pack layer {} manifest: {}",
+                                index + 1,
+                                format_layer_manifest(manifest)
+                            );
+                        }
                         layers.push(layer);
                     }
                     Err(error) => {
@@ -460,7 +929,8 @@ impl ApplicationHandler for ClientApp {
                     }
                 }
             }
-            let stack = bol_assets::PackStack::new(layers);
+            let stack = bol_assets::PackStack::new(layers.clone());
+            self.cli_pack_layers = layers;
             let atlas = match bol_assets::build_pack_atlas_from_stack(&stack) {
                 Ok(atlas) => atlas,
                 Err(error) => {
@@ -498,9 +968,21 @@ impl ApplicationHandler for ClientApp {
             }
         }
 
-        let scene = demo_scene::build_demo_scene();
+        let mut streamer = ChunkStreamer::new(DEFAULT_STREAM_RADIUS);
+        let initial_stream = streamer
+            .update(camera.position, |_| Some(demo_scene::build_demo_storage()))
+            .expect("first stream update always establishes the center chunk");
+        let scene = streamer.scene();
         let subchunk_count = scene.len();
-        let mesh_count = renderer.upload_subchunk_meshes_placed(&scene);
+        debug_assert_eq!(initial_stream.loaded, subchunk_count);
+        let mesh_count = match renderer.upload_subchunk_meshes_placed(scene) {
+            Ok(count) => count,
+            Err(error) => {
+                self.fail(ClientError::Renderer(error));
+                event_loop.exit();
+                return;
+            }
+        };
         let opaque_meshes = renderer.mesh_count_for_pass(MaterialPass::Opaque);
         let cutout_meshes = renderer.mesh_count_for_pass(MaterialPass::Cutout);
         let translucent_meshes = renderer.mesh_count_for_pass(MaterialPass::Translucent);
@@ -515,12 +997,22 @@ impl ApplicationHandler for ClientApp {
 
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
+        self.streamer = Some(streamer);
         self.mesh_count = mesh_count;
         self.subchunk_count = subchunk_count;
         self.adapter_name = Some(adapter_name);
         self.adapter_summary = Some(adapter_summary);
+        self.started_at = Some(Instant::now());
         self.last_frame = Instant::now();
+        self.start_server(event_loop);
+        if self.fatal_error.is_some() {
+            return;
+        }
         window.request_redraw();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
+        self.process_server_messages(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -565,6 +1057,38 @@ impl ApplicationHandler for ClientApp {
             renderer.update_camera(&camera);
         }
     }
+}
+
+/// Returns a human-readable skip reason when a downloaded server pack cannot
+/// participate in the terrain `PackStack`/atlas.
+fn server_pack_skip_reason(pack: &DownloadedResourcePack) -> Option<String> {
+    if !pack.content_key.is_empty() {
+        return Some(
+            "encrypted pack (content_key set); decryption is not implemented yet".to_owned(),
+        );
+    }
+    if pack.pack_type != RESOURCE_PACK_TYPE_RESOURCES {
+        return Some(format!(
+            "unsupported pack_type {} (only resources type {RESOURCE_PACK_TYPE_RESOURCES} is used for terrain)",
+            pack.pack_type
+        ));
+    }
+    None
+}
+
+/// Formats parsed `manifest.json` metadata for the per-layer client log.
+fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
+    let header = &manifest.header;
+    format!(
+        "\"{}\" version={}.{}.{} (format_version={}, uuid={}, resources={})",
+        header.name,
+        header.version[0],
+        header.version[1],
+        header.version[2],
+        manifest.format_version,
+        header.uuid,
+        manifest.is_resource_pack(),
+    )
 }
 
 #[cfg(test)]
@@ -626,5 +1150,189 @@ mod tests {
         assert!(AppConfig::parse_args(["--pack-dir", ""]).is_err());
         assert!(AppConfig::parse_args(["--pack-file"]).is_err());
         assert!(AppConfig::parse_args(["--pack-file", ""]).is_err());
+    }
+
+    #[test]
+    fn formats_manifest_metadata_for_layer_log() {
+        let manifest = bol_assets::PackManifest::parse_json(
+            r#"{
+                "format_version": 2,
+                "header": {
+                    "name": "BOL Log Test",
+                    "uuid": "11111111-1111-1111-1111-111111111111",
+                    "version": [1, 2, 3]
+                },
+                "modules": [{
+                    "type": "resources",
+                    "uuid": "22222222-2222-2222-2222-222222222222",
+                    "version": [1, 2, 3]
+                }]
+            }"#,
+        )
+        .expect("valid resource manifest");
+        assert_eq!(
+            format_layer_manifest(&manifest),
+            "\"BOL Log Test\" version=1.2.3 (format_version=2, uuid=11111111-1111-1111-1111-111111111111, resources=true)"
+        );
+    }
+
+    #[test]
+    fn parse_args_defaults_window_size_to_the_documented_constants() {
+        let config = AppConfig::default();
+        assert_eq!(config.width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(config.height, DEFAULT_WINDOW_HEIGHT);
+        assert!(!config.capture_last_frame);
+    }
+
+    #[test]
+    fn parse_args_accepts_window_size_and_capture() {
+        let config = AppConfig::parse_args(["--width", "96", "--height", "64", "--capture"])
+            .expect("valid flags");
+        assert_eq!(config.width, 96);
+        assert_eq!(config.height, 64);
+        assert!(config.capture_last_frame);
+        // Flags are independent: --capture alone keeps the default size.
+        let config = AppConfig::parse_args(["--capture"]).expect("valid flags");
+        assert_eq!(
+            (config.width, config.height),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_window_dimensions() {
+        assert!(AppConfig::parse_args(["--width"]).is_err());
+        assert!(AppConfig::parse_args(["--width", "0"]).is_err());
+        assert!(AppConfig::parse_args(["--width", "tiny"]).is_err());
+        assert!(AppConfig::parse_args(["--height"]).is_err());
+        assert!(AppConfig::parse_args(["--height", "0"]).is_err());
+        assert!(AppConfig::parse_args(["--height", "-4"]).is_err());
+    }
+
+    #[test]
+    fn parse_args_accepts_server_username_and_run_seconds() {
+        let config =
+            AppConfig::parse_args(["--server", "127.0.0.1:19132"]).expect("valid --server");
+        assert_eq!(config.server_address.as_deref(), Some("127.0.0.1:19132"));
+        assert_eq!(config.username, DEFAULT_OFFLINE_USERNAME);
+        assert_eq!(config.run_seconds, None);
+
+        let config = AppConfig::parse_args([
+            "--username",
+            "BolSmoke",
+            "--server",
+            "[::1]:19133",
+            "--run-seconds",
+            "2",
+        ])
+        .expect("valid server options in any order");
+        assert_eq!(config.server_address.as_deref(), Some("[::1]:19133"));
+        assert_eq!(config.username, "BolSmoke");
+        assert_eq!(config.run_seconds, Some(2));
+    }
+
+    #[test]
+    fn parse_args_online_requires_server_and_forbids_username() {
+        let config = AppConfig::parse_args(["--online", "--server", "127.0.0.1:19132"])
+            .expect("--online with --server is valid");
+        assert!(config.online);
+        assert_eq!(config.server_address.as_deref(), Some("127.0.0.1:19132"));
+        assert_eq!(config.username, DEFAULT_OFFLINE_USERNAME);
+
+        let offline = AppConfig::parse_args(["--server", "127.0.0.1:19132"])
+            .expect("--server without --online remains explicit offline mode");
+        assert!(!offline.online);
+
+        let missing_server =
+            AppConfig::parse_args(["--online"]).expect_err("--online needs --server");
+        assert!(missing_server.contains("--online requires --server"));
+
+        for args in [
+            vec![
+                "--online",
+                "--username",
+                "Alice",
+                "--server",
+                "127.0.0.1:19132",
+            ],
+            vec![
+                "--username",
+                "Alice",
+                "--online",
+                "--server",
+                "127.0.0.1:19132",
+            ],
+        ] {
+            let conflict = AppConfig::parse_args(&args).expect_err("username + online must fail");
+            assert!(
+                conflict.contains("--username cannot be used with --online"),
+                "unexpected error: {conflict}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_server_username_and_run_seconds() {
+        for args in [
+            vec!["--server"],
+            vec!["--server", ""],
+            vec!["--server", "   "],
+            vec!["--server", "localhost"],
+            vec!["--server", "localhost:0"],
+            vec!["--server", "localhost:notaport"],
+            vec!["--server", "localhost:70000"],
+            vec!["--server", ":19132"],
+            vec!["--server", "bad host:19132"],
+            vec!["--username"],
+            vec!["--username", ""],
+            vec!["--username", "   "],
+            vec!["--username", "Alice"],
+            vec!["--run-seconds"],
+            vec!["--run-seconds", "0"],
+            vec!["--run-seconds", "abc"],
+        ] {
+            assert!(
+                AppConfig::parse_args(&args).is_err(),
+                "args {args:?} must be rejected"
+            );
+        }
+    }
+    #[test]
+    fn parse_args_accepts_pack_cache_dir_and_rejects_empty() {
+        let config = AppConfig::parse_args(["--pack-cache-dir", "/tmp/bol-pack-cache"])
+            .expect("valid --pack-cache-dir");
+        assert_eq!(
+            config.pack_cache_dir,
+            Some(PathBuf::from("/tmp/bol-pack-cache"))
+        );
+        let error = AppConfig::parse_args(["--pack-cache-dir", ""])
+            .expect_err("empty cache dir must be rejected");
+        assert!(error.contains("--pack-cache-dir requires a non-empty path"));
+    }
+
+    #[test]
+    fn server_pack_skip_reason_flags_encrypted_and_non_resource_packs() {
+        let base = DownloadedResourcePack {
+            pack_id: "pack-a".to_string(),
+            version: "1.0.0".to_string(),
+            content_key: String::new(),
+            pack_type: RESOURCE_PACK_TYPE_RESOURCES,
+            data: vec![1, 2, 3],
+        };
+        assert!(server_pack_skip_reason(&base).is_none());
+        let mut encrypted = base.clone();
+        encrypted.content_key = "c2VjcmV0".to_string();
+        assert!(
+            server_pack_skip_reason(&encrypted)
+                .expect("encrypted skipped")
+                .contains("encrypted pack")
+        );
+        let mut behavior = base;
+        behavior.pack_type = 4;
+        assert!(
+            server_pack_skip_reason(&behavior)
+                .expect("non-resource skipped")
+                .contains("unsupported pack_type 4")
+        );
     }
 }

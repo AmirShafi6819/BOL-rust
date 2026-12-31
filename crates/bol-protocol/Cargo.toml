@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bol-codec = { path = "../bol-codec" }
+bol-nbt = { path = "../bol-nbt" }
 flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
 aes = "0.9"
 ctr = "0.10"

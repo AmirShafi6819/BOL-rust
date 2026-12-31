@@ -21,6 +21,7 @@ pub mod shader;
 #[cfg(test)]
 mod test_support;
 pub mod texture;
+pub mod translucent;
 pub mod window;
 
 /// A graphics backend/API that `wgpu` can use to talk to a device.

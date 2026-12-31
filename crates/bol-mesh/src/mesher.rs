@@ -19,6 +19,32 @@ pub enum BlockRenderLayer {
     Translucent,
 }
 
+/// Biome tint resolved for one block face (`IMPL-037`): the RGB tint and
+/// whether it applies to a quad on that face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceTintSpec {
+    /// Biome RGB tint for this face (white when untinted).
+    pub tint_rgb: [u8; 3],
+    /// Whether the biome tint applies to this face.
+    pub tinted: bool,
+}
+
+/// Optional per-face tint overrides on top of [`BlockRenderInfo`]'s block-level
+/// tint (`IMPL-037`). A face without an override uses the block-level
+/// `tint_rgb`/`tinted`; `sides` covers all four horizontal faces. Blocks whose
+/// tint belongs on only some faces (e.g. `grass_block`: tinted top, pre-colored
+/// side band and dirt below) use this so the mesher can set `FLAG_TINTED` and
+/// the tint per emitted quad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FaceTintOverrides {
+    /// `+Y` (top) face tint override.
+    pub top: Option<FaceTintSpec>,
+    /// `-Y` (bottom) face tint override.
+    pub bottom: Option<FaceTintSpec>,
+    /// Shared tint override for the four horizontal faces.
+    pub sides: Option<FaceTintSpec>,
+}
+
 /// Visual properties resolved for one palette entry during meshing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRenderInfo {
@@ -35,6 +61,9 @@ pub struct BlockRenderInfo {
     pub tinted: bool,
     /// Local emitted block light (`0..=15`).
     pub emissive_light: u8,
+    /// Per-face tint overrides (`IMPL-037`); faces without an override fall
+    /// back to the block-level `tint_rgb`/`tinted` values.
+    pub face_tint_overrides: FaceTintOverrides,
 }
 
 impl BlockRenderInfo {
@@ -45,6 +74,11 @@ impl BlockRenderInfo {
         tint_rgb: [255, 255, 255],
         tinted: false,
         emissive_light: 0,
+        face_tint_overrides: FaceTintOverrides {
+            top: None,
+            bottom: None,
+            sides: None,
+        },
     };
 
     /// Creates a descriptor that uses `texture_layer` on all six faces.
@@ -62,6 +96,11 @@ impl BlockRenderInfo {
             tint_rgb,
             tinted,
             emissive_light,
+            face_tint_overrides: FaceTintOverrides {
+                top: None,
+                bottom: None,
+                sides: None,
+            },
         }
     }
 
@@ -69,6 +108,21 @@ impl BlockRenderInfo {
     #[must_use]
     pub const fn texture_layer_for_face(&self, face: Face) -> u16 {
         self.face_texture_layers[face as usize]
+    }
+
+    /// Resolves the biome tint for one face (`IMPL-037`): the face's tint
+    /// override when present, otherwise the block-level tint.
+    #[must_use]
+    pub fn tint_for_face(&self, face: Face) -> FaceTintSpec {
+        let face_override = match face {
+            Face::Up => self.face_tint_overrides.top,
+            Face::Down => self.face_tint_overrides.bottom,
+            Face::North | Face::South | Face::West | Face::East => self.face_tint_overrides.sides,
+        };
+        face_override.unwrap_or(FaceTintSpec {
+            tint_rgb: self.tint_rgb,
+            tinted: self.tinted,
+        })
     }
 }
 
@@ -230,9 +284,6 @@ pub fn mesh_subchunk(
                     continue;
                 }
                 let mut flags = 0u16;
-                if info.tinted {
-                    flags |= FLAG_TINTED;
-                }
                 if info.layer == BlockRenderLayer::Cutout {
                     flags |= FLAG_CUTOUT;
                 } else if info.layer == BlockRenderLayer::Translucent {
@@ -282,6 +333,11 @@ pub fn mesh_subchunk(
                         BlockRenderLayer::Air => unreachable!(),
                     };
                     let base = bucket.vertices.len() as u32;
+                    let tint = info.tint_for_face(face);
+                    let mut face_flags = flags;
+                    if tint.tinted {
+                        face_flags |= FLAG_TINTED;
+                    }
                     for i in 0..4 {
                         bucket.vertices.push(PackedChunkVertex::pack(
                             x as u8 + corners[i][0],
@@ -293,8 +349,8 @@ pub fn mesh_subchunk(
                             info.emissive_light,
                             15,
                             info.texture_layer_for_face(face),
-                            flags,
-                            info.tint_rgb,
+                            face_flags,
+                            tint.tint_rgb,
                         ));
                     }
                     // Flip diagonal when needed to eliminate AO interpolation anisotropy.
@@ -346,6 +402,7 @@ mod tests {
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
+                face_tint_overrides: FaceTintOverrides::default(),
             },
             _ => BlockRenderInfo::AIR,
         }
@@ -500,6 +557,7 @@ mod tests {
                 tint_rgb: [255, 255, 255],
                 tinted: false,
                 emissive_light: 0,
+                face_tint_overrides: FaceTintOverrides::default(),
             },
             _ => BlockRenderInfo::AIR,
         };
@@ -531,5 +589,82 @@ mod tests {
         };
         let stack_mesh = mesh_subchunk(&stack, SubChunkNeighbors::default(), resolver);
         assert_eq!(stack_mesh.translucent.indices.len() / 6, 12);
+    }
+
+    #[test]
+    fn face_tint_overrides_apply_per_face() {
+        // `IMPL-037`: a grass-like block with a tinted top override and a
+        // block-level untinted default emits a tinted +Y quad (green tint,
+        // FLAG_TINTED set) and untinted side/bottom quads (white, no flag),
+        // all resolved from one palette entry.
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(4, 4, 4)] = 1;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
+            indices: idx,
+        };
+        let resolve = |entry: &PaletteEntry| match entry {
+            PaletteEntry::Runtime(1) => BlockRenderInfo {
+                layer: BlockRenderLayer::Opaque,
+                face_texture_layers: [3, 4, 11, 11, 11, 11],
+                tint_rgb: [255, 255, 255],
+                tinted: false,
+                emissive_light: 0,
+                face_tint_overrides: FaceTintOverrides {
+                    top: Some(FaceTintSpec {
+                        tint_rgb: [124, 189, 107],
+                        tinted: true,
+                    }),
+                    bottom: None,
+                    sides: None,
+                },
+            },
+            _ => BlockRenderInfo::AIR,
+        };
+        let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), resolve);
+        assert_eq!(mesh.opaque.indices.len() / 6, 6, "all 6 faces emit");
+        let mut per_face: [Vec<PackedChunkVertex>; 6] = Default::default();
+        for &v in &mesh.opaque.vertices {
+            per_face[v.face() as usize].push(v);
+        }
+        // Top (+Y): tile 4, green tint, FLAG_TINTED set.
+        assert_eq!(per_face[Face::Up as usize].len(), 4);
+        for v in &per_face[Face::Up as usize] {
+            assert_eq!(v.texture_layer(), 4);
+            assert_eq!(v.tint_rgb(), [124, 189, 107]);
+            assert_eq!(((v.word1 >> 16) as u16) & FLAG_TINTED, FLAG_TINTED);
+        }
+        // Bottom (-Y) and the four horizontal faces: block-level white tint,
+        // no FLAG_TINTED, tiles unchanged.
+        for face in [Face::Down, Face::North, Face::South, Face::West, Face::East] {
+            let expected_tile = if face == Face::Down { 3 } else { 11 };
+            assert_eq!(per_face[face as usize].len(), 4);
+            for v in &per_face[face as usize] {
+                assert_eq!(v.texture_layer(), expected_tile);
+                assert_eq!(v.tint_rgb(), [255, 255, 255]);
+                assert_eq!(((v.word1 >> 16) as u16) & FLAG_TINTED, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn block_level_tint_still_applies_to_all_faces() {
+        // `IMPL-037`: without overrides the block-level tint (e.g. the water
+        // resolver) tints every emitted face, matching the pre-IMPL-037 path.
+        let mut idx = vec![0u16; SUBCHUNK_VOLUME];
+        idx[yzx_index(2, 2, 2)] = 1;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(2)],
+            indices: idx,
+        };
+        let mesh = mesh_subchunk(&storage, SubChunkNeighbors::default(), test_resolver);
+        for v in &mesh.translucent.vertices {
+            assert_eq!(v.tint_rgb(), [44, 110, 200]);
+            assert_eq!(((v.word1 >> 16) as u16) & FLAG_TINTED, FLAG_TINTED);
+        }
     }
 }

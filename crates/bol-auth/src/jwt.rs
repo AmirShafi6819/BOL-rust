@@ -136,6 +136,25 @@ pub fn validate_mojang_chain_at(
     require_mojang_root: bool,
     now_unix_secs: Option<i64>,
 ) -> Result<VerifiedIdentity> {
+    validate_chain_against_roots_at(
+        chain,
+        &[MOJANG_ROOT_KEY_B64, LEGACY_MOJANG_ROOT_KEY_B64],
+        require_mojang_root,
+        now_unix_secs,
+    )
+}
+
+/// Shared chain validator parameterised by trusted root SPKI Base64 keys.
+///
+/// Production callers use the pinned Mojang roots via
+/// [`validate_mojang_chain_at`]; `online.rs` passes the same roots and unit
+/// tests substitute an ephemeral root key.
+pub(crate) fn validate_chain_against_roots_at(
+    chain: &[String],
+    trusted_roots: &[&str],
+    require_mojang_root: bool,
+    now_unix_secs: Option<i64>,
+) -> Result<VerifiedIdentity> {
     if chain.is_empty() || chain.len() > MAX_CHAIN_LEN {
         return Err(AuthError::InvalidJwt("invalid identity chain length"));
     }
@@ -147,8 +166,7 @@ pub fn validate_mojang_chain_at(
     for (idx, token) in chain.iter().enumerate() {
         let is_last = idx + 1 == chain.len();
         let (header, payload) = verify_es384_jwt(token, expected_key.as_deref())?;
-        let is_root_signer =
-            header.x5u == MOJANG_ROOT_KEY_B64 || header.x5u == LEGACY_MOJANG_ROOT_KEY_B64;
+        let is_root_signer = trusted_roots.iter().any(|root| header.x5u == *root);
         if is_root_signer {
             if mojang_verified {
                 return Err(AuthError::InvalidJwt("duplicate Mojang root anchor"));

@@ -1,41 +1,6 @@
 # BOL-rust Progress Log
 
-## Wave 32: recipe/creative/container codecs + grid crafting (`IMPL-036`)
-
-- [VERIFIED] Added `bol-protocol::{recipes,containers}` pinned to `pmmp/BedrockProtocol@c4d62581` (`35.0.3+bedrock-1.21.50`): `CraftingData` (`0x34`) with all shaped/shapeless/furnace/multi/smithing recipe families + potion/material-reducer tables, `CreativeContent` (`0x91`), `ContainerOpen` (`0x2E`), `ContainerClose` (`0x2F`), `ContainerSetData` (`0x33`), UUID reversed-half wire layout, bounds/trailing checks. `bol-protocol` 27/27 unit tests pass (19 across inventory/recipes/containers).
-- [VERIFIED] Added `bol-game::crafting` (data-driven `RecipeBook`, PMMP-5.24.0 semantics for pinned 1.21.50: shaped trimmed/mirrored matching, shapeless greedy matching, `IntIdMeta` `0x7fff` wildcard, 2x2 grid, inventory craft helper with rollback); 9/9 crafting tests pass. Added `bol-game::creative` (bounded `CreativeCatalog`, arbitrary/sparse entry IDs, duplicate/air/malformed/stack-limit rejection); 3/3 tests pass. Source citation corrected for target 766 to `PocketMine-MP 5.24.0` (composer pins `bedrock-protocol ~35.0.0+bedrock-1.21.50`; 5.44.3 targets 1.26.30 and is not a protocol-766 pin).
-- [VERIFIED] Integrated `bol-game::inventory` request execution for `CreativeCreate`, `CraftRecipe`, `CraftRecipeAuto`, `CraftingConsumeInput`, `CraftingCreateSpecificResult`, `DeprecatedCraftingResults` no-op, creative-only `Destroy`, virtual `CREATED_OUTPUT` container UI ID `60` / slot `50` without response entries, end-of-request pending-output validation, consumed-input ingredient matching, multi-output support, and atomic rollback on all failures. `bol-game` 30/30 unit tests pass (18 inventory, 9 crafting, 3 creative); targeted Clippy (`bol-protocol`, `bol-game`) passes with `-D warnings`; `cargo fmt --all -- --check` passes.
-- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 88s (`/tmp/opencode/bol-verify-crafting.log`): 261 workspace tests (including 7 recipe, 4 container, and 6 new inventory/creative/crafting integration tests) plus 61 `bol-world --features leveldb-storage` tests, zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. CI pending after push.
-- [UNKNOWN] Not verified: live BDS/client packet capture differential, exact vanilla item/creative/recipe registries and max-stack/component tables, custom names/durability correction, furnace/smithing/potion/material-reducer execution, legacy `InventoryTransaction` (`0x1E`) execution/open-container session state, non-player/dynamic containers, power-loss durability beyond local storage tests. CI pending after push.
-- Deferred: vanilla item/creative/recipe tables, item tags/string IDs/Molang ingredient resolution, furnace/smithing/brewing/material-reducer gameplay, generic `InventoryTransaction` action graph and `CraftItem` events, container UI translation for non-player containers, live BDS/client capture differential.
-
-## Inventory codecs + authoritative player inventory (`IMPL-035`)
-
-- [VERIFIED] Added protocol-766 inventory wire codecs pinned to `pmmp/BedrockProtocol@c4d62581` (`35.0.3+bedrock-1.21.50`): `ContainerUiId` (all 64 IDs, `DYNAMIC = 63`), `FullContainerName` optional `i32 LE` dynamic ID, `ItemStack` raw-extra-data codec (non-UTF-8 bytes allowed), `ItemStackWrapper`, all 18 `ItemStackRequest` actions (types `0..=6, 9..=19`, all five recipe descriptor variants), `ItemStackRequestPacket` (`0x93`), `ItemStackResponsePacket` (`0x94`), `InventoryContent` (`0x31`), and `InventorySlot` (`0x32`), with bounds on list counts, strings, raw extra data and trailing-byte rejection. New `bol-game` crate (layer 2, only `bol-protocol` dep) implements validated item stacks, configurable stack limits (default 64), fixed player containers (36 inventory/hotbar, 4 armor, offhand, cursor, 2x2 crafting inputs), server stack-ID rotation, atomic staged execution of Take/Place/Swap/Drop/Destroy with rollback on failure, stale-ID and request-ID sentinel validation, per-request error responses, response grouping/dedup, Drop/Destroy events, and explicit `UnsupportedAction` for craft/creative/mining/etc.
-- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 101s (`/tmp/opencode/bol-verify-inventory.log`): 232 workspace tests (including 8 new `bol-protocol` inventory tests and 12 new `bol-game` tests) plus 61 `bol-world --features leveldb-storage` tests, zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. `bol-protocol`/`bol-game` targeted unit tests and Clippy also pass.
-- [UNKNOWN] Not verified: live BDS/client packet capture differential, recipe/creative/item registries and execution, exact vanilla item max-stack/component tables, custom names/durability correction, legacy `InventoryTransaction` (`0x1E`)/container open-close, non-player/dynamic containers. CI pending after push.
-- Deferred: crafting/creative/recipe registries, exact vanilla item/max-stack/component tables, custom names/durability correction, legacy `InventoryTransaction` (`0x1E`)/container open-close, non-player containers, live BDS/client capture differential.
-
-## Atomic LevelDB batches, bounded scans, and actor orphan GC
-
-- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 105s (`/tmp/opencode/bol-verify-atomic-storage.log`): 212 workspace tests plus 61 `bol-world --features leveldb-storage` tests (47 unit + 3 `actor_storage` + 2 `chunk_records` + 9 `level_dat`), zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. Implemented native LevelDB `WriteBatch` atomic writes for `store_chunk`/`delete_chunk` and `add_actor`/`remove_actor`, `ChunkRecordStore::apply_chunk_writes`, bounded snapshot prefix scans with typed caps, and single-snapshot orphan `actorprefix` GC that refuses malformed digests/over-limit scans without deleting. Not verified: power-loss durability beyond `flush`, atomic transactions spanning LevelDB + `level.dat`, concurrent multi-process writers. CI pending.
-
-## Chunk write rollback — partial-update hardening
-
-- [VERIFIED] CI passed for `8bead8d` (`check` job). `store_chunk` now snapshots pre-existing values for changed keys before writing, applies only changes, and restores them in reverse on failure; restoration failure returns `ChunkError::Rollback` and is documented as partial-state risk. Not an atomic batch and unsupported for concurrent writers.
-- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 121s (`/tmp/opencode/bol-verify-chunk-rollback.log`): 212 workspace tests, 57 storage-feature tests, zero failed or ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. New fault-injection test removes the single-writer mid-apply partial-update risk covered by compensation and verifies failed-rollback reporting. No current local blocker. Next: direct commit/push and CI verification.
-
-## Metadata write durability — follow-up to 664ae43
-
-- [VERIFIED] `crates/bol-world/src/level_dat.rs::write_file_atomic` now syncs the parent after rename, requests mode 0600, rejects non-regular destinations and reports cleanup failures. `storage.rs::WorldDirectory` encodes before flushing or creating directories and preserves the published database after a directory-sync error.
-- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 156s (`/tmp/opencode/bol-verify-durability.log`): 211 workspace tests, 56 storage-feature tests, zero failed or ignored, both Clippy runs, dev builds, formatting, repository checks and five hardware GL frames. `creation_sync_error_preserves_published_database_and_metadata` injected an error at directory sync and reopened the actual database. See also `tests/level_dat.rs` for permissions and symlink checks.
-- [UNKNOWN] Power-loss behavior and transactions across LevelDB and metadata remain unverified. Assumes one writer in a trusted directory. No local blocker. Next: direct push and CI verification.
-
-## NBT reader integrity — follow-up to fc1c8e6
-
-- [VERIFIED] `crates/bol-nbt/src/lib.rs::read_tag_payload` at `fc1c8e6` overwrote repeated field names and skipped the element type check for empty lists. Implemented duplicate rejection, element-type checks and early rejection of lists exceeding the remaining node budget.
-- Added `crates/bol-nbt/tests/reader_integrity.rs` and the on-disk `duplicate_fields_fail_without_modifying_the_file` test. Coverage includes adjacent roots, nested fields, all 256 element type bytes, both encodings and a remaining-node boundary.
-- [VERIFIED] `bash tools/verify.sh` passed 11 stages in 137s (local `/tmp/opencode/bol-reader-integrity.log`): 210 workspace and 53 storage-feature tests, 0 failed or ignored, both Clippy and development builds, guards, formatting, and five GL frames. Synthetic data only. No remaining local blocker. Next: direct push and CI verification.
+> **Latest state:** see "2026-12-30 — Main reconciliation, PR cleanup, M1-001" at the end of this file. Earlier "Current State"/"Next Task at takeover" sections below are historical.
 
 ## 2026-12-29 — Takeover Audit Complete
 
@@ -44,13 +9,13 @@
 - Verified: local `main` was stale vs `origin/main`; fetched and reconciled. All 4 wave branches confirmed merged into `origin/main` (`fb95a5d`).
 - Owner approved continuing the project (re-affirmed full master directive: autonomous multi-agent engineering, recursive system discovery, evidence-driven research, anti-fake-implementation rules, Git discipline).
 
-## Current State
+## Current State at 2026-12-29 takeover (historical)
 
 - 12 workspace crates implemented and tested: bol-core, bol-codec, bol-nbt, bol-raknet, bol-protocol, bol-auth, bol-world, bol-physics, bol-assets, bol-mesh, bol-session, bol-text, bol-cli.
-- Not yet started: bol-game, bol-render, bol-audio, bol-ui, bol-client.
+- Not yet started at that time: bol-render, bol-client (renderer, demo streaming client, and world storage stack landed later; see entries below).
 - Biggest gap identified: protocol test suite validates internal roundtrips only, not external interoperability against a golden/reference source (gophertunnel / pmmp / official changelog).
 
-## Next Task (In Progress)
+## Next Task at 2026-12-29 takeover (historical)
 
 **Close UNK-004 remainder**: validate `StartGame` (0x0B), `PlayerAuthInput` (0x90), `CorrectPlayerMovePrediction` (0xA1) field layouts in `crates/bol-protocol/src/packets.rs` and `crates/bol-protocol/src/input.rs` against an external pinned reference (gophertunnel commit `e181313e71` / pmmp/BedrockProtocol v766 schema), not just internal roundtrip tests.
 
@@ -317,6 +282,75 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Docs synced: task-registry IMPL-022 + IMPL-006 remaining + IMPL-021 merged PR #33; parity SYS-08/SYS-09; evidence EV-034; UNK-012 counts; HANDOVER next task IMPL-023 (manifest.json integration into PackLayer/PackStack/client).
 - Next: commit, push, PR, checks, merge; then start IMPL-023.
 
+## 2026-12-29 — IMPL-037 implemented (per-face biome tint overrides + clean-room tint palettes)
+
+- Eighth concurrent race: PR #34 (another agent's IMPL-022, per-face grass tiles with a `face_texture_layers: [u16; 6]` design + upright side UV) merged into main mid-flight while this session's PR #35 (same IMPL-022 incl. tints) was open; #35 closed as superseded for its tile scope, branch reset to `main@4d8d2a6`. Open PRs re-checked: #36 (IMPL-023 pack manifest validation, claimed), #37 (Data3D port, claimed). Chose the remaining delta as IMPL-037: per-face tint overrides + tint palettes on top of #34's per-face tiles.
+- `bol-mesh`: `BlockRenderInfo` gains `face_tint_overrides: FaceTintOverrides` (`top`/`bottom`/`sides: Option<FaceTintSpec>` with `tint_rgb`/`tinted`) + `tint_for_face(face)`; the quad loop sets `FLAG_TINTED` per face and packs the face tint; 12-byte vertex layout unchanged; per-face tint test + block-level tint regression test; unit 11 -> 13.
+- `bol-client`: `demo_scene` documents the clean-room palette (`GRASS_TINT_RGB`/`LEAVES_TINT_RGB`/`WATER_TINT_RGB`); `resolve_block` tints the grass top only (top override; side band + dirt pre-colored) and leaves/water at block level; resolver tint test; unit 25 -> 26 (29 with integration). Shader needed no change (`sampled.rgb * in.tint` survived the IMPL-022 upright-V edit).
+- `bol-render`: new real-window `tests/per_face_tint.rs` (white pack `grass_top` x green tint renders green-dominant from above; red `grass_side` untinted from the horizon; one uploaded mesh, camera-only change); integration 9 -> 10 = 51. No bol-assets change this wave.
+- Docs synced: registry `IMPL-037` + `IMPL-006`, parity `SYS-08`/`SYS-09` (counts 51/29/13), evidence `EV-047`, UNK-012 counts, HANDOVER rewritten for Wave 21 (next: `IMPL-025` camera-radius world streaming with a bounded `std::thread` worker).
+- Gates: `check_layers.py` (15 crates) + `check_public_tree.py` OK; rustc parse (lib + `--test`) + <= 100-col pass on all touched files; fmt/clippy/workspace tests + real-window runs on CI/GPU hosts.
+## 2026-12-30 — Wave 23 (IMPL-026) per-quad translucent sorting implemented (pre-gates)
+
+- Branch `feat/wave23-translucent-triangle-sort` from `main@4d8d2a6`; preserves all pre-existing work.
+- `bol-render::translucent` (new public module): `QUAD_INDEX_COUNT = 6`, `TranslucentSortError::{IndexCountNotMultipleOfSix, IndexOutOfBounds}`, `validate_translucent_indices`, `sort_translucent_indices(vertices, indices, origin, view_position)` groups each quad's six indices, computes the world-space centroid (`origin + unique local vertex positions`), sorts farthest-first by squared camera distance with original-quad-index deterministic tie-break, and preserves each quad's six indices verbatim (diagonal flip/winding intact). Rejects non-multiple-of-six and out-of-bounds indices (including indices with no vertices). 4 unit tests cover camera-side flip, deterministic ties/coincident centroids, validation errors (incl. empty vertices/indices), and error messages.
+- `bol-render::mesh_upload`: `TranslucentGpuMesh` stores CPU vertex/index copies and a `Uint32` index buffer with `INDEX | COPY_DST`; `upload_translucent_mesh_buffer` validates before creating buffers and returns `Ok(None)` only for empty indices.
+- `bol-render::renderer`: `PlacedGeometry::{Static, Translucent}`; opaque/cutout/`upload_chunk_meshes` static path unchanged; translucent buckets retain CPU data, and `render_impl` re-sorts visible translucent buckets per frame by camera position and writes only their dynamic index buffers before draw. `RendererError::InvalidTranslucentMesh` added; `upload_subchunk_mesh(es)/_at/_placed` validate translucent indices before mutating state, preserve the previous scene on error, and return `Result<usize, RendererError>`. `translucent_draw_order` bucket semantics unchanged.
+- `bol-client::app`: handles upload error via `ClientError::Renderer` instead of ignoring.
+- Tests extended: real-window `tests/translucent_sort.rs` scenarios 3-4 prove two overlapping quads inside the SAME subchunk bucket flip green/red-dominant pixel composite when the camera moves without re-upload; `tests/material_passes.rs` verifies malformed translucent uploads return `InvalidTranslucentMesh` and leave previous geometry bound/renderable. All existing upload callers updated to handle `Result`.
+- Targeted checks so far: `cargo fmt --all -- --check` PASS; `cargo check --workspace --all-targets` clean; `cargo test -p bol-render --lib` 45/45 PASS; hardware GL `DISPLAY=:0.0 cargo test -p bol-render --test translucent_sort` PASS; `DISPLAY=:0.0 cargo test -p bol-render --test material_passes` PASS.
+- Full gates PASS: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (bol-render 45 lib + 9 integration = 54; bol-client 25 lib + 3 integration = 28; bol-assets 29; bol-mesh 11; bol-world 5; all green 0 failures); `python3 tools/check_layers.py` (15 crates); `python3 tools/check_public_tree.py`; hardware GL `DISPLAY=:0.0 cargo run -q -p bol-client -- --frames 5` exit 0 (radeonsi GL, 27 buckets, frame 1 drew 18/27, 9 culled).
+- Docs synced: task-registry `IMPL-026` (`READY_FOR_REVIEW`) + `IMPL-006` remaining/implemented; parity `SYS-08` (`bol-render` 54 + per-quad sorting notes); evidence `EV-039` (chosen next after main's EV-034 to avoid open-branch EV-035..038 collisions); `UNK-012` counts/notes; `HANDOVER.md` rewritten for Wave 23 with next task `IMPL-027` (Data3D + full chunk-column assembly with signed subchunk Y keying).
+- Committed `c3d12bb` on `feat/wave23-translucent-triangle-sort`, pushed, opened unmerged PR #44 (`https://github.com/AmirShafi6819/BOL-rust/pull/44`); CI fully green (`build` + 2 `check` jobs pass). Also confirmed PR #37 CI fully green (`build` + 2 `check` jobs pass) at `234715f`.
+- Next: docs follow-up commit recording PR #44/CI status, then start next system `IMPL-027` (Data3D + full chunk-column assembly with signed subchunk Y keying) on a fresh branch from `main`; do not merge PR #44.
+## 2026-12-30 — Wave 22 start: IMPL-025 dynamic subchunk-window streaming (branch `feat/wave22-chunk-streaming`)
+
+- Branch created from `main@4d8d2a6` (PR #42 left open/unmerged on `feat/wave21-cutout-mipmaps`).
+- Next task chosen from `IMPL-006` remaining gap: client still renders a fixed `3x1x3` demo grid with no dynamic chunk loading.
+- Plan: new `bol-client::streaming` (`ChunkPos`, `ChunkStreamer`, `StreamUpdate`) streams a configurable horizontal window around the camera's floor-divided subchunk center, loads chunks through a caller-provided loader, neighbor-meshes only loaded window chunks (loaded-neighbor culling, no unloaded-border culling), skips re-meshing while the center is unchanged, and replaces the renderer's placed mesh set when the window shifts. Client uses radius `1` centered on initial camera `(8, 13.5, 24)` -> center chunk `(0, 1)` so initial `3x1x3` scene/logs stay identical. Real-window test extension proves streamed mesh replacement on GPU. Docs: `IMPL-025`, parity, `EV-037`, UNK-012 counts, HANDOVER/PROGRESS; PR left unmerged.
+
+## 2026-12-30 — Wave 22 implementation complete: IMPL-025 dynamic horizontal subchunk streaming
+
+- New `crates/bol-client/src/streaming.rs`: `ChunkPos` (floor-divided X/Z + world origin), `StreamUpdate`, `ChunkStreamer` (`(2r+1)^2` window around camera center, same-center fast path skips loader/remesh, loader returns `Option<PalettedStorage>`, loaded-coord added/removed stats, loaded-neighbor-only neighbor meshing, deterministic row-major `PlacedSubChunk` scene + non-empty bucket count). 4 unit tests added (`bol-client` lib 25 -> 29, total 32 with 3 integration).
+- `bol-client::app` now seeds radius `1` at initial camera `(8, 13.5, 24)` -> chunk `(0, 1)` (identical initial 9 subchunks / 27 buckets / logs), and on camera chunk-boundary crossing rebuilds the window and replaces the renderer scene via `upload_subchunk_meshes_placed`, logging `stream window -> chunk (x, z) ... (+added, -removed, generation N)`.
+- Real-window proof: extended `crates/bol-render/tests/frustum_culling.rs` replaces the placed scene with a single shifted red chunk (`uploaded=1`, `mesh_count=1`, camera x=16), asserting drawn=1/culled=0, zero green pixels from old window, red pixels rendering — passed on hardware GL radeonsi.
+- Gates PASS: `cargo fmt --all -- --check`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (40 test-result groups all ok, 0 failures: bol-render 41 lib + 9 integration = 50, bol-client 29 lib + 3 integration = 32, bol-mesh 11, bol-assets 29); `check_layers.py` (15 crates); `check_public_tree.py`; hardware GL `bol-client --frames 5` (radeonsi, atlas 64x64, 27 buckets, 18 drawn / 9 culled, exit 0).
+- Docs synced: task-registry `IMPL-025` + `IMPL-006`; parity `SYS-08`; evidence `EV-037`; `UNK-012`; `HANDOVER.md` rewritten for Wave 22.
+- Next: commit, push branch, open unmerged PR, verify CI, report.
+- PR opened unmerged: #43 `feat(client): stream dynamic horizontal subchunk window (IMPL-025)` (https://github.com/AmirShafi6819/BOL-rust/pull/43); commit `2ea18ea`; docs updated with PR number and pushed.
+- CI on PR #43 (`2a77105`): `build` pass (3m31s), both `check` jobs pass; mergeable, left open/unmerged for review.
+## 2026-12-29 — PR integration delivery + Wave 21 start (IMPL-024 cutout-aware mipmaps)
+
+- PR safety audit + dedicated integration branches delivered (not merged; main untouched at `4d8d2a6`): PR #41 tint subset (`feat/pr35-biome-tint-palette`, `1a2b184`; closes gap from closed PR #35), PR #40 capture/fps/window flags port of #23 (`ad5b813`), PR #38 gameplay/world packet codecs port of #21 (`a481611`), PR #37 Data3D/`level.dat` codecs port of #25 (`01fee40`). Concurrent duplicate PR #39 fails CI (`check` fmt + `build` missing `face_tint_overrides` in `pack_atlas.rs:421`) and is not merged.
+- Branch `feat/wave21-cutout-mipmaps` from `main@4d8d2a6` for `IMPL-024`:
+  - `bol-render::atlas`: `generate_tile_mip_chain` API/5 levels/opaque-water mip bytes unchanged; binary alpha base tiles (`0`/`255`, both present) use cutout-aware mips (majority threshold -> 0/255 alpha, opaque-only RGB average) so cutout foliage keeps coverage without gray/transparent-RGB bleed.
+  - Tests: `bol-render` atlas unit 6 -> 8 (`tile_mip_chain_preserves_cutout_alpha_and_ignores_transparent_rgb`, `fallback_leaves_mips_keep_binary_alpha`); real-window `atlas_mipmaps.rs` adds cutout slot rendered via cutout pipeline (near white + dark holes, far bright white not gray alpha-128).
+  - Docs: `EV-036`, task registry `IMPL-024` + `IMPL-006`, parity SYS-08 counts, UNK-012 counts, HANDOVER mip limitation; focused code/docs only.
+  - Validation PASS: `cargo fmt --all -- --check`; `cargo check --workspace`; `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`; `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 cargo test --workspace` (`bol-render` 43 lib + 9 integration = 52; `bol-client` 25 lib + 3 integration = 28; `bol-mesh` 11; `bol-assets` 29; 0 failures); `check_layers` (15 crates); `check_public_tree`; hardware GL `bol-client --frames 5` exit 0 (27 buckets, 18/27 drawn, 9 culled).
+  - Branch pushed (`885599c`, docs PR-number update to follow); PR #42 opened targeting `main`, left unmerged.
+## 2026-12-29 — Wave 20 start: IMPL-023 manifest-driven pack metadata (`feat/wave20-pack-manifest`)
+
+- Base: `main@4d8d2a6` (Wave 19 / PR #34 merged; `main == origin/main`).
+- Planned steps:
+  1. `bol-assets::manifest`: `PackManifest::parse_bytes` bounded UTF-8/size wrapper + test.
+  2. `bol-assets::pack_stack`: optional `manifest: Option<PackManifest>` on `PackLayer`; load/validate `manifest.json` (bounded, traversal-safe) in `from_dir` / archive constructors; `from_archive` returns `Result<Self>`; reject malformed/non-resource-pack manifests; `manifest()` accessor; tests (dir/archive/absent/malformed/non-resource/bad-uuid/unsupported-version/symlink escape/metadata-only).
+  3. `bol-client::app`: log parsed manifest metadata per layer; `run_smoke` valid-manifest + malformed-manifest scenarios.
+  4. Gates + docs sync (`IMPL-023`, `IMPL-006` remaining, parity `SYS-09`, `EV-035`, `UNK-012`, handover, progress) + commit/PR/merge.
+
+### IMPL-023 Step 1–2 done (disk persisted)
+- `manifest.rs`: `PackManifest::parse_bytes` (size cap + UTF-8) and assertions in existing manifest test.
+- `pack_stack.rs`: `PackLayer.manifest: Option<PackManifest>`, `manifest()` accessor, `from_dir`/`from_archive` load+validate optional root `manifest.json` (bounded 256 KiB, canonical containment, rejects non-resource packs), `from_archive` now returns `Result<Self>`; 5 new tests (dir present/absent, invalid variants, archive, metadata-only, symlink manifest escape) — `bol-assets` lib **34 passed** (was 29).
+- Next: Step 3 `bol-client` manifest logging + run_smoke scenarios.
+
+### IMPL-023 Step 3 done (disk persisted)
+- `bol-client/src/app.rs`: after each `pack layer N` log, logs `bol-client: pack layer N manifest: "name" version=x.y.z (format_version=F, uuid=..., resources=true)` when the layer has a parsed manifest; added `format_layer_manifest` helper + unit test (`bol-client` lib 25 -> 26).
+- `bol-client/tests/run_smoke.rs`: valid `--pack-dir` now includes `manifest.json` (asserts entry count 2 and manifest log), malformed manifest and non-resource manifest scenarios fail with clear `asset pack error:` stderr; `--pack-file` archive includes manifest and asserts manifest log (integration 3 passed, 29 total with lib).
+- Next: full workspace gates.
+
+### IMPL-023 complete (pre-commit)
+- Gates PASS: fmt --check; workspace clippy -D warnings; DISPLAY=:0.0 cargo test --workspace (bol-render 50, bol-client 29 [26 lib + 3 integration], bol-assets 34, bol-mesh 11); check_layers (15 crates); check_public_tree; hardware GL bol-client --frames 5 (27 buckets, 18 drawn / 9 culled).
+- Docs synced: task-registry IMPL-023 + IMPL-006 remaining + IMPL-022 merged PR #34; parity SYS-08/SYS-09; evidence EV-035; UNK-012 counts; HANDOVER next task IMPL-024 (cutout-aware tile mipmaps in bol-render::atlas).
+- Next: commit, push, PR, checks, merge; then IMPL-024 on fresh branch.
 ## 2026-12-30 — Wave 25 (IMPL-028) level.dat codec + file I/O + WorldDirectory integration started
 
 - Branched `feat/wave25-world-leveldat` from `main@4d8d2a6` (PR #45 remains unmerged at `7d36fb8`, PR #37 unmerged at `234715f`; `main == origin/main` verified).
@@ -405,11 +439,139 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 
 - PR #52 opened against `main` (unmerged, stacked on PR #51); docs synced and committed.
 
-## Local verification and data integrity
+## 2026-12-30 — Main reconciliation, PR cleanup, M1-001 (live UDP driver)
 
-- [VERIFIED] Wave 30 checks passed at `ff29dd0` ([PR #52](https://github.com/AmirShafi6819/BOL-rust/pull/52)). Started a separate branch for direct pushes. No PR requested.
-- In progress: resource-limited sequential verification. Next: check bounded serialization, then run the full local gates once. No current blocker.
-- [VERIFIED] Added `tools/verify.sh` and README usage on `test/low-memory-verification`. Identified unchecked list types in `bol-nbt::write_tag_payload` and different reader/writer limits. Next: checked serialization and regression tests. Full verification pending.
-- Added structural validation and exact Disk LE byte accounting in `bol-nbt/src/validate.rs`. Next: update callers for fallible encoding, check the combined legacy-record budget, add boundary tests, and run verification.
-- Updated metadata, entity, palette and actor writers to borrow maps and propagate validation errors. Split the aggregate-size fixture into individually valid arrays and retained a separate oversized-array rejection. Added boundary, unchanged-output, atomic-file and record-preservation tests. Next: full local gates.
-- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 182 s (`/tmp/opencode/bol-verify-nbt.log`): 205 workspace and 52 storage-feature tests, zero failures or ignored tests, both Clippy runs and dev builds, guards, formatting, and five hardware GL frames. Verified shell syntax and three configuration error paths. `write_named_root`, `encode_level_dat` and `canonical_block_state_hash` now return `Result`; workspace callers migrated. No local blocker. Scope: serializer safety and developer tooling; runtime parity and transactional multi-record writes remain unverified.
+- **PR cleanup completed:**
+  - Merged world stack: PR #46 -> #48 -> #49 -> #50 -> #51 -> #52 (`IMPL-028`..`IMPL-033`).
+  - Merged: PR #38 (`feat/pr21-gameplay-packets`), #40 (`feat/pr23-client-capture-flags`), #36 (`feat/wave20-pack-manifest`), #42 (`feat/wave21-cutout-mipmaps`), #43 (`feat/wave22-chunk-streaming`), #44 (`feat/wave23-translucent-triangle-sort`), #39 (`arena/ada16544-bol-rust` per-face biome tint).
+  - Closed superseded: #21, #23, #25, #37, #45, #47, #41.
+- **PR #54 (`ec41a0e`, merged `de9821c`):** fixed debug-build `u8` addition overflow in `crates/bol-render/tests/per_face_tint.rs` (`is_tinted_grass_green` widened to `u16`); targeted real-window test + CI green.
+- **PR #55 (`39a371f`, merged `726779c`) — M1-001:**
+  - `crates/bol-session/src/connection.rs`: production non-blocking UDP `ClientConnection` over `std::net::UdpSocket` uniting `bol-raknet::ClientSession` + `GameClientSession`; config (offline/version/chunk radius/device id), lifecycle events, timeout ticking, ping/pong keepalive, clean disconnect.
+  - `bol-session` `GameSessionEvent`/`GameSessionOutcome`/`encode_packets`; `RequestChunkRadius` moved to after `StartGame`; `ResourcePackStack` response fixed to `ResourcePackClientResponse(Completed)`; offline login `device_id` wired.
+  - New `crates/bol-session/tests/live_connection.rs`: real loopback UDP fake server test covering handshake, ACK/split, settings/compression, login + ECDH encryption, pack info/stack negotiation, StartGame -> RequestChunkRadius, radius + spawn -> initialized, stay-connected >750 ms ping/pong, and disconnect notification.
+  - `cargo test --locked -p bol-session`: 4/4 pass; clippy + fmt clean; CI green.
+- **Full 11-stage verification on `origin/main@726779c`: PASS** (`tools/verify.sh`, 301s, `VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-main2.log`): diff/public-tree/layer guards, fmt, workspace + feature clippy `-D warnings`, workspace + feature tests (0 failures), workspace + feature builds, real-window `bol-client --frames 5` smoke on hardware GL `radeonsi` (27 buckets, 18 drawn, 9 culled).
+- **Docs reconciliation PR:** `README.md` (public visibility + actual state), `HANDOVER.md`, `PROGRESS.md`, `docs/compatibility/parity-matrix.md` (honest statuses + 0/17 verified report), `docs/project/roadmap.md`, `docs/project/task-registry.md` (merged tasks marked `INTEGRATED`, `M1-001` linked to PR #55), `docs/research/evidence-ledger.md` (`EV-048`), `docs/project/risk-register.md`, `tools/verify.sh` added to repo.
+- **Current state:** `M1-001` integrated; `M1-002` (full `StartGame` 0x0B codec) next. `M1-006` (official BDS live acceptance) blocked: no legitimate BDS binary/endpoint on host. `M1-005` live Microsoft sign-in requires user account interaction. `test/low-memory-verification` still has 8 unreviewed commits after `ff29dd0` (no open PR; do not merge blindly). Parity verified: 0/17 rows.
+- **Next task:** `M1-002` — complete `StartGame` (`0x0B`) protocol-766 decoder/encoder pinned to `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`, with bounds/trailing-byte checks, fixtures, evidence-ledger citation, and wire-up into `GameSessionEvent::StartGame`.
+
+## 2026-12-30 — M1-002 full `StartGame` (`0x0B`) codec
+
+- **Docs PR #56 merged** (`f780680`): reconciled README/HANDOVER/PROGRESS/parity-matrix/roadmap/task-registry/evidence (`EV-048`), added `tools/verify.sh`; branch `feat/m1-002-start-game` merged `origin/main@f780680` (clean, no conflicts).
+- **ADR-0008** (`docs/architecture/adr/0008-protocol-codec-nbt-dependency.md`): `bol-protocol` packet codecs reuse `bol-nbt` (`bol-nbt` added to `bol-protocol` deps; layer promotion `bol-protocol` L1->L2, `bol-session` L2->L3); `tools/layers.json` + `docs/architecture/workspace.md` updated; `check_layers.py` OK (15 crates).
+- **`crates/bol-protocol/src/start_game.rs`:** full protocol-766 `StartGame` encode/decode pinned to `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` commit `c4d62581cb62d29ec426914c6b4d7e0ff835da9c` (`EV-049`): `SpawnSettings`, `Experiment`/`Experiments`, `GameRule`/`GameRuleValue` (bool `u8`, unsigned varint int, `f32 LE` float), `EducationUriResource`, `LevelSettings` (seed, generator/gamemode/difficulty/editor/edu/time/weather/broadcast/rules/experiments/permissions/locked flags/vanilla version/limited world dimensions/new nether/URI/optional override/chat restriction/server-world-scenario identifiers), `PlayerMovementSettings` (mode 0..=2), `BlockPaletteEntry` (string name + Network LE named-root NBT compound with empty root name), `ItemTypeEntry` (string + signed `i16 LE` + bool), `NetworkPermissions`, full `StartGame` tail/counts/UUID; string 65,535-byte cap, palette/item 65,536, game rules 4,096, experiments 1,024, finite pose/weather/rule-float checks, trailing-byte rejection; `StartGame::prefix()` retained.
+- **Exports:** `bol-protocol` `lib.rs` exports `start_game` module and packet/types/constant modules.
+- **Session wiring:** `GameSessionEvent::StartGame(Box<StartGame>)` (replaced `StartGamePrefix`-only event), `GameClientSession` decodes full `StartGame`, keeps `local_runtime_id`/`RequestChunkRadius` flow; updated loopback test + `live_connection.rs` fake server/assertions to encode/decode full `StartGame`.
+- **Tests:** `bol-protocol` 13 unit (4 new: roundtrip all fields, hand-built all-zero exact-byte v766 fixture, hand-built distinct non-zero exact-byte fixture with palette NBT/item table/3 game-rule types/UUID byte reversal, malformed tests incl. every-prefix truncation, non-finite decode reject, oversized counts) + 5 integration = 18 pass; `bol-session` 2 unit + 2 integration = 4 pass.
+- **Local checks:** `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings` pass, `check_layers.py` pass (15 crates), `check_public_tree.py` pass; full `tools/verify.sh`: **all 11 stages PASS** (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-002b.log`). First verify run failed stage 7 on two `bol-client` real-window smoke tests that passed standalone and on full rerun (suspected GPU/window timing flake, recorded in HANDOVER).
+- **Docs synced:** `EV-049`, task registry `M1-002` (`READY_FOR_INTEGRATION`, branch `feat/m1-002-start-game`), parity `SYS-02`/`SYS-07`, roadmap, workspace architecture, README status, `UNK-004` note, `HANDOVER.md`.
+- **Next task after `M1-002` PR:** `M1-003` resource-pack negotiation + required-pack download flow (`ResourcePacksInfo`/`Stack`/`ClientResponse` data-info/chunk packets pinned to v766), then `M1-004` client `--server` flow, `M1-005` legitimate Microsoft auth, `M1-006` official BDS acceptance (blocked pending BDS/endpoint).
+
+## 2026-12-30 — M1-002 merged + M1-003 resource-pack negotiation/download implemented
+
+- **PR #57 merged** (`210c38a`): M1-002 full `StartGame` (`0x0B`) codec + session `GameSessionEvent::StartGame(Box<StartGame>)`; CI green; branch deleted; `main` fast-forwarded locally. Full `tools/verify.sh` passed on rerun (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-002b.log`); earlier stage-7 window-smoke flake recorded in HANDOVER.
+- **M1-003 branch `feat/m1-003-resource-packs`** off `210c38a`:
+  - `crates/bol-protocol/src/post_login.rs` + `lib.rs`: `ResourcePackDataInfo` (`0x52`), `ResourcePackChunkData` (`0x53`, raw binary data), `ResourcePackChunkRequest` (`0x54`), `resource_pack_type` constants `0..=8`, `MAX_RESOURCE_PACK_CHUNK_BYTES`; exact-byte fixtures, roundtrip, every-prefix truncation, trailing/invalid/oversize tests. `bol-protocol`: 16 unit + 5 integration pass.
+  - `crates/bol-session/src/{lib.rs,connection.rs}` + `Cargo.toml` (`sha2 = "0.11"`): pack state machine (`SendPacks` with `UUID_Version` ids -> sequential chunk requests -> index/offset/size validation -> SHA-256/size verification -> `ResourcePackDownloaded` event + `DownloadedResourcePack` accessors on session/connection -> `HaveAllPacks` after all packs -> `ResourcePackStack`/`Completed`), bounds 16 MiB/chunk, 65,536 chunks, 256 MiB/pack, 512 MiB total, `SessionError::ResourcePack`; unit tests for two-pack multi-chunk transfer + rejection matrix; `live_connection.rs` fake server serves 317-byte non-UTF-8 synthetic pack in 3 chunks and asserts SendPacks/chunk order/events/data. `bol-session`: 4 unit + 2 integration pass.
+  - Evidence `EV-050` (`pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` + `PocketMine-MP 5.24.0` semantics); no code copied verbatim; no pack assets committed.
+  - Docs synced: task-registry `M1-002` `INTEGRATED`, `M1-003` `READY_FOR_INTEGRATION`, new `M1-007` (client pack on-disk cache + `PackStack`/atlas consumption, deferred); parity `SYS-02`/`SYS-09`; roadmap; README; workspace doc (`sha2` dep note); open-unknowns `UNK-004`; evidence `EV-050`; HANDOVER.
+  - Limitation recorded: encrypted `content_key` packs downloaded/verified as wire bytes but not decrypted; on-disk cache/client consumption deferred to `M1-007`; live BDS acceptance still blocked (`M1-006`).
+- Local checks passed so far: `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p bol-protocol`, `cargo test -p bol-session`.
+- **Next:** run full `DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh` on `feat/m1-003-resource-packs`, commit/push/PR, merge when green; then `M1-004` `bol-client --server host:port` connection flow.
+
+## 2026-12-30 — M1-003 merged (PR #58)
+
+- `feat/m1-003-resource-packs` pushed; PR #58 opened; CI checks (`check` x2, `build`) passed; merged as `cb8028f`; remote/local branch deleted; `main` fast-forwarded.
+- Full `tools/verify.sh` passed all 11 stages in 188s on the feature branch (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-003.log`); merged tree re-verified on `docs/m1-003-integrated`.
+- Task-registry `M1-003` marked `INTEGRATED`; PR #58 merge recorded; `M1-007` tracked as follow-up; next task `M1-004` (`bol-client --server host:port` connection flow).
+
+## 2026-12-30 — M1-004 desktop client server connection flow
+
+- **Branch:** `feat/m1-004-client-server-flow` off `main@9ca8933`; docs/status sync PR #59 merged (`9ca8933`).
+- **ADR-0009**: `bol-client` (L5) -> `bol-session` (L3); background connection worker thread (`ServerWorker`) owns `ClientConnection`, worker -> UI via `mpsc` + winit `EventLoopProxy` user events, UI -> worker shutdown channel; `disconnect()` + join on exit. `tools/layers.json`, `tools/check_layers.py` (self dev-dep allowance), `docs/architecture/workspace.md` updated.
+- **Test support**: `bol-session` `test-support` feature exposes `bol_session::testing::FakeBedrockServer` (moved from `tests/live_connection.rs`, which now uses it); `bol-client` dev-dep enables it and `bol-session` self dev-dep enables its own feature.
+- **`crates/bol-client/src/server_connection.rs`**: `ServerMessage`/`format_server_message`, `ServerWorker::spawn/try_recv/shutdown`, retry backoff 250 ms -> 5 s, 20 ms poll, named thread, graceful disconnect; 3 unit tests.
+- **`crates/bol-client/src/app.rs` + `main.rs`/`lib.rs`**: CLI `--server HOST:PORT`, `--username NAME` (requires `--server`, default `BolPlayer`), `--run-seconds S`; `EventLoop::with_user_event()` + proxy; worker started in `resumed`; status/event logs drained on user events; shutdown/join after event loop; explicit offline mode only. 5 new unit tests (`bol-client` 39 lib unit).
+- **`crates/bol-client/tests/server_smoke.rs`**: real-window subprocess test against loopback fake server (display required; skip otherwise), asserting lifecycle logs, protocol 766 handshake, encryption/login, pack chunks `[0,1,2]`/317 bytes, `StartGame` (entity 777), spawn, ping/pong, `disconnect_notification_seen`. `run_smoke.rs` asserts new usage/error cases.
+- **`EV-052` deterministic smoke fix**: bounded smoke runs (`--frames`/`--run-seconds`) skip cursor grab to avoid X11 confine pointer-warp synthetic `MouseMotion` rotating the capture camera (previously intermittent `corner_brightness=0` and 12/15/18 drawn buckets); 12/12 runs deterministic (`drew 18/27`, center=304, corner=319).
+- **Docs synced:** `EV-051`, `EV-052`, task-registry `M1-004` (`READY_FOR_INTEGRATION`), parity matrix SYS-01/03/08/17 (`bol-client` 39 lib + 6 integration), roadmap (`ADR-0009`, evidence range), README status, workspace architecture, HANDOVER.
+- **Checks:** `bol-session` 4 unit + 2 integration; `bol-client` 39 lib + 6 integration; fmt + workspace clippy `-D warnings`; full `tools/verify.sh` all 11 stages passed in 81s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-004.log`). Earlier verify attempts hit pre-existing X11 capture/pointer flake plus one transient SIGSEGV in a smoke subprocess, resolved by `EV-052`/rerun.
+- **Next:** commit/push/PR for M1-004; merge when CI green; docs sync `INTEGRATED`; then `M1-007` client pack cache + `PackStack`/atlas consumption.
+
+## 2026-12-30 — M1-004 merged (PR #60)
+
+- `feat/m1-004-client-server-flow` pushed; PR #60 opened; CI checks (`check` x2, `build`) passed; merged as `3b3e66f`; remote/local branch deleted; `main` fast-forwarded.
+- Full `tools/verify.sh` passed all 11 stages in 81s on the feature branch (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-004.log`).
+- Task-registry `M1-004` marked `INTEGRATED`; docs/status sync branch `docs/m1-004-integrated`; next task `M1-007` (client pack on-disk cache + `PackStack`/atlas consumption).
+- Merged tree on `main@00bc34f` re-verified with `tools/verify.sh` all 11 stages PASS in 46s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-004.log`); earlier two runs hit a transient `SIGSEGV` in `bol-render --test material_passes` (passed standalone), consistent with prior GL/window flake.
+
+## 2026-12-30 — M1-007 client resource-pack cache + PackStack/atlas consumption
+
+- **Branch:** `feat/m1-007-client-packs` off `main@00bc34f`.
+- **`bol-assets`:** new `pack_cache.rs` (`PackCache`, `CachedPackInfo`, default bounds 64 entries/256 MiB per entry/512 MiB total; content-addressed `<sha256>.mcpack`; verify/reuse, atomic write, eviction, corruption deletion, symlink refusal) with `sha2 = 0.11` dep (already in lockfile, no layer change); 4 new unit tests (`bol-assets` 38 unit).
+- **`bol-session` test support:** `FakeBedrockServer::start_with_pack(bytes)` serves caller-provided synthetic pack archives.
+- **`bol-client` worker/UI:** `ServerMessage::DownloadedPacks` from `take_downloaded_resource_packs()`; `--pack-cache-dir DIR`; `apply_downloaded_packs` skips encrypted/non-resource packs with logs, parses `PackLayer::from_archive_bytes` (malformed reported nonfatally), caches verified bytes (`stored`/`reused`), combines CLI layers + server layers into `PackStack`, rebuilds/uploads terrain atlas; 41 lib unit (2 new) + 5 `run_smoke` + 2 `server_smoke` (new real-window two-run cache/atlas test).
+- **Docs synced:** task-registry `M1-007` `READY_FOR_INTEGRATION`, `EV-053`, workspace architecture (`sha2` dep note), parity SYS-08/09/17, roadmap, README, HANDOVER.
+- **Checks:** fmt clean; workspace clippy `-D warnings` clean; full `tools/verify.sh` all 11 stages passed in 43s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-007.log`).
+- **Next:** commit/push/PR for M1-007, merge when CI green, docs sync `INTEGRATED`, then M1-005 (Microsoft auth with injectable transport) and M1-006 (blocked on official BDS).
+
+## 2026-12-30 — M1-007 merged (PR #62)
+
+- `feat/m1-007-client-packs` pushed; PR #62 opened; CI checks (`check` x2, `build`) passed; merged as `3bd97d5`; remote/local branch deleted; `main` fast-forwarded.
+- Merged tree on `main@3bd97d5` re-verified with `tools/verify.sh` all 11 stages PASS in 144s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-007.log`).
+- Task-registry `M1-007` marked `INTEGRATED`; docs/status sync branch `docs/m1-007-integrated`; next task `M1-005` (legitimate Microsoft/Xbox Live device-code auth with injectable transport; live login needs user interaction), `M1-006` official BDS acceptance blocked on server.
+
+## 2026-12-31 — M1-005 Microsoft/Xbox Live device-code authentication
+
+- **Branch:** `feat/m1-005-microsoft-auth` off `main@0ead72d` (ADR-0005).
+- **`bol-auth`:** injectable `HttpTransport` (production `ureq`+rustls HTTPS-only, redirects disabled, timeouts; redacted zeroizing request/response), `CredentialStore` (Linux Secret Service via pure-Rust `keyring`; in-memory test double), `ProofKey` (P-256 JWK + FILETIME P1363 `ProofOfPossession` request signatures), shared `client_data` builder, Live Connect device-code + refresh-token OAuth with cancellation/deadline/rotation, P-256-signed XBL device/user/title/XSTS, `multiplayer.minecraft.net/authentication` chain fetch, Mojang-root-validated 3-link chain preparation + matching ES384 `clientData`, up to 2 chain-fetch retries with forced refresh, cached invalid/expired refresh fallback to device code, typed redacted `AuthError`s; 29 unit tests (15 `microsoft.rs`, 4 `online.rs`, 2 each `http`/`proof_key`/`credential_store`, 2 `jwt`, 1 `keys`, 1 `offline`).
+- **`bol-session`:** `GameClientSession::new_online` + shared `LoginMaterial`, `ConnectionConfig::online` reusing the session P-384 keypair/device UUID, `OnlineAuthenticator` production/custom-component wrapper, fake-server report captures raw login chain/`clientData`; 4 unit + 4 integration tests (3-link chain + `clientData` signed by matching keypair over real loopback UDP; offline-mode/missing-material rejection).
+- **`bol-client`:** explicit `--online` flag (requires `--server`, conflicts with `--username`, explicit offline mode otherwise), background worker authenticates via device-code prompt then connects; cancellation on shutdown; `AuthFailed` logged with no offline fallback; 44 lib (3 new) + 5 `run_smoke` + 2 `server_smoke` tests.
+- **Docs:** `EV-054`; parity SYS-02/03/04/08/17; task-registry `M1-005`; roadmap; README; workspace architecture; `UNK-010` partial update; HANDOVER.
+- **Checks:** fmt clean, workspace clippy `-D warnings` clean; `bol-auth` 29, `bol-session` 4+4, `bol-client` 44 lib pass.
+
+## 2026-12-31 — M1-005 merged (PR #64)
+
+- `feat/m1-005-microsoft-auth` pushed; PR #64 opened; CI `check` x2 + `build` passed; merged as `44f79bc`; remote/local branch deleted; `main` fast-forwarded.
+- Merged tree on `main@44f79bc` re-verified with `tools/verify.sh` all 11 stages PASS in 101s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-005.log`).
+- Docs sync `docs/m1-005-integrated`: task-registry `INTEGRATED`; HANDOVER/README/roadmap updated. Next: live Microsoft sign-in requires the user's legitimate account (`bol-client --online --server ...`); `M1-006` official BDS acceptance blocked pending user-supplied BDS/endpoint.
+
+## 2026-12-31 — Merged `test/low-memory-verification` (IMPL-034..IMPL-036, NBT/storage hardening)
+
+## Wave 32: recipe/creative/container codecs + grid crafting (`IMPL-036`)
+
+- [VERIFIED] Added `bol-protocol::{recipes,containers}` pinned to `pmmp/BedrockProtocol@c4d62581` (`35.0.3+bedrock-1.21.50`): `CraftingData` (`0x34`) with all shaped/shapeless/furnace/multi/smithing recipe families + potion/material-reducer tables, `CreativeContent` (`0x91`), `ContainerOpen` (`0x2E`), `ContainerClose` (`0x2F`), `ContainerSetData` (`0x33`), UUID reversed-half wire layout, bounds/trailing checks. `bol-protocol` 27/27 unit tests pass (19 across inventory/recipes/containers).
+- [VERIFIED] Added `bol-game::crafting` (data-driven `RecipeBook`, PMMP-5.24.0 semantics for pinned 1.21.50: shaped trimmed/mirrored matching, shapeless greedy matching, `IntIdMeta` `0x7fff` wildcard, 2x2 grid, inventory craft helper with rollback); 9/9 crafting tests pass. Added `bol-game::creative` (bounded `CreativeCatalog`, arbitrary/sparse entry IDs, duplicate/air/malformed/stack-limit rejection); 3/3 tests pass. Source citation corrected for target 766 to `PocketMine-MP 5.24.0` (composer pins `bedrock-protocol ~35.0.0+bedrock-1.21.50`; 5.44.3 targets 1.26.30 and is not a protocol-766 pin).
+- [VERIFIED] Integrated `bol-game::inventory` request execution for `CreativeCreate`, `CraftRecipe`, `CraftRecipeAuto`, `CraftingConsumeInput`, `CraftingCreateSpecificResult`, `DeprecatedCraftingResults` no-op, creative-only `Destroy`, virtual `CREATED_OUTPUT` container UI ID `60` / slot `50` without response entries, end-of-request pending-output validation, consumed-input ingredient matching, multi-output support, and atomic rollback on all failures. `bol-game` 30/30 unit tests pass (18 inventory, 9 crafting, 3 creative); targeted Clippy (`bol-protocol`, `bol-game`) passes with `-D warnings`; `cargo fmt --all -- --check` passes.
+- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 88s (`/tmp/opencode/bol-verify-crafting.log`): 261 workspace tests (including 7 recipe, 4 container, and 6 new inventory/creative/crafting integration tests) plus 61 `bol-world --features leveldb-storage` tests, zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. CI pending after push.
+- [UNKNOWN] Not verified: live BDS/client packet capture differential, exact vanilla item/creative/recipe registries and max-stack/component tables, custom names/durability correction, furnace/smithing/potion/material-reducer execution, legacy `InventoryTransaction` (`0x1E`) execution/open-container session state, non-player/dynamic containers, power-loss durability beyond local storage tests. CI pending after push.
+- Deferred: vanilla item/creative/recipe tables, item tags/string IDs/Molang ingredient resolution, furnace/smithing/brewing/material-reducer gameplay, generic `InventoryTransaction` action graph and `CraftItem` events, container UI translation for non-player containers, live BDS/client capture differential.
+
+## Inventory codecs + authoritative player inventory (`IMPL-035`)
+
+- [VERIFIED] Added protocol-766 inventory wire codecs pinned to `pmmp/BedrockProtocol@c4d62581` (`35.0.3+bedrock-1.21.50`): `ContainerUiId` (all 64 IDs, `DYNAMIC = 63`), `FullContainerName` optional `i32 LE` dynamic ID, `ItemStack` raw-extra-data codec (non-UTF-8 bytes allowed), `ItemStackWrapper`, all 18 `ItemStackRequest` actions (types `0..=6, 9..=19`, all five recipe descriptor variants), `ItemStackRequestPacket` (`0x93`), `ItemStackResponsePacket` (`0x94`), `InventoryContent` (`0x31`), and `InventorySlot` (`0x32`), with bounds on list counts, strings, raw extra data and trailing-byte rejection. New `bol-game` crate (layer 3, only `bol-protocol` dep) implements validated item stacks, configurable stack limits (default 64), fixed player containers (36 inventory/hotbar, 4 armor, offhand, cursor, 2x2 crafting inputs), server stack-ID rotation, atomic staged execution of Take/Place/Swap/Drop/Destroy with rollback on failure, stale-ID and request-ID sentinel validation, per-request error responses, response grouping/dedup, Drop/Destroy events, and explicit `UnsupportedAction` for craft/creative/mining/etc.
+- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 101s (`/tmp/opencode/bol-verify-inventory.log`): 232 workspace tests (including 8 new `bol-protocol` inventory tests and 12 new `bol-game` tests) plus 61 `bol-world --features leveldb-storage` tests, zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. `bol-protocol`/`bol-game` targeted unit tests and Clippy also pass.
+- [UNKNOWN] Not verified: live BDS/client packet capture differential, recipe/creative/item registries and execution, exact vanilla item max-stack/component tables, custom names/durability correction, legacy `InventoryTransaction` (`0x1E`)/container open-close, non-player/dynamic containers. CI pending after push.
+- Deferred: crafting/creative/recipe registries, exact vanilla item/max-stack/component tables, custom names/durability correction, legacy `InventoryTransaction` (`0x1E`)/container open-close, non-player containers, live BDS/client capture differential.
+
+## Atomic LevelDB batches, bounded scans, and actor orphan GC
+
+- [VERIFIED] Local `bash tools/verify.sh` passed all 11 stages in 105s (`/tmp/opencode/bol-verify-atomic-storage.log`): 212 workspace tests plus 61 `bol-world --features leveldb-storage` tests (47 unit + 3 `actor_storage` + 2 `chunk_records` + 9 `level_dat`), zero failed/ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. Implemented native LevelDB `WriteBatch` atomic writes for `store_chunk`/`delete_chunk` and `add_actor`/`remove_actor`, `ChunkRecordStore::apply_chunk_writes`, bounded snapshot prefix scans with typed caps, and single-snapshot orphan `actorprefix` GC that refuses malformed digests/over-limit scans without deleting. Not verified: power-loss durability beyond `flush`, atomic transactions spanning LevelDB + `level.dat`, concurrent multi-process writers. CI pending.
+
+## Chunk write rollback — partial-update hardening
+
+- [VERIFIED] CI passed for `8bead8d` (`check` job). `store_chunk` now snapshots pre-existing values for changed keys before writing, applies only changes, and restores them in reverse on failure; restoration failure returns `ChunkError::Rollback` and is documented as partial-state risk. Not an atomic batch and unsupported for concurrent writers.
+- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 121s (`/tmp/opencode/bol-verify-chunk-rollback.log`): 212 workspace tests, 57 storage-feature tests, zero failed or ignored, both Clippy runs, dev builds, guards, formatting, and five hardware GL frames. New fault-injection test removes the single-writer mid-apply partial-update risk covered by compensation and verifies failed-rollback reporting. No current local blocker. Next: direct commit/push and CI verification.
+
+## Metadata write durability — follow-up to 664ae43
+
+- [VERIFIED] `crates/bol-world/src/level_dat.rs::write_file_atomic` now syncs the parent after rename, requests mode 0600, rejects non-regular destinations and reports cleanup failures. `storage.rs::WorldDirectory` encodes before flushing or creating directories and preserves the published database after a directory-sync error.
+- [VERIFIED] `bash tools/verify.sh` passed all 11 stages in 156s (`/tmp/opencode/bol-verify-durability.log`): 211 workspace tests, 56 storage-feature tests, zero failed or ignored, both Clippy runs, dev builds, formatting, repository checks and five hardware GL frames. `creation_sync_error_preserves_published_database_and_metadata` injected an error at directory sync and reopened the actual database. See also `tests/level_dat.rs` for permissions and symlink checks.
+- [UNKNOWN] Power-loss behavior and transactions across LevelDB and metadata remain unverified. Assumes one writer in a trusted directory. No local blocker. Next: direct push and CI verification.
+
+## NBT reader integrity — follow-up to fc1c8e6
+
+- [VERIFIED] `crates/bol-nbt/src/lib.rs::read_tag_payload` at `fc1c8e6` overwrote repeated field names and skipped the element type check for empty lists. Implemented duplicate rejection, element-type checks and early rejection of lists exceeding the remaining node budget.
+- Added `crates/bol-nbt/tests/reader_integrity.rs` and the on-disk `duplicate_fields_fail_without_modifying_the_file` test. Coverage includes adjacent roots, nested fields, all 256 element type bytes, both encodings and a remaining-node boundary.
+- [VERIFIED] `bash tools/verify.sh` passed 11 stages in 137s (local `/tmp/opencode/bol-reader-integrity.log`): 210 workspace and 53 storage-feature tests, 0 failed or ignored, both Clippy and development builds, guards, formatting, and five GL frames. Synthetic data only. No remaining local blocker. Next: direct push and CI verification.

@@ -17,6 +17,14 @@
 //! every tile is `1x1` texel ([`TILE_MIP_LEVELS`] = `5` levels for `16x16`
 //! tiles). Because averaging never crosses a tile boundary, adjacent tile
 //! colors cannot bleed into each other at lower mip levels.
+//!
+//! Binary cutout tiles (base alpha values only `0`/`255` with both present,
+//! e.g. `minecraft:oak_leaves`) are mipmapped as cutout masks so the shader's
+//! `< 0.5` alpha test keeps the same coverage at distance: each lower-level
+//! texel alpha is thresholded back to `0` or `255` (majority of the 2x2
+//! sources) and its RGB is averaged only over opaque source texels, avoiding
+//! transparent-fringe color bleed. Fully opaque and translucent tiles (e.g.
+//! water alpha `0xCC`) keep the plain rounded RGBA box average.
 
 use bol_assets::{RgbaTile, generate_fallback_tile, missing_texture_tile};
 
@@ -161,6 +169,15 @@ impl std::error::Error for AtlasMipError {}
 ///   **per tile**, never across tile boundaries, so adjacent tile colors
 ///   cannot bleed into each other at lower mip levels.
 ///
+/// Tiles whose base level contains only binary alpha (`0`/`255`) with at
+/// least one of each — cutout tiles like `minecraft:oak_leaves` — use
+/// cutout-aware averaging instead: lower-level alpha is thresholded back to
+/// `0`/`255` (2 or more opaque sources out of 4 produce `255`, otherwise `0`,
+/// matching the cutout shader's `< 0.5` coverage boundary), and RGB is
+/// averaged only over opaque (`alpha == 255`) source texels. All other tiles
+/// (opaque, water-style translucent, or non-binary alpha) are byte-for-byte
+/// identical to the plain rounded box average.
+///
 /// # Errors
 ///
 /// Returns [`AtlasMipError`] if the dimensions are zero, not multiples of
@@ -192,6 +209,11 @@ pub fn generate_tile_mip_chain(
 
     let cols = width / TILE_SIZE;
     let rows = height / TILE_SIZE;
+    let cutout_tiles: Vec<bool> = (0..rows)
+        .flat_map(|tile_row| {
+            (0..cols).map(move |tile_col| is_binary_cutout_tile(rgba, width, tile_col, tile_row))
+        })
+        .collect();
     let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(TILE_MIP_LEVELS as usize);
     levels.push((width, height, rgba.to_vec()));
 
@@ -208,6 +230,7 @@ pub fn generate_tile_mip_chain(
 
         for tile_row in 0..rows {
             for tile_col in 0..cols {
+                let cutout = cutout_tiles[(tile_row * cols + tile_col) as usize];
                 let src_origin_x = tile_col * prev_tile_edge;
                 let src_origin_y = tile_row * prev_tile_edge;
                 let dst_origin_x = tile_col * tile_edge;
@@ -218,14 +241,40 @@ pub fn generate_tile_mip_chain(
                         let sy = src_origin_y + ty * 2;
                         let dst_offset =
                             (((dst_origin_y + ty) * next_w + (dst_origin_x + tx)) * 4) as usize;
-                        for channel in 0..4u32 {
-                            let sample = |dx: u32, dy: u32| -> u32 {
-                                let offset = (((sy + dy) * prev_w + (sx + dx)) * 4) as usize
-                                    + channel as usize;
-                                u32::from(prev_data[offset])
-                            };
-                            let sum = sample(0, 0) + sample(1, 0) + sample(0, 1) + sample(1, 1);
-                            next[dst_offset + channel as usize] = ((sum + 2) / 4) as u8;
+                        if cutout {
+                            let mut opaque_count = 0u32;
+                            let mut rgb = [0u32; 3];
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let offset = (((sy + dy) * prev_w + (sx + dx)) * 4) as usize;
+                                    if prev_data[offset + 3] == 0xFF {
+                                        opaque_count += 1;
+                                        rgb[0] += u32::from(prev_data[offset]);
+                                        rgb[1] += u32::from(prev_data[offset + 1]);
+                                        rgb[2] += u32::from(prev_data[offset + 2]);
+                                    }
+                                }
+                            }
+                            for (channel, sum) in rgb.into_iter().enumerate() {
+                                let average = (sum + opaque_count / 2)
+                                    .checked_div(opaque_count)
+                                    .unwrap_or(0);
+                                next[dst_offset + channel] = average as u8;
+                            }
+                            // Majority coverage keeps binary alpha: >= 2 of 4
+                            // opaque texels survives the shader's < 0.5 cutout
+                            // discard as opaque (255); all others become 0.
+                            next[dst_offset + 3] = if opaque_count >= 2 { 0xFF } else { 0 };
+                        } else {
+                            for channel in 0..4u32 {
+                                let sample = |dx: u32, dy: u32| -> u32 {
+                                    let offset = (((sy + dy) * prev_w + (sx + dx)) * 4) as usize
+                                        + channel as usize;
+                                    u32::from(prev_data[offset])
+                                };
+                                let sum = sample(0, 0) + sample(1, 0) + sample(0, 1) + sample(1, 1);
+                                next[dst_offset + channel as usize] = ((sum + 2) / 4) as u8;
+                            }
                         }
                     }
                 }
@@ -234,6 +283,26 @@ pub fn generate_tile_mip_chain(
         levels.push((next_w, next_h, next));
     }
     Ok(levels)
+}
+
+/// Returns true when a base-level tile uses only binary cutout alpha
+/// (`0`/`255`) and contains both fully transparent and fully opaque texels.
+fn is_binary_cutout_tile(data: &[u8], atlas_width: u32, tile_col: u32, tile_row: u32) -> bool {
+    let mut has_transparent = false;
+    let mut has_opaque = false;
+    let origin_x = tile_col * TILE_SIZE;
+    let origin_y = tile_row * TILE_SIZE;
+    for ty in 0..TILE_SIZE {
+        for tx in 0..TILE_SIZE {
+            let offset = (((origin_y + ty) * atlas_width + (origin_x + tx)) * 4) as usize + 3;
+            match data[offset] {
+                0 => has_transparent = true,
+                0xFF => has_opaque = true,
+                _ => return false,
+            }
+        }
+    }
+    has_transparent && has_opaque
 }
 
 fn blit_tile(atlas: &mut [u8], tile_index: u16, tile: &RgbaTile) {
@@ -429,6 +498,118 @@ mod tests {
             assert!(
                 dark[0] < 30 && dark[1] < 30 && dark[2] < 30,
                 "level {level} tile 0: {dark:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_mip_chain_preserves_cutout_alpha_and_ignores_transparent_rgb() {
+        let width = 64usize;
+        let height = 64usize;
+        let mut rgba = vec![0u8; width * height * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[96, 96, 96, 255]);
+        }
+        let set_px = |rgba: &mut [u8], x: usize, y: usize, px: [u8; 4]| {
+            let off = (y * width + x) * 4;
+            rgba[off..off + 4].copy_from_slice(&px);
+        };
+
+        // Tile 10 (col 2, row 2; origin 32,32): binary-alpha cutout tile.
+        // 2x2 block (0,0): one opaque red + three transparent green pixels;
+        // transparent RGB must never contribute to the mip RGB.
+        set_px(&mut rgba, 32, 32, [200, 40, 20, 255]);
+        for (x, y) in [(33, 32), (32, 33), (33, 33)] {
+            set_px(&mut rgba, x, y, [0, 255, 0, 0]);
+        }
+        // Block (1,0): two opaque texels + two transparent wild colors.
+        set_px(&mut rgba, 34, 32, [100, 50, 20, 255]);
+        set_px(&mut rgba, 35, 32, [200, 100, 60, 255]);
+        set_px(&mut rgba, 34, 33, [255, 0, 255, 0]);
+        set_px(&mut rgba, 35, 33, [0, 255, 0, 0]);
+        // Block (2,0): three opaque texels + one transparent texel.
+        set_px(&mut rgba, 36, 32, [10, 20, 30, 255]);
+        set_px(&mut rgba, 37, 32, [20, 30, 40, 255]);
+        set_px(&mut rgba, 36, 33, [30, 40, 50, 255]);
+        set_px(&mut rgba, 37, 33, [250, 250, 250, 0]);
+
+        // Tile 7 (col 3, row 1; origin 48,16): water-style translucent alpha
+        // 0xCC is non-binary and must keep the plain linear box average.
+        for y in 16..32 {
+            for x in 48..64 {
+                set_px(&mut rgba, x, y, [44, 110, 200, 204]);
+            }
+        }
+
+        let chain = generate_tile_mip_chain(64, 64, &rgba).expect("valid atlas");
+        let px = |level: usize, x: u32, y: u32| -> [u8; 4] {
+            let (w, _, data) = &chain[level];
+            let off = ((y * *w + x) * 4) as usize;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+
+        // Level 1 tile 10 origin is (2*8, 2*8) = (16,16).
+        // One opaque of four -> transparent alpha, but RGB still averaged
+        // from opaque texels only (no green fringe).
+        assert_eq!(px(1, 16, 16), [200, 40, 20, 0]);
+        // Two opaque of four -> opaque alpha, average of opaque RGB only.
+        assert_eq!(px(1, 17, 16), [150, 75, 40, 255]);
+        // Three opaque of four -> opaque alpha, average of opaque RGB only.
+        assert_eq!(px(1, 18, 16), [20, 30, 40, 255]);
+        // Four untouched opaque gray texels keep the normal rounded average.
+        assert_eq!(px(1, 19, 16), [96, 96, 96, 255]);
+
+        // Water tile 7 level-1 origin (3*8, 1*8) = (24,8) stays byte-identical
+        // to the plain rounded average (alpha remains 204, not 0/255).
+        assert_eq!(px(1, 24, 8), [44, 110, 200, 204]);
+
+        // Alpha stays strictly binary for the cutout tile at every level.
+        for level in 0..chain.len() {
+            let tile_edge = TILE_SIZE >> level as u32;
+            let origin_x = 2 * tile_edge;
+            let origin_y = 2 * tile_edge;
+            for y in 0..tile_edge {
+                for x in 0..tile_edge {
+                    let alpha = px(level, origin_x + x, origin_y + y)[3];
+                    assert!(
+                        alpha == 0 || alpha == 255,
+                        "level {level} ({x},{y}) alpha {alpha} must stay binary"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_leaves_mips_keep_binary_alpha() {
+        let atlas = fallback_atlas_rgba();
+        let chain =
+            generate_tile_mip_chain(ATLAS_WIDTH, ATLAS_HEIGHT, &atlas).expect("valid fallback");
+        for (level, (w, _, data)) in chain.iter().enumerate() {
+            let tile_edge = TILE_SIZE >> level as u32;
+            let origin_x = u32::from(TILE_OAK_LEAVES % ATLAS_COLUMNS as u16) * tile_edge;
+            let origin_y = u32::from(TILE_OAK_LEAVES / ATLAS_COLUMNS as u16) * tile_edge;
+            let mut transparent = 0usize;
+            let mut opaque = 0usize;
+            for y in 0..tile_edge {
+                for x in 0..tile_edge {
+                    let off = (((origin_y + y) * *w + origin_x + x) * 4) as usize + 3;
+                    match data[off] {
+                        0 => transparent += 1,
+                        255 => opaque += 1,
+                        other => {
+                            panic!("level {level} leaves ({x},{y}) alpha {other} must stay binary")
+                        }
+                    }
+                }
+            }
+            if level == 0 {
+                assert!(transparent > 0, "base leaves tile needs transparent gaps");
+                assert!(opaque > 0, "base leaves tile needs opaque leaf texels");
+            }
+            assert!(
+                opaque > 0,
+                "level {level} leaves tile loses opaque coverage"
             );
         }
     }

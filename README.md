@@ -2,18 +2,24 @@
 
 **BOL-rust** is an independent, native Linux reimplementation of the **Minecraft Bedrock Edition** client, written primarily in Rust.
 
-> **Repository Status:** Private engineering foundation (Phase 0–1 active).
-> No proprietary Minecraft binaries, assets, or captured account data are stored in this repository.
+> **Repository Status:** Public clean-room engineering project. Foundation crates and rendering/world components are integrated; **Milestone 1 (official Bedrock Dedicated Server connection)** is in progress (`M1-001` live UDP client driver merged; `M1-002` full `StartGame` `0x0B` codec merged; `M1-003` resource-pack negotiation/download protocol + session flow merged; `M1-004` desktop client offline server connection flow (`--server`/`--username`/`--run-seconds`, background worker, graceful disconnect) merged; `M1-007` bounded on-disk SHA-256 server-pack cache and `PackStack`/terrain-atlas consumption merged (PR #62); `M1-005` legitimate Microsoft/Xbox Live device-code authentication (`--online`, Secret Service refresh-token cache, P-256 ProofKey/XBL/XSTS, 3-link P-384 chain) merged (PR #64; deterministically tested, live account sign-in pending).
+> No proprietary Minecraft binaries, assets, or captured account data are stored in this repository. All game textures, models, sounds, strings, and UI art are loaded at runtime from the user's own files.
 
 ## Project Targets
 
 | Parameter | Value |
 | :--- | :--- |
-| Primary Reference Version | Minecraft Bedrock Edition `1.21.51` |
-| Compatibility Target | Minecraft Bedrock Edition `1.21.50` |
+| Primary Reference Version | Minecraft Bedrock Edition `1.21.51` (protocol `766`) |
+| Compatibility Target | Minecraft Bedrock Edition `1.21.50` (protocol `766`) |
 | Platform | Linux (native, x86_64) |
 | Language | Rust (`1.101.0` toolchain verified) |
-| Repository Visibility | **Private** |
+| Repository Visibility | **Public** |
+
+## Current Workspace
+
+16 crates: `bol-core`, `bol-codec`, `bol-nbt`, `bol-raknet`, `bol-protocol`, `bol-auth`, `bol-session`, `bol-world`, `bol-game`, `bol-physics`, `bol-assets`, `bol-mesh`, `bol-render`, `bol-text`, `bol-cli`, `bol-client`.
+
+Implemented and tested: RakNet v11 Sans-I/O transport + live UDP driver, protocol-766 framing/compression/encryption and login/pack/spawn flow subset, protocol-766 inventory/recipe/creative/container codecs + authoritative player-inventory/crafting executor (`bol-game`), offline login + Microsoft/Xbox Live device-code authentication + P-384 JWT/ECDH helpers, LevelDB-backed world metadata/chunks/actors, CPU physics primitives, resource-pack stack/atlas/manifest parsing + bounded SHA-256 pack disk cache, mesher + `wgpu` GL/Vulkan renderer with real-window tests, demo client streaming scene.
 
 ## Non-Goals
 
@@ -31,22 +37,22 @@
 - [Performance](docs/performance/) — Benchmark methodology, profiles, bottlenecks, optimization records.
 - [Engineering](docs/engineering/) — Development standards, testing strategy, security model, dependency decisions.
 - [Project Management](docs/project/) — Roadmap, task registry, agent registry, risk register, recovery runbook.
+- [Handover](HANDOVER.md) — Current verified state, blockers, and exact next task.
 
 ## Building & Checking
 
-For a full local check, run `bash tools/verify.sh` from a graphical Linux session.
-It runs the repository guards, formatting, Clippy, tests and development builds
-for the workspace and optional storage backend, then a five-frame smoke test.
-Stages run sequentially and stop at the first error. The defaults are two Cargo
-jobs and one test thread. Use `CARGO_BUILD_JOBS=1 bash tools/verify.sh` to
-reduce build concurrency further. The script keeps Cargo's existing build cache.
-
-For individual workspace checks:
+See `docs/engineering/dev-environment.md` for host hardware/tool constraints. Use low concurrency (`CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=1`) on the 4-core / ~4.8 GiB development host.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
+CARGO_BUILD_JOBS=2 cargo test --workspace
+```
+
+Full local verification (11 stages, serial; requires `DISPLAY` or `WAYLAND_DISPLAY` for the real-window tests and client smoke run):
+
+```bash
+DISPLAY=:0.0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 tools/verify.sh
 ```
 
 ## Legal Notice

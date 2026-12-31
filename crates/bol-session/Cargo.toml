@@ -7,17 +7,24 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Enables the loopback fake Bedrock server in `testing` for client integration tests only.
+test-support = []
+
 [dependencies]
 bol-core = { path = "../bol-core" }
 bol-codec = { path = "../bol-codec" }
 bol-protocol = { path = "../bol-protocol" }
 bol-auth = { path = "../bol-auth" }
+bol-raknet = { path = "../bol-raknet" }
 base64 = "0.23"
 serde_json = "1"
+sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-bol-raknet = { path = "../bol-raknet" }
+# Enables `bol_session::testing` for this crate's own loopback UDP test.
+bol-session = { path = ".", features = ["test-support"] }
 serde = { version = "1", features = ["derive"] }
 
 [lints]
