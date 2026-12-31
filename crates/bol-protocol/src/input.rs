@@ -41,6 +41,8 @@ pub mod input_flag {
     pub const STOP_SNEAKING: u8 = 28;
     /// Transition: started jumping (`31`).
     pub const START_JUMPING: u8 = 31;
+    /// Client has applied a server teleport (`37`).
+    pub const HANDLED_TELEPORT: u8 = 37;
     /// Gate for `ItemInteractionData` (`34`).
     pub const PERFORM_ITEM_INTERACTION: u8 = 34;
     /// Gate for `BlockActions` (`35`).

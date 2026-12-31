@@ -28,8 +28,8 @@ use bol_core::{ChunkPos, DimensionId};
 use bol_physics::{PlayerController, PlayerState, StepInput};
 use bol_protocol::{
     InputFlags65, InventoryTransaction, InventoryTransactionData, ItemStack, ItemStackWrapper,
-    PlayerAction, PlayerAuthInput, UBlockPos, input_flag, item_use_action, player_action,
-    predicted_result, trigger_type,
+    MovePlayer, MovePlayerMode, PlayerAction, PlayerAuthInput, UBlockPos, input_flag,
+    item_use_action, player_action, predicted_result, trigger_type,
 };
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
@@ -541,6 +541,8 @@ struct ClientApp {
     gameplay: GameplayState,
     player: Option<PlayerController>,
     player_runtime_id: u64,
+    /// Set after a teleport until it is acknowledged to the server.
+    pending_teleport_ack: bool,
     session_playing: bool,
     server_tick: u64,
     tick_accumulator: f32,
@@ -588,6 +590,7 @@ impl ClientApp {
             gameplay: GameplayState::default(),
             player: None,
             player_runtime_id: 0,
+            pending_teleport_ack: false,
             session_playing: false,
             server_tick: 0,
             tick_accumulator: 0.0,
@@ -742,6 +745,7 @@ impl ClientApp {
                     );
                 }
             }
+            GameSessionEvent::MovePlayer(movement) => self.apply_move_player(&movement),
             GameSessionEvent::Text(packet) => {
                 self.gameplay.on_text(&packet);
                 if let Some(line) = self.gameplay.chat.lines().last() {
@@ -1411,6 +1415,32 @@ impl ClientApp {
         true
     }
 
+    /// Applies an authoritative `MovePlayer` for the local player and, for
+    /// teleports, arms the acknowledgement sent with the next input tick.
+    /// Without it a server keeps discarding movement after a teleport.
+    fn apply_move_player(&mut self, movement: &MovePlayer) {
+        if movement.entity_runtime_id != self.player_runtime_id
+            || movement.mode == MovePlayerMode::Rotation
+        {
+            return;
+        }
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let feet = feet_from_network(movement.position);
+        if !player.apply_server_correction(feet, [0.0; 3], movement.on_ground) {
+            eprintln!("bol-client: ignoring out-of-range MovePlayer position");
+            return;
+        }
+        self.pending_spawn_view = Some((feet, movement.yaw, movement.pitch));
+        if matches!(
+            movement.mode,
+            MovePlayerMode::Teleport | MovePlayerMode::Reset
+        ) {
+            self.pending_teleport_ack = true;
+        }
+    }
+
     fn raycast_target(&self) -> Option<(UBlockPos, i32, u32)> {
         let player = self.player.as_ref()?;
         let visuals = self.block_visuals.as_ref()?;
@@ -1625,6 +1655,7 @@ impl ClientApp {
                 sneak,
                 horizontal_collision: state.horizontal_collision,
                 vertical_collision: state.vertical_collision,
+                handled_teleport: std::mem::take(&mut self.pending_teleport_ack),
                 tick: self.server_tick,
             };
             match build_player_auth_input(&frame).encode() {
@@ -2195,6 +2226,7 @@ struct AuthInputFrame {
     sneak: bool,
     horizontal_collision: bool,
     vertical_collision: bool,
+    handled_teleport: bool,
     tick: u64,
 }
 
@@ -2228,6 +2260,9 @@ fn build_player_auth_input(frame: &AuthInputFrame) -> PlayerAuthInput {
     }
     if frame.vertical_collision {
         flags.set(input_flag::VERTICAL_COLLISION);
+    }
+    if frame.handled_teleport {
+        flags.set(input_flag::HANDLED_TELEPORT);
     }
     let yaw = frame.yaw_deg.to_radians();
     let pitch = frame.pitch_deg.to_radians();
@@ -2468,6 +2503,7 @@ mod tests {
             sneak: true,
             horizontal_collision: true,
             vertical_collision: true,
+            handled_teleport: true,
             tick: 7,
         };
         let packet = build_player_auth_input(&frame);
@@ -2499,6 +2535,10 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-5);
         let encoded = packet.encode().expect("pure auth input encodes");
         let decoded = PlayerAuthInput::decode(&encoded).expect("roundtrip");
+        assert_ne!(
+            decoded.input_data.low & (1 << input_flag::HANDLED_TELEPORT),
+            0
+        );
         assert_eq!(decoded, packet);
     }
 
