@@ -112,7 +112,7 @@
 - **Renderer:** `SkySettings` (`clear_color`, `fog_color`, `fog_start`, `fog_end`, `fog_enabled`) with `Renderer::sky_settings`/`set_sky_settings`; scene/blit passes clear with the configured color (default remains black `CLEAR_COLOR` for deterministic tests) and `SKY_CLEAR_COLOR` provides client daylight `(0.47, 0.65, 0.91)`. `CameraUniform` now carries world-space eye position + fog color/range (`set_fog` validates finite positive spans; invalid spans disable fog).
 - **Shader:** decodes the existing face-normal bits for classic directional shading (Up 1.0, horizontal 0.85, Down 0.55) and blends lit color toward fog color by linear distance between `fog_start`/`fog_end`.
 - **Client:** enables daylight sky + fog `48..160` blocks at startup and logs `bol-client: sky: clear=(0.47, 0.65, 0.91) fog=48..160 blocks`.
-- **Tests:** camera-uniform eye/fog unit test + real-window `renderer_api` captures for sky clear color, Up-vs-South face shading, and full-strength red fog; client smoke asserts the sky log. Full 11-stage `tools/verify.sh` passed on branch (191s, 456 tests; log `/tmp/verify-m2-005.log`).
+- **Tests:** camera-uniform eye/fog unit test + real-window `renderer_api` captures for sky clear color, Up-vs-South face shading, and full-strength red fog; client smoke asserts the sky log. Full 11-stage `tools/verify.sh` passed on branch (89s, 456 tests; log `/tmp/verify-m2-005-round1.log`).
 - **Docs/evidence:** `EV-064`, `M2-005`, parity `SYS-08`, `PROGRESS`.
 - **Limitations:** clean-room daylight sky/fog only (no weather/time-of-day/biome sky blending yet); non-cube block models/states, biome tint/lighting/fluids, and dense-scene upload pacing remain follow-ups.
 

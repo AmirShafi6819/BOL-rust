@@ -70,18 +70,24 @@ fn top_quad() -> MeshBuffer {
 fn pixel_at(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * frame.width + x) * 4) as usize;
     let px = &frame.pixels[idx..idx + 4];
-    [px[0], px[1], px[2], px[3]]
+    match frame.format {
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            [px[2], px[1], px[0], px[3]]
+        }
+        _ => [px[0], px[1], px[2], px[3]],
+    }
+}
+
+fn brightness(px: [u8; 4]) -> u32 {
+    u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2])
 }
 
 fn center_brightness(frame: &CapturedFrame) -> u32 {
-    let idx = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
-    let c = &frame.pixels[idx..idx + 4];
-    u32::from(c[0]) + u32::from(c[1]) + u32::from(c[2])
+    brightness(pixel_at(frame, frame.width / 2, frame.height / 2))
 }
 
 fn corner_brightness(frame: &CapturedFrame) -> u32 {
-    let c = &frame.pixels[0..4];
-    u32::from(c[0]) + u32::from(c[1]) + u32::from(c[2])
+    brightness(pixel_at(frame, 0, 0))
 }
 
 struct Harness {
