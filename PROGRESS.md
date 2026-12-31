@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-010: state-driven fixture block geometry + glyph UV crop
+
+- **Geometry:** `bol-client::block_registry` now gives state-driven `Boxes` shapes to torches (standing + 4 wall directions), buttons (`facing_direction` 0..5 x `button_pressed_bit`), levers (8 `lever_direction` x `open_bit`), ladders (`facing_direction` 0..5), fence gates (`direction`/`open_bit`/`in_wall_bit`), and walls (`wall_post_bit` + four `wall_connection_type_*` none/short/tall, max 5 boxes); cutout layer for torches/levers/ladders, opaque for buttons/gates/walls; `server_scene::is_passable` includes colored torches.
+- **Textures/UV:** aliases `oak_button -> wooden_button`, `oak_fence_gate -> fence_gate`, chemistry torches fallback `torch_on`; local ignored fixture test resolves 63 blocks / 4,648/4,648 states; existing non-cube local test 40/40. `BoxModel::with_uv_crop` + WGSL crop modes 7 (v rows 6..16) and 8 (u cols 7..9) sample the torch/lever glyph area.
+- **Tests:** +7 `block_registry` unit tests (+1 ignored local fixture test), +1 `bol-mesh` test, extended real-window `renderer_atlas` glyph capture (17 frames). Full 11-stage `tools/verify.sh` passed in 174s (`/tmp/opencode/verify-m2-010.log`): 463 workspace tests passed (3 ignored local, 0 failed) + 70 storage tests passed (`bol-client` lib 102, `bol-mesh` 20, `bol-render` 48 lib + 10 integration).
+- **Docs/evidence:** `EV-073`, task-registry `M2-010` (`READY_FOR_REVIEW`, PR #86), parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER.
+- **Limitations / next:** clean-room fixture boxes lack official-client visual comparison; connected wall/fence-gate silhouettes are per-block state only; open gate swing is centered (no hinge offset); crop modes outside glyph modes remain quarter-step approximations. Next: merge PR #86 after CI, post-merge verify + docs sync; then connected fences/panes, biome tint/lighting/fluids.
+
 ## 2026-12-31 — Post-M2-009 fixes: bounded smoke input, fake-server gameplay packets, XInput init order
 
 - **M2-009 merged:** PR #82 (`31b6bab`), CI green; task-registry `M2-009` -> `INTEGRATED`. Post-merge verify on `main@31b6bab` failed stage 7 on real-window SIGSEGV in `bol-render::translucent_sort`, then in `bol-render::frustum_culling` on the rerun; a separate rerun failed `bol-client::server_smoke::client_drains_and_decodes_streamed_server_chunks` with `fake loopback server failed: unexpected client packet 0x24` because the bounded `--run-seconds` smoke window accepted a physical left-mouse event while playing.
