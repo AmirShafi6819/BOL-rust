@@ -1,9 +1,9 @@
 # HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-003` (`M2-001`..`M2-003` merged)
 
 **Date:** 2026-12-31
-**Main verified at:** `2753f36` (M2-003 merge; 11-stage `tools/verify.sh` passed on merged `main` in 128s, 451 tests)
+**Main verified at:** `2753f36` (M2-003 merge; 11-stage `tools/verify.sh` passed on merged `main` in 128s, 451 tests; docs sync merged as `3c6c6be`)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `docs/m2-integrated-sync` (docs sync: M2-002/M2-003 -> `INTEGRATED`; next M2 rendering increment on a feature branch).
+**Active branch:** `feat/m2-004-pack-atlas-layering` (M2-004: layer CLI/server packs into the dynamic game-data atlas; in review).
 
 ## 1. What is done and verified
 
@@ -98,14 +98,21 @@
 - **Server scene + client:** `ServerChunkStore` FIFO 4096 columns / 128 MiB decoded bytes; resumable `SceneMeshJob` (`start_scene_mesh`/`step_scene_mesh`) advances camera-centered window meshing (±4 chunks horizontally, ±4 sections vertically, max 729 candidates) with bounded per-frame steps (4 ms / 8 candidates, always completing at least one candidate) and a 64 MiB vertex+index byte budget, nearest-first with six-direction neighbor culling; dense synthetic 729-candidate debug benchmark dropped from 5.1 s synchronous to ~11.5 ms max step. `app.rs` handles `--game-dir`/auto-detect, dynamic atlas upload, spawn camera degree-to-radian conversion (eye 1.62), session reset on `StartGame`/disconnect/new connection, dirty/camera-section job scheduling (restart only on camera-section change; dirty cleared only at job start; chunks arriving mid-job trigger a follow-up rebuild), active-atlas demo resolution, and legacy pack-atlas deferral.
 - **Fake server/smoke:** empty `StartGame` custom palette + vanilla runtime IDs (air 11,996, grass_block 10,539, dirt 9,362, oak_planks 13,758, oak_leaves 2,623, water 8,785); real-window chunk smoke asserts the block-registry summary and `server scene: 1 subchunk(s), 3 mesh bucket(s) (opaque=1 cutout=1 translucent=1)`; 20s fake-server join timeout.
 - **Docs/evidence:** `EV-061`, `EV-062`, `M2-003`, parity `SYS-06`/`SYS-07`/`SYS-08`, `PROGRESS`.
-- **Limitations / follow-ups:** live-BDS block palette/chunk rendering pending `M1-006`; server pack layering into the dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky, dense-scene upload pacing, and the deferred low-severity custom-definition truncation cap remain.
+- **Limitations / follow-ups:** live-BDS block palette/chunk rendering pending `M1-006`; server pack layering into the dynamic atlas is implemented by `M2-004`; non-cube block models/states, biome tint/lighting/fluids/sky, dense-scene upload pacing, and the deferred low-severity custom-definition truncation cap remain.
+
+### M2-004: Layer user/server packs into the dynamic game-data atlas (branch `feat/m2-004-pack-atlas-layering`, in review)
+- **Assets API:** `GameTerrainAssets` tracks the vanilla layer count; `with_higher_priority_layers(&[PackLayer])` rebuilds merged `terrain_texture.json`/`blocks.json` and the dynamic 64-column atlas with extra layers above vanilla (first extra highest priority), replaces prior extras idempotently, enforces `MAX_GAME_PACK_LAYERS`, and supports metadata/alias/block/PNG-only overrides.
+- **Client wiring:** CLI `--pack-dir`/`--pack-file` layers are layered into the dynamic atlas at startup (legacy 4x4 pack atlas upload only when no dynamic game data is loaded); `apply_downloaded_packs` layers CLI + unencrypted resource server packs into the active dynamic atlas, uploads the rebuilt atlas, refreshes `BlockVisuals` from the stored `StartGame`, and resets the server scene job/center/dirty or invalidates the demo streamer (`ChunkStreamer::invalidate`); disconnect/new-connection boundaries restore the vanilla+CLI base atlas and drop downloaded server pack layers. Legacy fallback pack atlas path remains for no-game-data runs.
+- **Tests:** `bol-assets` 43 lib (+1 ignored local) incl. pixel-level higher-priority override test; `bol-client` 61 lib + 6 `run_smoke` + 4 `server_smoke`, with new real-window smokes `client_game_data_layers_cli_pack_into_dynamic_atlas` and `client_layers_server_pack_into_dynamic_game_data_atlas`; existing fallback pack-cache smoke isolated from host game data. Full 11-stage `tools/verify.sh` passed on branch in 90s, 455 tests (log `/tmp/verify-m2-004.log`).
+- **Docs/evidence:** `EV-063`, `M2-004`, parity `SYS-08`/`SYS-09`, `PROGRESS`.
+- **Limitations:** live BDS/server pack transfer still pending `M1-006`; encrypted packs remain skipped; non-cube block models, biome tint/lighting/fluids/sky, and dense-scene upload pacing remain follow-ups.
 
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
 | M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress (only M1-006 blocked)**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` merged (PR #67, security cookie + negative GUID); `M1-006` blocked on official BDS |
-| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); next: server pack layering into dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas in review; next: non-cube block models/states, biome tint/lighting/fluids/sky |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
 | M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
@@ -124,11 +131,11 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
 - **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
 - **M2-003 remaining runtime medium risk (`RSK-010`)**: a dense streamed scene can reach 508 subchunks / 64 MiB under the mesh-byte budget, and scene completion uploads all meshes synchronously in one frame; user-visible hitch risk is unmeasured. Follow up with a completion-frame benchmark and per-frame upload bounds/incremental upload pacing if needed.
-- **M2 follow-ups**: server pack layering into the dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky, and the low-severity custom-definition truncation cap; live-BDS block-palette/chunk confirmation remains `M1-006`.
+- **M2 follow-ups**: non-cube block models/states, biome tint/lighting/fluids/sky, dense-scene upload pacing, and the low-severity custom-definition truncation cap; `M2-004` (CLI/server pack layering into the dynamic game-data atlas) is in review; live-BDS block-palette/chunk confirmation remains `M1-006`.
 
 ## 4. Exact next task
 
-1. **M2 next increment — server pack layering + block models/states**: layer CLI/downloaded packs into the active dynamic game-data atlas (resolve precedence, rebuild/upload), then add non-cube block models/states (stairs/slabs/doors/etc.) with per-state render descriptors; follow with biome tint/lighting/fluids/sky and optional dense-scene upload pacing (`RSK-010`).
+1. **Merge `M2-004` then next M2 increment — non-cube block models/states**: merge `feat/m2-004-pack-atlas-layering` after CI/review, then add non-cube block models/states (stairs/slabs/doors/etc.) with per-state render descriptors; follow with biome tint/lighting/fluids/sky and optional dense-scene upload pacing (`RSK-010`).
 2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; capture real `LevelChunk` payloads to confirm network framing/heightmap/sentinel semantics plus pack transfer/`StartGame`/persistence evidence (offline and online mode).
 3. **M1-005 live sign-in / `UNK-013`**: ask the user to complete Microsoft device-code sign-in with their legitimate account when needed; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate the third-party pack-chunk stall/auth1 disconnect without bypassing auth.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.

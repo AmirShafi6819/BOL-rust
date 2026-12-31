@@ -122,8 +122,8 @@ impl GameTerrainAtlas {
 /// Layered vanilla terrain assets loaded from a user's Bedrock game data.
 #[derive(Debug, Clone)]
 pub struct GameTerrainAssets {
-    /// Lazy priority-ordered stack: newest `vanilla_*` overlay first, base
-    /// `vanilla` last.
+    /// Lazy priority-ordered stack: optional user/server pack layers first,
+    /// then newest `vanilla_*` overlay down to base `vanilla` last.
     pub stack: PackStack,
     /// Merged `textures/terrain_texture.json` metadata (higher layers override
     /// matching aliases).
@@ -133,6 +133,7 @@ pub struct GameTerrainAssets {
     pub blocks: BlocksTextureMap,
     /// Dynamic terrain atlas built from the merged terrain aliases.
     pub atlas: GameTerrainAtlas,
+    vanilla_layer_count: usize,
 }
 
 impl GameTerrainAssets {
@@ -147,6 +148,40 @@ impl GameTerrainAssets {
     /// paths, and manifest errors for invalid pack manifests.
     pub fn load(game_data_dir: &Path) -> Result<Self> {
         let stack = vanilla_resource_pack_stack(game_data_dir)?;
+        let vanilla_layer_count = stack.len();
+        Self::from_stack(stack, vanilla_layer_count)
+    }
+
+    /// Rebuilds the merged metadata and dynamic atlas with `extra_layers`
+    /// layered above the vanilla pack/overlays (first extra layer highest
+    /// priority). Any extra layers already present from a previous call are
+    /// replaced, so repeated server-pack updates stay idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same metadata/atlas errors as [`Self::load`], plus an I/O
+    /// error when the combined layer count exceeds [`MAX_GAME_PACK_LAYERS`].
+    pub fn with_higher_priority_layers(&self, extra_layers: &[PackLayer]) -> Result<Self> {
+        let vanilla_start = self
+            .stack
+            .len()
+            .checked_sub(self.vanilla_layer_count)
+            .ok_or_else(|| AssetError::Io("invalid game-data layer state".to_owned()))?;
+        let vanilla_layers = &self.stack.layers()[vanilla_start..];
+        let total_layers = extra_layers.len() + vanilla_layers.len();
+        if total_layers > MAX_GAME_PACK_LAYERS {
+            return Err(AssetError::Io(format!(
+                "game-data pack layer count {total_layers} exceeds layer cap ({MAX_GAME_PACK_LAYERS})"
+            )));
+        }
+        let mut layers = Vec::with_capacity(total_layers);
+        layers.extend(extra_layers.iter().cloned());
+        layers.extend(vanilla_layers.iter().cloned());
+        let stack = PackStack::new(layers);
+        Self::from_stack(stack, self.vanilla_layer_count)
+    }
+
+    fn from_stack(stack: PackStack, vanilla_layer_count: usize) -> Result<Self> {
         let terrain = merged_terrain_map(&stack)?;
         let blocks = merged_blocks_map(&stack)?;
         let atlas = build_game_atlas(&stack, &terrain)?;
@@ -155,6 +190,7 @@ impl GameTerrainAssets {
             terrain,
             blocks,
             atlas,
+            vanilla_layer_count,
         })
     }
 
@@ -815,6 +851,108 @@ mod tests {
             assets
                 .block_face_tiles("minecraft:not_a_block", 0)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn higher_priority_layers_override_metadata_and_textures_in_dynamic_atlas() {
+        let root = TempData::new("extra-layers");
+        write_pack_files(&root);
+        let base = GameTerrainAssets::load(&root.root).expect("load base vanilla assets");
+        assert_eq!(base.stack.len(), 2);
+
+        let extra = "user_pack";
+        root.write(
+            &format!("{extra}/textures/terrain_texture.json"),
+            br#"{
+                "texture_data": {
+                    "stone": {"textures": "textures/blocks/stone_extra"},
+                    "extra_alias": {"textures": "textures/blocks/extra"}
+                }
+            }"#,
+        );
+        root.write(
+            &format!("{extra}/blocks.json"),
+            br#"{
+                "minecraft:stone": {"textures": "stone"},
+                "minecraft:grass": {"textures": "extra_alias"},
+                "minecraft:extra_block": {"textures": "extra_alias"}
+            }"#,
+        );
+        root.write(
+            &format!("{extra}/textures/blocks/stone_extra.png"),
+            &encode_solid_png(16, 16, [1, 2, 3, 255]),
+        );
+        root.write(
+            &format!("{extra}/textures/blocks/extra.png"),
+            &encode_solid_png(16, 16, [9, 8, 7, 255]),
+        );
+        // Same path as the vanilla alias, no metadata override: the layered
+        // stack must still pick the higher-priority PNG bytes.
+        root.write(
+            &format!("{extra}/textures/blocks/dirt.png"),
+            &encode_solid_png(16, 16, [42, 24, 12, 255]),
+        );
+        let layer = PackLayer::from_dir("user", &root.root.join(extra)).expect("open extra pack");
+        let layered = base
+            .with_higher_priority_layers(std::slice::from_ref(&layer))
+            .expect("layer extra pack");
+
+        assert_eq!(layered.stack.len(), 3);
+        assert_eq!(layered.stack.layers()[0].name, "user");
+        assert_eq!(layered.stack.layers()[1].name, "vanilla_1.21.50");
+        assert_eq!(layered.stack.layers()[2].name, "vanilla");
+        assert_eq!(
+            layered.terrain.entries["stone"],
+            vec!["textures/blocks/stone_extra"]
+        );
+        assert_eq!(
+            layered.terrain.entries["extra_alias"],
+            vec!["textures/blocks/extra"]
+        );
+        assert_eq!(
+            base.terrain.entries["stone"],
+            vec!["textures/blocks/stone_overlay"]
+        );
+        assert_eq!(
+            layered
+                .blocks
+                .resolve("minecraft:grass")
+                .unwrap()
+                .up
+                .as_deref(),
+            Some("extra_alias")
+        );
+        assert!(layered.blocks.resolve("minecraft:extra_block").is_some());
+
+        let atlas = &layered.atlas;
+        let stone = atlas.tile_for_alias("stone", 0).unwrap();
+        assert_eq!(atlas.tile_pixel(stone, 0, 0), Some([1, 2, 3, 255]));
+        let dirt = atlas.tile_for_alias("dirt", 0).unwrap();
+        assert_eq!(atlas.tile_pixel(dirt, 0, 0), Some([42, 24, 12, 255]));
+        let extra_faces = layered
+            .block_face_tiles("minecraft:extra_block", 0)
+            .unwrap();
+        assert_eq!(
+            extra_faces,
+            [atlas.tile_for_alias("extra_alias", 0).unwrap(); 6]
+        );
+        assert_eq!(atlas.tile_pixel(extra_faces[0], 0, 0), Some([9, 8, 7, 255]));
+
+        // Re-layering with no extra packs restores the vanilla-only assets
+        // instead of accumulating previous extra layers.
+        let vanilla_again = layered
+            .with_higher_priority_layers(&[])
+            .expect("restore vanilla layers");
+        assert_eq!(vanilla_again.stack.len(), 2);
+        assert_eq!(
+            vanilla_again.terrain.entries["stone"],
+            vec!["textures/blocks/stone_overlay"]
+        );
+        let dirt = vanilla_again.atlas.tile_for_alias("dirt", 0).unwrap();
+        assert_eq!(
+            vanilla_again.atlas.tile_pixel(dirt, 0, 0),
+            Some([100, 70, 50, 255])
         );
     }
 

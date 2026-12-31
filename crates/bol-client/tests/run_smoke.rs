@@ -12,6 +12,21 @@ fn has_display_server() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
 }
 
+fn assert_no_client_stderr(stderr: &str, context: &str) {
+    let unexpected: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !(trimmed.starts_with("TU: error:") && trimmed.contains("failed to open device"))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "{context}: expected no client stderr, got:\n{stderr}"
+    );
+}
+
 #[test]
 fn client_binary_renders_frames_on_real_window_and_exits() {
     if !has_display_server() {
@@ -266,6 +281,40 @@ fn client_binary_rejects_bad_window_flags_headlessly() {
             "args {args:?} must be rejected (stdout={})",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+}
+
+struct TempGameDir {
+    root: std::path::PathBuf,
+}
+
+impl TempGameDir {
+    fn new(name: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "bol-client-game-dir-smoke-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("resource_packs/vanilla/textures/blocks"))
+            .expect("create temp game dir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create game dir parent");
+        }
+        std::fs::write(path, bytes).expect("write temp game file");
+    }
+}
+
+impl Drop for TempGameDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -539,6 +588,79 @@ fn client_pack_dir_option_loads_pack_and_reports_errors() {
         stderr.contains("asset pack error:") && stderr.contains("archive"),
         "expected clear archive error on stderr, got:\n{stderr}"
     );
+}
+
+#[test]
+fn client_game_data_layers_cli_pack_into_dynamic_atlas() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    let game = TempGameDir::new("cli-layer");
+    let base = "resource_packs/vanilla";
+    game.write(
+        &format!("{base}/textures/terrain_texture.json"),
+        br#"{
+            "texture_name": "atlas.terrain",
+            "texture_data": {
+                "stone": {"textures": "textures/blocks/stone"}
+            }
+        }"#,
+    );
+    game.write(
+        &format!("{base}/blocks.json"),
+        br#"{
+            "format_version": [1, 1, 0],
+            "stone": {"textures": "stone"}
+        }"#,
+    );
+    let pack = TempPackDir::new("game-layer");
+    pack.write(
+        "textures/terrain_texture.json",
+        br#"{
+            "texture_data": {
+                "pack_only": {"textures": "textures/blocks/pack_only"}
+            }
+        }"#,
+    );
+    pack.write(
+        "blocks.json",
+        br#"{
+            "minecraft:pack_block": {"textures": "pack_only"}
+        }"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args(["--game-dir"])
+        .arg(&game.root)
+        .args(["--pack-dir"])
+        .arg(&pack.root)
+        .args(["--frames", "2"])
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bol-client --game-dir --pack-dir failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    for expected in [
+        "bol-client: pack layer 1: dir",
+        "bol-client: game atlas layered from 1 user layer(s) (highest priority \"dir:",
+        "2 layer(s), 2 terrain alias(es), 2 block mapping(s), 1 atlas tile(s) 1024x16 (2 fallback(s))",
+        "bol-client: game assets: 2 layer(s), 2 terrain alias(es), 2 block mapping(s), 1 atlas tile(s) 1024x16 (2 fallback(s)) from ",
+        "rendered 2 frame(s)",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing expected layered dynamic atlas log {expected:?} in stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !stdout.contains("pack atlas from "),
+        "dynamic game atlas must consume CLI packs instead of uploading the legacy pack atlas:\n{stdout}"
+    );
+    assert_no_client_stderr(stderr.as_ref(), "layered CLI pack run");
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
