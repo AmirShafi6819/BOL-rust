@@ -80,8 +80,11 @@ const SKY_FOG_START: f32 = 48.0;
 const SKY_FOG_END: f32 = 160.0;
 /// Maximum candidate subchunks meshed per frame during scene rebuilding.
 const SCENE_MESH_STEP_CANDIDATES: usize = 8;
-/// Player eye height above the feet, in blocks.
-const PLAYER_EYE_HEIGHT: f32 = 1.62;
+/// Offset between the feet position used by local physics and the eye-level
+/// position Bedrock puts on the wire for players (`StartGame`, `MovePlayer`,
+/// `CorrectPlayerMovePrediction`, `PlayerAuthInput`). It does not change with
+/// the pose.
+const NETWORK_POSITION_OFFSET: f32 = 1.62;
 /// Bedrock server simulation tick rate (`20` TPS).
 const SIMULATION_TICKS_PER_SECOND: f32 = 20.0;
 /// Maximum player simulation ticks advanced in one rendered frame.
@@ -725,7 +728,7 @@ impl ClientApp {
             GameSessionEvent::CorrectPlayerMovePrediction(prediction) => {
                 if let Some(player) = self.player.as_mut() {
                     let applied = player.apply_server_correction(
-                        prediction.position,
+                        feet_from_network(prediction.position),
                         prediction.delta,
                         prediction.on_ground,
                     );
@@ -943,10 +946,10 @@ impl ClientApp {
         self.server_scene_dirty = false;
         self.server_scene_center = None;
         self.server_scene_job = None;
-        self.pending_spawn_view =
-            Some((start_game.player_position, start_game.yaw, start_game.pitch));
+        let feet = feet_from_network(start_game.player_position);
+        self.pending_spawn_view = Some((feet, start_game.yaw, start_game.pitch));
         let mut controller = PlayerController::new(PlayerState::default());
-        controller.reset_to_spawn(start_game.player_position, start_game.yaw, start_game.pitch);
+        controller.reset_to_spawn(feet, start_game.yaw, start_game.pitch);
         self.player = Some(controller);
         self.player_runtime_id = start_game.entity_runtime_id;
         println!(
@@ -1413,7 +1416,11 @@ impl ClientApp {
         let visuals = self.block_visuals.as_ref()?;
         let camera = self.renderer.as_ref().map(|renderer| *renderer.camera())?;
         let state = player.state();
-        let origin = [state.pos.x, state.pos.y + PLAYER_EYE_HEIGHT, state.pos.z];
+        let origin = [
+            state.pos.x,
+            state.pos.y + state.pose.eye_height(),
+            state.pos.z,
+        ];
         let (yaw_deg, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
         ServerWorldView::new(&self.received_chunks, visuals).raycast_block(
             origin,
@@ -1463,7 +1470,7 @@ impl ClientApp {
                 block_face: face,
                 hotbar_slot: i32::from(hotbar_slot),
                 item_in_hand: ItemStackWrapper::new(0, item),
-                player_position: [state.pos.x, state.pos.y, state.pos.z],
+                player_position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
                 clicked_position: [0.5, 0.5, 0.5],
                 block_runtime_id: runtime_id,
                 client_prediction: predicted_result::SUCCESS,
@@ -1606,7 +1613,7 @@ impl ClientApp {
             let frame = AuthInputFrame {
                 yaw_deg,
                 pitch_deg,
-                position: [state.pos.x, state.pos.y, state.pos.z],
+                position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
                 delta: [
                     state.pos.x - previous.x,
                     state.pos.y - previous.y,
@@ -1659,7 +1666,11 @@ impl ClientApp {
         if let Some(player) = self.player.as_ref() {
             let (_, pitch_deg) = bedrock_look_from_camera(camera.yaw, camera.pitch);
             let state = player.state();
-            camera.position = Vec3::new(state.pos.x, state.pos.y + PLAYER_EYE_HEIGHT, state.pos.z);
+            camera.position = Vec3::new(
+                state.pos.x,
+                state.pos.y + state.pose.eye_height(),
+                state.pos.z,
+            );
             if let Some(player) = self.player.as_mut() {
                 player.set_pitch_deg(pitch_deg);
             }
@@ -2154,6 +2165,24 @@ impl ApplicationHandler for ClientApp {
     }
 }
 
+/// Converts a player position from the wire (eye level) to feet level.
+fn feet_from_network(position: [f32; 3]) -> [f32; 3] {
+    [
+        position[0],
+        position[1] - NETWORK_POSITION_OFFSET,
+        position[2],
+    ]
+}
+
+/// Converts a feet-level position to the eye-level position sent on the wire.
+fn network_from_feet(position: [f32; 3]) -> [f32; 3] {
+    [
+        position[0],
+        position[1] + NETWORK_POSITION_OFFSET,
+        position[2],
+    ]
+}
+
 /// One client simulation tick's data for an outgoing `PlayerAuthInput`.
 struct AuthInputFrame {
     yaw_deg: f32,
@@ -2290,7 +2319,11 @@ fn camera_pose_from_spawn(
     pitch_degrees: f32,
 ) -> (Vec3, f32, f32) {
     (
-        Vec3::new(position[0], position[1] + 1.62, position[2]),
+        Vec3::new(
+            position[0],
+            position[1] + NETWORK_POSITION_OFFSET,
+            position[2],
+        ),
         yaw_degrees.to_radians() + std::f32::consts::PI,
         -pitch_degrees.to_radians(),
     )
@@ -2739,5 +2772,12 @@ mod tests {
         assert!(err.contains("--game-dir requires a non-empty path"));
         let err = AppConfig::parse_args(["--game-dir"]).unwrap_err();
         assert!(err.contains("--game-dir requires a directory"));
+    }
+
+    #[test]
+    fn network_positions_are_eye_level() {
+        let feet = feet_from_network([4.0, 65.62, -2.0]);
+        assert!((feet[1] - 64.0).abs() < 1e-4);
+        assert!((network_from_feet(feet)[1] - 65.62).abs() < 1e-4);
     }
 }
