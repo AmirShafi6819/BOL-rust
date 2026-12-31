@@ -124,17 +124,34 @@ pub struct Frame {
 impl Frame {
     /// Encodes the frame into `w`.
     pub fn encode(&self, w: &mut ByteWriter) -> Result<()> {
+        let bit_len = self.checked_bit_len()?;
+        self.write_body(w, bit_len);
+        Ok(())
+    }
+    fn checked_bit_len(&self) -> Result<u16> {
+        if self.reliability.is_ordered()
+            && let Some(ch) = self.order_channel
+            && ch >= MAX_ORDER_CHANNELS
+        {
+            return Err(RakNetError::InvalidOrderChannel(ch));
+        }
+        if let Some(split) = self.split
+            && (split.count == 0 || split.index >= split.count)
+        {
+            return Err(RakNetError::InvalidSplit("split_index >= split_count"));
+        }
+        self.body
+            .len()
+            .checked_mul(8)
+            .and_then(|b| u16::try_from(b).ok())
+            .ok_or(RakNetError::InvalidFrameLength(self.body.len()))
+    }
+    fn write_body(&self, w: &mut ByteWriter, bit_len: u16) {
         let mut flags = (self.reliability as u8) << 5;
         if self.split.is_some() {
             flags |= 0x10;
         }
         w.write_u8(flags);
-        let bit_len = self
-            .body
-            .len()
-            .checked_mul(8)
-            .and_then(|b| u16::try_from(b).ok())
-            .ok_or(RakNetError::InvalidFrameLength(self.body.len()))?;
         w.write_u16_be(bit_len);
         if self.reliability.is_reliable() {
             w.write_u24_le(self.reliable_index.unwrap_or(0));
@@ -144,22 +161,15 @@ impl Frame {
         }
         if self.reliability.is_ordered() {
             let ch = self.order_channel.unwrap_or(0);
-            if ch >= MAX_ORDER_CHANNELS {
-                return Err(RakNetError::InvalidOrderChannel(ch));
-            }
             w.write_u24_le(self.order_index.unwrap_or(0));
             w.write_u8(ch);
         }
         if let Some(split) = self.split {
-            if split.count == 0 || split.index >= split.count {
-                return Err(RakNetError::InvalidSplit("split_index >= split_count"));
-            }
             w.write_u32_be(split.count);
             w.write_u16_be(split.id);
             w.write_u32_be(split.index);
         }
         w.write_bytes(&self.body);
-        Ok(())
     }
 
     /// Decodes a single frame from `r`.
@@ -259,6 +269,19 @@ impl FrameSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_split_leaves_writer_untouched() {
+        let mut f = Frame::decode(&mut ByteReader::new(&[0, 0, 8, 1])).unwrap();
+        f.split = Some(SplitInfo {
+            count: 1,
+            id: 0,
+            index: 1,
+        });
+        let mut w = ByteWriter::new();
+        assert!(f.encode(&mut w).is_err());
+        assert!(w.is_empty());
+    }
 
     #[test]
     fn u24_wrap_around_distance() {
