@@ -160,9 +160,10 @@ impl PackArchive {
             let is_directory = name.ends_with('/');
             let normalized = if is_directory {
                 let trimmed = name.trim_end_matches('/');
-                if !trimmed.is_empty() {
-                    normalize_relative_asset_path(trimmed)?;
+                if trimmed.is_empty() {
+                    return Err(archive_err("absolute archive directory"));
                 }
+                normalize_relative_asset_path(trimmed)?;
                 None
             } else {
                 Some(normalize_relative_asset_path(name)?)
@@ -483,6 +484,18 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out
+    }
+
+    #[test]
+    fn directory_entries_must_be_relative() {
+        for name in ["/", "///"] {
+            assert!(PackArchive::parse(&build_zip(&[(name, b"", false)])).is_err());
+        }
+        assert!(
+            PackArchive::parse(&build_zip(&[("textures/", b"", false)]))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
