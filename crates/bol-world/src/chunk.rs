@@ -19,7 +19,9 @@
 
 use bol_codec::{ByteReader, ByteWriter};
 use bol_core::{ChunkPos, DimensionId};
-use bol_nbt::{DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_named_root};
+use bol_nbt::{
+    DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_disk_compound,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -60,14 +62,48 @@ impl fmt::Display for ChunkRecordError {
 
 impl std::error::Error for ChunkRecordError {}
 
+/// One mutation in an atomic [`ChunkRecordStore::apply_chunk_writes`] batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkRecordWrite {
+    /// Write `value` at `key`, replacing any previous value.
+    Put {
+        /// Record key.
+        key: Vec<u8>,
+        /// Record value.
+        value: Vec<u8>,
+    },
+    /// Remove `key`, if present.
+    Delete {
+        /// Record key.
+        key: Vec<u8>,
+    },
+}
+
 /// Raw key/value access implemented by `WorldStore` under `leveldb-storage`.
 pub trait ChunkRecordStore {
     /// Reads the value at `key`, or `None` if absent.
     fn get_record(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ChunkRecordError>;
-    /// Writes `value` at `key`, replacing any previous value.
-    fn put_record(&mut self, key: &[u8], value: &[u8]) -> Result<(), ChunkRecordError>;
-    /// Deletes `key`, if present.
-    fn delete_record(&mut self, key: &[u8]) -> Result<(), ChunkRecordError>;
+
+    /// Atomically applies every mutation in `writes` in order.
+    ///
+    /// Either all mutations become visible or, on error, none of them do.
+    /// Implementations backed by a database must use a native atomic batch
+    /// (for `WorldStore`, a LevelDB `WriteBatch`) rather than sequential puts
+    /// and deletes.
+    fn apply_chunk_writes(&mut self, writes: &[ChunkRecordWrite]) -> Result<(), ChunkRecordError>;
+
+    /// Writes `value` at `key` as a single-record atomic batch.
+    fn put_record(&mut self, key: &[u8], value: &[u8]) -> Result<(), ChunkRecordError> {
+        self.apply_chunk_writes(&[ChunkRecordWrite::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        }])
+    }
+
+    /// Deletes `key` as a single-record atomic batch.
+    fn delete_record(&mut self, key: &[u8]) -> Result<(), ChunkRecordError> {
+        self.apply_chunk_writes(&[ChunkRecordWrite::Delete { key: key.to_vec() }])
+    }
 }
 
 /// Chunk terrain generation finalization state (`0x36`, one byte).
@@ -379,29 +415,6 @@ fn get_record(
     store.get_record(&key).map_err(ChunkError::Record)
 }
 
-fn put_record(
-    store: &mut impl ChunkRecordStore,
-    pos: ChunkPos,
-    dimension: DimensionId,
-    tag: ChunkKeyTag,
-    subchunk_y: Option<i8>,
-    value: &[u8],
-) -> Result<(), ChunkError> {
-    let key = column_key(pos, dimension, tag, subchunk_y);
-    store.put_record(&key, value).map_err(ChunkError::Record)
-}
-
-fn delete_record(
-    store: &mut impl ChunkRecordStore,
-    pos: ChunkPos,
-    dimension: DimensionId,
-    tag: ChunkKeyTag,
-    subchunk_y: Option<i8>,
-) -> Result<(), ChunkError> {
-    let key = column_key(pos, dimension, tag, subchunk_y);
-    store.delete_record(&key).map_err(ChunkError::Record)
-}
-
 fn decode_block_entities(bytes: &[u8]) -> Result<Vec<BTreeMap<String, Tag>>, ChunkError> {
     if bytes.len() > MAX_BLOCK_ENTITIES_BYTES {
         return Err(ChunkError::BlockEntitiesTooLarge {
@@ -424,18 +437,14 @@ fn decode_block_entities(bytes: &[u8]) -> Result<Vec<BTreeMap<String, Tag>>, Chu
 fn encode_block_entities(entities: &[BTreeMap<String, Tag>]) -> Result<Vec<u8>, ChunkError> {
     let mut writer = ByteWriter::new();
     for entity in entities {
-        write_named_root(
-            &mut writer,
-            "",
-            &Tag::Compound(entity.clone()),
-            NbtEncoding::LittleEndian,
-        );
-        if writer.len() > MAX_BLOCK_ENTITIES_BYTES {
-            return Err(ChunkError::BlockEntitiesTooLarge {
-                len: writer.len(),
-                limit: MAX_BLOCK_ENTITIES_BYTES,
-            });
-        }
+        write_disk_compound(&mut writer, entity, MAX_BLOCK_ENTITIES_BYTES).map_err(
+            |err| match err {
+                NbtError::OutputTooLarge { len, limit } => {
+                    ChunkError::BlockEntitiesTooLarge { len, limit }
+                }
+                other => ChunkError::Nbt(other),
+            },
+        )?;
     }
     Ok(writer.into_bytes())
 }
@@ -513,14 +522,13 @@ pub fn load_chunk(
     Ok(Some(column))
 }
 
-/// Writes a complete chunk column to `store`.
+/// Writes a complete chunk column to `store` in one atomic batch.
 ///
 /// Every record is encoded and validated before the first write; absent
 /// subchunks/Data3D/block entities delete any stale records, and legacy
-/// `0x76`/`0x2D` keys are removed. The `0x2C` version record is written last
-/// so a mid-apply failure cannot expose a versionless/partial column as fully
-/// present on a fresh chunk. Composite updates are non-transactional at the
-/// LevelDB level (no multi-key atomic batch here).
+/// `0x76`/`0x2D` keys are removed. The `0x2C` version record is ordered last
+/// inside the batch. [`ChunkRecordStore::apply_chunk_writes`] must apply the
+/// whole batch atomically, so a failed write leaves the previous column intact.
 pub fn store_chunk(
     store: &mut impl ChunkRecordStore,
     column: &ChunkColumn,
@@ -540,94 +548,55 @@ pub fn store_chunk(
     }
     let block_entity_bytes = encode_block_entities(&column.block_entities)?;
 
-    match &data3d_bytes {
-        Some(bytes) => put_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::Data3D,
-            None,
-            bytes,
-        )?,
-        None => delete_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::Data3D,
-            None,
-        )?,
-    }
-
-    for section_y in MIN_SUBCHUNK_Y..=MAX_SUBCHUNK_Y {
-        match subchunk_bytes.get(&section_y) {
-            Some(bytes) => put_record(
-                store,
-                column.pos,
-                column.dimension,
-                ChunkKeyTag::SubChunkPrefix,
-                Some(section_y),
-                bytes,
-            )?,
-            None => delete_record(
-                store,
-                column.pos,
-                column.dimension,
-                ChunkKeyTag::SubChunkPrefix,
-                Some(section_y),
-            )?,
+    fn put_or_delete(key: Vec<u8>, value: Option<Vec<u8>>) -> ChunkRecordWrite {
+        match value {
+            Some(value) => ChunkRecordWrite::Put { key, value },
+            None => ChunkRecordWrite::Delete { key },
         }
     }
 
-    if block_entity_bytes.is_empty() {
-        delete_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::BlockEntity,
-            None,
-        )?;
-    } else {
-        put_record(
-            store,
-            column.pos,
-            column.dimension,
-            ChunkKeyTag::BlockEntity,
-            None,
-            &block_entity_bytes,
-        )?;
+    let mut writes = Vec::with_capacity(30);
+    writes.push(put_or_delete(
+        column_key(column.pos, column.dimension, ChunkKeyTag::Data3D, None),
+        data3d_bytes,
+    ));
+    for section_y in MIN_SUBCHUNK_Y..=MAX_SUBCHUNK_Y {
+        writes.push(put_or_delete(
+            column_key(
+                column.pos,
+                column.dimension,
+                ChunkKeyTag::SubChunkPrefix,
+                Some(section_y),
+            ),
+            subchunk_bytes.remove(&section_y),
+        ));
     }
+    writes.push(put_or_delete(
+        column_key(column.pos, column.dimension, ChunkKeyTag::BlockEntity, None),
+        (!block_entity_bytes.is_empty()).then_some(block_entity_bytes),
+    ));
+    writes.push(ChunkRecordWrite::Put {
+        key: column_key(
+            column.pos,
+            column.dimension,
+            ChunkKeyTag::FinalizedState,
+            None,
+        ),
+        value: vec![column.finalization.as_byte()],
+    });
+    for tag in [ChunkKeyTag::VersionLegacy, ChunkKeyTag::Data2D] {
+        writes.push(ChunkRecordWrite::Delete {
+            key: column_key(column.pos, column.dimension, tag, None),
+        });
+    }
+    writes.push(ChunkRecordWrite::Put {
+        key: column_key(column.pos, column.dimension, ChunkKeyTag::Version, None),
+        value: vec![column.version],
+    });
 
-    put_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::FinalizedState,
-        None,
-        &[column.finalization.as_byte()],
-    )?;
-    delete_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::VersionLegacy,
-        None,
-    )?;
-    delete_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::Data2D,
-        None,
-    )?;
-    put_record(
-        store,
-        column.pos,
-        column.dimension,
-        ChunkKeyTag::Version,
-        None,
-        &[column.version],
-    )?;
-    Ok(())
+    store
+        .apply_chunk_writes(&writes)
+        .map_err(ChunkError::Record)
 }
 
 /// Deletes all chunk-column records for `pos`/`dimension`.
@@ -646,6 +615,7 @@ pub fn delete_chunk(
         || get_record(store, pos, dimension, ChunkKeyTag::VersionLegacy, None)?.is_some()
         || get_record(store, pos, dimension, ChunkKeyTag::Data2D, None)?.is_some();
 
+    let mut writes = Vec::with_capacity(35);
     for tag in [
         ChunkKeyTag::Data3D,
         ChunkKeyTag::Version,
@@ -659,17 +629,18 @@ pub fn delete_chunk(
         ChunkKeyTag::ActorDigestVersion,
         ChunkKeyTag::VersionLegacy,
     ] {
-        delete_record(store, pos, dimension, tag, None)?;
+        writes.push(ChunkRecordWrite::Delete {
+            key: column_key(pos, dimension, tag, None),
+        });
     }
     for section_y in MIN_SUBCHUNK_Y..=MAX_SUBCHUNK_Y {
-        delete_record(
-            store,
-            pos,
-            dimension,
-            ChunkKeyTag::SubChunkPrefix,
-            Some(section_y),
-        )?;
+        writes.push(ChunkRecordWrite::Delete {
+            key: column_key(pos, dimension, ChunkKeyTag::SubChunkPrefix, Some(section_y)),
+        });
     }
+    store
+        .apply_chunk_writes(&writes)
+        .map_err(ChunkError::Record)?;
     Ok(existed)
 }
 
@@ -687,13 +658,44 @@ mod tests {
         fn get_record(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ChunkRecordError> {
             Ok(self.0.get(key).cloned())
         }
-        fn put_record(&mut self, key: &[u8], value: &[u8]) -> Result<(), ChunkRecordError> {
-            self.0.insert(key.to_vec(), value.to_vec());
+        fn apply_chunk_writes(
+            &mut self,
+            writes: &[ChunkRecordWrite],
+        ) -> Result<(), ChunkRecordError> {
+            for write in writes {
+                match write {
+                    ChunkRecordWrite::Put { key, value } => {
+                        self.0.insert(key.clone(), value.clone());
+                    }
+                    ChunkRecordWrite::Delete { key } => {
+                        self.0.remove(key);
+                    }
+                }
+            }
             Ok(())
         }
-        fn delete_record(&mut self, key: &[u8]) -> Result<(), ChunkRecordError> {
-            self.0.remove(key);
-            Ok(())
+    }
+
+    #[derive(Default)]
+    struct FaultyRecords {
+        inner: MemRecords,
+        fail_batch: bool,
+        batch_calls: usize,
+    }
+
+    impl ChunkRecordStore for FaultyRecords {
+        fn get_record(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ChunkRecordError> {
+            self.inner.get_record(key)
+        }
+        fn apply_chunk_writes(
+            &mut self,
+            writes: &[ChunkRecordWrite],
+        ) -> Result<(), ChunkRecordError> {
+            self.batch_calls += 1;
+            if self.fail_batch {
+                return Err(ChunkRecordError::new("injected atomic batch failure"));
+            }
+            self.inner.apply_chunk_writes(writes)
         }
     }
 
@@ -1065,7 +1067,8 @@ mod tests {
             )
             .unwrap();
         let mut bad_entity = ByteWriter::new();
-        write_named_root(&mut bad_entity, "", &Tag::Int(7), NbtEncoding::LittleEndian);
+        bol_nbt::write_named_root(&mut bad_entity, "", &Tag::Int(7), NbtEncoding::LittleEndian)
+            .unwrap();
         store
             .put_record(
                 &key_bytes(pos, dim, ChunkKeyTag::BlockEntity as u8, None),
@@ -1153,6 +1156,62 @@ mod tests {
             .unwrap();
         store_chunk(&mut store, &column).unwrap();
         assert_eq!(load_chunk(&mut store, pos, dim).unwrap().unwrap(), column);
+    }
+
+    #[test]
+    fn store_and_delete_chunk_use_one_atomic_batch() {
+        let mut original = sample_column();
+        original.block_entities.clear();
+        let mut store = FaultyRecords::default();
+        store_chunk(&mut store, &original).unwrap();
+        assert_eq!(store.batch_calls, 1);
+        let before = store.inner.0.clone();
+
+        let mut updated = original.clone();
+        updated.finalization = ChunkFinalization::NeedsInstaticking;
+        updated.data3d.as_mut().unwrap().heightmap[3] = 77;
+        updated
+            .set_subchunk(
+                3,
+                persistent_subchunk(9, 3, vec![persistent_block("minecraft:dirt")]),
+            )
+            .unwrap();
+        updated.block_entities.push(BTreeMap::from([(
+            "id".into(),
+            Tag::String("minecraft:furnace".into()),
+        )]));
+
+        // A failed batch writes nothing and preserves the previous column.
+        store.fail_batch = true;
+        assert!(matches!(
+            store_chunk(&mut store, &updated),
+            Err(ChunkError::Record(_))
+        ));
+        assert_eq!(store.batch_calls, 2);
+        assert_eq!(store.inner.0, before);
+        assert_eq!(
+            load_chunk(&mut store, original.pos, original.dimension).unwrap(),
+            Some(original.clone())
+        );
+
+        // A failed delete batch also leaves every record intact.
+        assert!(matches!(
+            delete_chunk(&mut store, original.pos, original.dimension),
+            Err(ChunkError::Record(_))
+        ));
+        assert_eq!(store.inner.0, before);
+
+        store.fail_batch = false;
+        store_chunk(&mut store, &updated).unwrap();
+        assert_eq!(store.batch_calls, 4);
+        assert_eq!(
+            load_chunk(&mut store, updated.pos, updated.dimension).unwrap(),
+            Some(updated.clone())
+        );
+
+        assert!(delete_chunk(&mut store, updated.pos, updated.dimension).unwrap());
+        assert_eq!(store.batch_calls, 5);
+        assert!(store.inner.0.is_empty());
     }
 
     #[test]

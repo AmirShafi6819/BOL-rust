@@ -10,6 +10,9 @@ use bol_core::fnv1a_32;
 use std::collections::BTreeMap;
 use std::fmt;
 
+mod validate;
+use validate::Budget;
+
 /// Default maximum nesting depth enforced when decoding untrusted NBT.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
 
@@ -32,12 +35,33 @@ pub enum NbtError {
     Codec(CodecError),
     /// Unknown NBT tag type byte.
     UnknownTag(u8),
+    /// Two tags in a single compound use the same field name. Field names
+    /// are omitted from errors because they can contain arbitrary user data.
+    DuplicateCompoundKey,
     /// Unexpected root tag (must be `Compound = 10`).
     ExpectedCompoundRoot(u8),
     /// Nested compounds/lists exceeded configured max depth.
     MaxDepthExceeded(usize),
     /// A declared list or array length was negative or exceeded limits.
     InvalidLength(i64),
+    /// A list contains more than one wire type.
+    MixedList {
+        /// Zero-based position of the first mismatched element.
+        index: usize,
+        /// Wire type of the first element.
+        expected: u8,
+        /// Wire type of the mismatched element.
+        actual: u8,
+    },
+    /// The number of tags in a root exceeded the node budget.
+    TooManyNodes(usize),
+    /// Appending this root would exceed the caller's output budget.
+    OutputTooLarge {
+        /// Total byte count including existing writer contents.
+        len: usize,
+        /// Maximum allowed byte count.
+        limit: usize,
+    },
     /// `level.dat` header length did not match actual remaining bytes.
     LevelDatLengthMismatch {
         /// Length declared in header bytes `4..8`.
@@ -58,9 +82,22 @@ impl fmt::Display for NbtError {
         match self {
             Self::Codec(e) => write!(f, "codec error: {e}"),
             Self::UnknownTag(t) => write!(f, "unknown NBT tag id {t}"),
+            Self::DuplicateCompoundKey => f.write_str("duplicate NBT compound field name"),
             Self::ExpectedCompoundRoot(t) => write!(f, "expected root Compound (10), got {t}"),
             Self::MaxDepthExceeded(d) => write!(f, "NBT nesting exceeded limit {d}"),
             Self::InvalidLength(l) => write!(f, "invalid NBT length {l}"),
+            Self::MixedList {
+                index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "NBT list item {index} has type {actual}, expected {expected}"
+            ),
+            Self::TooManyNodes(limit) => write!(f, "NBT node count exceeds {limit}"),
+            Self::OutputTooLarge { len, limit } => {
+                write!(f, "NBT output of {len} bytes exceeds {limit}")
+            }
             Self::LevelDatLengthMismatch { declared, actual } => {
                 write!(
                     f,
@@ -175,20 +212,14 @@ pub fn decode_level_dat(bytes: &[u8]) -> Result<LevelDat> {
 }
 
 /// Encodes a [`LevelDat`] with an exact `nbt_payload_len` 8-byte header.
-#[must_use]
-pub fn encode_level_dat(dat: &LevelDat) -> Vec<u8> {
+pub fn encode_level_dat(dat: &LevelDat) -> Result<Vec<u8>> {
     let mut payload = ByteWriter::new();
-    write_named_root(
-        &mut payload,
-        "",
-        &Tag::Compound(dat.root.clone()),
-        NbtEncoding::LittleEndian,
-    );
+    write_disk_compound(&mut payload, &dat.root, i32::MAX as usize)?;
     let mut out = ByteWriter::with_capacity(8 + payload.len());
     out.write_i32_le(dat.storage_version);
     out.write_i32_le(payload.len() as i32);
     out.write_bytes(payload.as_bytes());
-    out.into_bytes()
+    Ok(out.into_bytes())
 }
 
 /// Computes the Bedrock canonical block-state FNV-1a 32-bit hash.
@@ -198,11 +229,17 @@ pub fn encode_level_dat(dat: &LevelDat) -> Vec<u8> {
 /// - Otherwise hashes uncompressed Disk Little-Endian NBT containing **only**
 ///   `"name"` (string) and `"states"` (recursively sorted compound), with no
 ///   `"version"` tag.
-#[must_use]
-pub fn canonical_block_state_hash(name: &str, states: &BTreeMap<String, Tag>) -> i32 {
+pub fn canonical_block_state_hash(name: &str, states: &BTreeMap<String, Tag>) -> Result<i32> {
     if name == "minecraft:unknown" {
-        return -2;
+        return Ok(-2);
     }
+    let mut budget = Budget::default();
+    budget.string(name.len())?;
+    // Count the enclosing root and name in addition to the states compound.
+    budget.node()?;
+    budget.node()?;
+    budget.compound(states, DEFAULT_MAX_DEPTH - 1)?;
+    budget.check_arrays()?;
     let mut w = ByteWriter::new();
     // Root unnamed compound: name before states.
     w.write_u8(10);
@@ -214,18 +251,47 @@ pub fn canonical_block_state_hash(name: &str, states: &BTreeMap<String, Tag>) ->
     w.write_string_u16_le("states");
     write_compound_body(&mut w, states, NbtEncoding::LittleEndian);
     w.write_u8(0); // TAG_End root
-    fnv1a_32(w.as_bytes()) as i32
+    Ok(fnv1a_32(w.as_bytes()) as i32)
 }
 
-/// Encodes a named root NBT tag in the requested encoding.
-pub fn write_named_root(w: &mut ByteWriter, name: &str, tag: &Tag, enc: NbtEncoding) {
+/// Encodes a named root using the same limits as the default reader.
+/// Validation errors leave the writer unchanged.
+pub fn write_named_root(w: &mut ByteWriter, name: &str, tag: &Tag, enc: NbtEncoding) -> Result<()> {
+    let mut budget = Budget::default();
+    budget.string(name.len())?;
+    budget.tag(tag, DEFAULT_MAX_DEPTH)?;
+    budget.check_arrays()?;
     w.write_u8(tag.id());
     write_string(w, name, enc);
     write_tag_payload(w, tag, enc);
+    Ok(())
+}
+
+/// Appends a borrowed unnamed Disk LE compound. The size limit covers the
+/// entire output including any earlier roots. No bytes are appended on error.
+pub fn write_disk_compound(
+    w: &mut ByteWriter,
+    map: &BTreeMap<String, Tag>,
+    limit: usize,
+) -> Result<()> {
+    let mut budget = Budget::default();
+    budget.compound(map, DEFAULT_MAX_DEPTH)?;
+    let len = w.len().saturating_add(3).saturating_add(budget.disk_bytes);
+    if len > limit {
+        return Err(NbtError::OutputTooLarge { len, limit });
+    }
+    budget.check_arrays()?;
+    w.write_u8(10);
+    w.write_u16_le(0);
+    write_compound_body(w, map, NbtEncoding::LittleEndian);
+    debug_assert_eq!(w.len(), len);
+    Ok(())
 }
 
 /// Decodes a named root NBT tag from `r`, enforcing `max_depth`, array limits,
-/// and the global [`DEFAULT_MAX_NODES`] budget.
+/// and the global [`DEFAULT_MAX_NODES`] budget. Duplicate names within a
+/// compound are rejected before reading the second value. Separate compounds
+/// may use the same field names.
 pub fn read_named_root(
     r: &mut ByteReader<'_>,
     enc: NbtEncoding,
@@ -383,7 +449,7 @@ fn read_tag_payload(
     nodes_left: &mut usize,
 ) -> Result<Tag> {
     if *nodes_left == 0 {
-        return Err(NbtError::InvalidLength(DEFAULT_MAX_NODES as i64));
+        return Err(NbtError::TooManyNodes(DEFAULT_MAX_NODES));
     }
     *nodes_left -= 1;
     match tag_id {
@@ -410,6 +476,15 @@ fn read_tag_payload(
             }
             let elem_id = r.read_u8()?;
             let len = read_len(r, enc)?;
+            // TAG_End is a valid element type only for an empty list.
+            if elem_id > 12 || (elem_id == 0 && len != 0) {
+                return Err(NbtError::UnknownTag(elem_id));
+            }
+            // Even scalar items cost one node each. Reject impossible counts
+            // before allocating a vector or reading the first payload.
+            if len > *nodes_left {
+                return Err(NbtError::TooManyNodes(DEFAULT_MAX_NODES));
+            }
             let mut items = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 items.push(read_tag_payload(
@@ -434,9 +509,12 @@ fn read_tag_payload(
                     break;
                 }
                 let key = read_string(r, enc)?;
+                let std::collections::btree_map::Entry::Vacant(field) = map.entry(key) else {
+                    return Err(NbtError::DuplicateCompoundKey);
+                };
                 let val =
                     read_tag_payload(r, child_id, enc, max_depth, depth_left - 1, nodes_left)?;
-                map.insert(key, val);
+                field.insert(val);
             }
             Ok(Tag::Compound(map))
         }
@@ -495,7 +573,7 @@ mod tests {
         let tag = sample_compound();
         for enc in [NbtEncoding::LittleEndian, NbtEncoding::NetworkLittleEndian] {
             let mut w = ByteWriter::new();
-            write_named_root(&mut w, "root", &tag, enc);
+            write_named_root(&mut w, "root", &tag, enc).unwrap();
             let mut r = ByteReader::new(w.as_bytes());
             let (name, decoded) = read_named_root(&mut r, enc, DEFAULT_MAX_DEPTH).unwrap();
             assert_eq!(name, "root");
@@ -513,7 +591,7 @@ mod tests {
             storage_version: 10,
             root,
         };
-        let mut bytes = encode_level_dat(&dat);
+        let mut bytes = encode_level_dat(&dat).unwrap();
         assert_eq!(decode_level_dat(&bytes).unwrap(), dat);
         bytes.push(0xFF);
         assert!(matches!(
@@ -525,7 +603,10 @@ mod tests {
     #[test]
     fn canonical_hash_handles_unknown_and_sorted_states() {
         let empty = BTreeMap::new();
-        assert_eq!(canonical_block_state_hash("minecraft:unknown", &empty), -2);
+        assert_eq!(
+            canonical_block_state_hash("minecraft:unknown", &empty),
+            Ok(-2)
+        );
         let mut s1 = BTreeMap::new();
         s1.insert("z_prop".into(), Tag::Byte(1));
         s1.insert("a_prop".into(), Tag::Int(2));
@@ -533,9 +614,123 @@ mod tests {
         s2.insert("a_prop".into(), Tag::Int(2));
         s2.insert("z_prop".into(), Tag::Byte(1));
         assert_eq!(
-            canonical_block_state_hash("minecraft:test", &s1),
-            canonical_block_state_hash("minecraft:test", &s2)
+            canonical_block_state_hash("minecraft:test", &s1).unwrap(),
+            canonical_block_state_hash("minecraft:test", &s2).unwrap()
         );
+    }
+
+    #[test]
+    fn disk_budget_matches_encoded_length_and_includes_prior_roots() {
+        let tag = sample_compound();
+        let Tag::Compound(ref map) = tag else {
+            panic!("expected compound")
+        };
+        let mut expected = ByteWriter::new();
+        write_named_root(&mut expected, "", &tag, NbtEncoding::LittleEndian).unwrap();
+        let mut w = ByteWriter::new();
+        write_disk_compound(&mut w, map, expected.len()).unwrap();
+        assert_eq!(w.as_bytes(), expected.as_bytes());
+        let len = 2 * expected.len();
+        assert_eq!(
+            write_disk_compound(&mut w, map, len - 1),
+            Err(NbtError::OutputTooLarge {
+                len,
+                limit: len - 1
+            })
+        );
+        assert_eq!(w.as_bytes(), expected.as_bytes());
+        write_disk_compound(&mut w, map, len).unwrap();
+        assert_eq!(w.len(), len);
+    }
+
+    #[test]
+    fn invalid_values_leave_existing_bytes_unchanged() {
+        let large = "é".repeat(32768);
+        let mixed = Tag::List(vec![Tag::Byte(1), Tag::Int(2)]);
+        let invalid = [
+            Tag::String(large.clone()),
+            Tag::RawString(vec![0xff; DEFAULT_MAX_STRING_LEN + 1]),
+            Tag::Compound(BTreeMap::from([(large.clone(), Tag::Byte(0))])),
+            Tag::ByteArray(vec![0; DEFAULT_MAX_ARRAY_LEN + 1]),
+        ];
+        for enc in [NbtEncoding::LittleEndian, NbtEncoding::NetworkLittleEndian] {
+            let mut w = ByteWriter::new();
+            w.write_u8(0xab);
+            assert_eq!(
+                write_named_root(&mut w, "", &mixed, enc),
+                Err(NbtError::MixedList {
+                    index: 1,
+                    expected: 1,
+                    actual: 3
+                })
+            );
+            assert!(write_named_root(&mut w, &large, &Tag::Int(1), enc).is_err());
+            for tag in &invalid {
+                assert!(write_named_root(&mut w, "", tag, enc).is_err());
+            }
+            assert_eq!(w.as_bytes(), &[0xab]);
+        }
+        let map = BTreeMap::from([("field".to_owned(), mixed)]);
+        assert!(matches!(
+            canonical_block_state_hash("test", &map),
+            Err(NbtError::MixedList { .. })
+        ));
+        assert!(canonical_block_state_hash(&large, &BTreeMap::new()).is_err());
+        assert!(matches!(
+            encode_level_dat(&LevelDat {
+                storage_version: 10,
+                root: map
+            }),
+            Err(NbtError::MixedList { .. })
+        ));
+    }
+
+    #[test]
+    fn valid_string_limits_and_shared_wire_type_roundtrip() {
+        let tag = Tag::List(vec![
+            Tag::String("s".repeat(DEFAULT_MAX_STRING_LEN)),
+            Tag::RawString(vec![0xff; DEFAULT_MAX_STRING_LEN]),
+        ]);
+        for enc in [NbtEncoding::LittleEndian, NbtEncoding::NetworkLittleEndian] {
+            let mut w = ByteWriter::new();
+            write_named_root(&mut w, "", &tag, enc).unwrap();
+            let mut r = ByteReader::new(w.as_bytes());
+            assert_eq!(
+                read_named_root(&mut r, enc, DEFAULT_MAX_DEPTH).unwrap().1,
+                tag
+            );
+            assert!(r.is_empty());
+        }
+    }
+
+    #[test]
+    fn writer_counts_the_root_and_limits_nested_containers() {
+        let enc = NbtEncoding::LittleEndian;
+        let mut tag = Tag::Byte(1);
+        for _ in 0..DEFAULT_MAX_DEPTH {
+            tag = Tag::List(vec![tag]);
+        }
+        let mut w = ByteWriter::new();
+        write_named_root(&mut w, "", &tag, enc).unwrap();
+        let mut reader = ByteReader::new(w.as_bytes());
+        assert_eq!(
+            read_named_root(&mut reader, enc, DEFAULT_MAX_DEPTH)
+                .unwrap()
+                .1,
+            tag
+        );
+        let before = w.len();
+        let nested = Tag::Compound(BTreeMap::from([("deep".into(), tag)]));
+        assert_eq!(
+            write_named_root(&mut w, "", &nested, enc),
+            Err(NbtError::MaxDepthExceeded(DEFAULT_MAX_DEPTH))
+        );
+        let many = Tag::List(vec![Tag::Byte(0); DEFAULT_MAX_NODES]);
+        assert_eq!(
+            write_named_root(&mut w, "", &many, enc),
+            Err(NbtError::TooManyNodes(DEFAULT_MAX_NODES))
+        );
+        assert_eq!(w.len(), before);
     }
 
     #[test]

@@ -442,13 +442,14 @@ fn decode_nbt_compound(
     }
 }
 
-fn encode_nbt_compound(w: &mut ByteWriter, map: &BTreeMap<String, Tag>) {
+fn encode_nbt_compound(w: &mut ByteWriter, map: &BTreeMap<String, Tag>) -> Result<()> {
     write_named_root(
         w,
         "",
         &Tag::Compound(map.clone()),
         NbtEncoding::NetworkLittleEndian,
-    );
+    )
+    .map_err(|_| ProtocolError::InvalidPacketPayload("invalid StartGame Network NBT compound"))
 }
 
 impl StartGame {
@@ -513,7 +514,7 @@ impl StartGame {
         )?;
         for entry in &self.block_palette {
             write_string(&mut w, &entry.name)?;
-            encode_nbt_compound(&mut w, &entry.states);
+            encode_nbt_compound(&mut w, &entry.states)?;
         }
 
         write_count(
@@ -531,7 +532,7 @@ impl StartGame {
         write_string(&mut w, &self.multiplayer_correlation_id)?;
         w.write_bool(self.enable_new_inventory_system);
         write_string(&mut w, &self.server_software_version)?;
-        encode_nbt_compound(&mut w, &self.player_actor_properties);
+        encode_nbt_compound(&mut w, &self.player_actor_properties)?;
         w.write_i64_le(self.block_palette_checksum);
         write_mc_uuid(&mut w, self.world_template_id);
         w.write_bool(self.enable_client_side_chunk_generation);

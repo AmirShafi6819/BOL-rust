@@ -6,11 +6,14 @@
 pub mod actor;
 pub mod batch;
 pub mod compression;
+pub mod containers;
 pub mod encryption;
 pub mod gameplay_ui;
 pub mod input;
+pub mod inventory;
 pub mod packets;
 pub mod post_login;
+pub mod recipes;
 pub mod start_game;
 pub mod world_events;
 
@@ -22,6 +25,13 @@ pub use batch::BatchCodec;
 pub use compression::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, compress_raw_deflate, decompress_raw_deflate,
 };
+pub use containers::{
+    CONTAINER_DATA_BREWING_BREW_TIME, CONTAINER_DATA_BREWING_FUEL_AMOUNT,
+    CONTAINER_DATA_BREWING_FUEL_TOTAL, CONTAINER_DATA_FURNACE_FUEL_AUX,
+    CONTAINER_DATA_FURNACE_MAX_FUEL_TIME, CONTAINER_DATA_FURNACE_REMAINING_FUEL_TIME,
+    CONTAINER_DATA_FURNACE_SMELT_PROGRESS, CONTAINER_DATA_FURNACE_STORED_XP, CONTAINER_SET_DATA_ID,
+    ContainerSetData,
+};
 pub use encryption::{BedrockCipher, CHECKSUM_LEN, derive_session_key};
 pub use gameplay_ui::{
     CONTAINER_CLOSE_ID, CONTAINER_OPEN_ID, ContainerClose, ContainerOpen, MODAL_FORM_REQUEST_ID,
@@ -32,6 +42,16 @@ pub use gameplay_ui::{
 pub use input::{
     INPUT_FLAGS_BIT_LEN, InputFlags65, PLAYER_AUTH_INPUT_ID, PlayerAuthInput, START_GAME_ID,
     StartGamePrefix, input_flag,
+};
+pub use inventory::{
+    ContainerUiId, FullContainerName, INVENTORY_CONTENT_ID, INVENTORY_SLOT_ID,
+    ITEM_STACK_REQUEST_ID, ITEM_STACK_RESPONSE_ERROR, ITEM_STACK_RESPONSE_ID,
+    ITEM_STACK_RESPONSE_OK, InventoryContent, InventorySlot, ItemDescriptor, ItemDescriptorType,
+    ItemStack, ItemStackRequest, ItemStackRequestAction, ItemStackRequestPacket,
+    ItemStackRequestSlotInfo, ItemStackResponse, ItemStackResponseContainerInfo,
+    ItemStackResponsePacket, ItemStackResponseSlotInfo, ItemStackWrapper, MAX_ACTIONS_PER_REQUEST,
+    MAX_DEPRECATED_RESULTS, MAX_FILTER_STRINGS, MAX_INVENTORY_STACKS, MAX_INVENTORY_STRING_BYTES,
+    MAX_ITEM_EXTRA_DATA_BYTES, MAX_ITEM_STACK_REQUESTS, RecipeIngredient,
 };
 pub use packets::{
     CLIENT_TO_SERVER_HANDSHAKE_ID, ClientToServerHandshake, DISCONNECT_ID, Disconnect, LOGIN_ID,
@@ -50,6 +70,17 @@ pub use post_login::{
     ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
     SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS, SetLocalPlayerAsInitialized,
     StackResourcePack, TexturePackInfo, resource_pack_type,
+};
+pub use recipes::{
+    CRAFTING_DATA_ID, CREATIVE_CONTENT_ID, CraftingData, CreativeContent, CreativeContentEntry,
+    FurnaceRecipe, MAX_CRAFTING_AUX_ENTRIES, MAX_CRAFTING_RECIPES, MAX_CREATIVE_ENTRIES,
+    MAX_MATERIAL_REDUCER_OUTPUTS, MAX_RECIPE_GRID_DIM, MAX_RECIPE_OUTPUTS,
+    MAX_UNLOCKING_INGREDIENTS, MaterialReducerRecipe, MaterialReducerRecipeOutput, MultiRecipe,
+    PotionContainerChangeRecipe, PotionTypeRecipe, RECIPE_ENTRY_FURNACE, RECIPE_ENTRY_FURNACE_DATA,
+    RECIPE_ENTRY_MULTI, RECIPE_ENTRY_SHAPED, RECIPE_ENTRY_SHAPED_CHEMISTRY, RECIPE_ENTRY_SHAPELESS,
+    RECIPE_ENTRY_SHAPELESS_CHEMISTRY, RECIPE_ENTRY_SMITHING_TRANSFORM, RECIPE_ENTRY_SMITHING_TRIM,
+    RECIPE_ENTRY_USER_DATA_SHAPELESS, RecipeUnlockingRequirement, RecipeWithTypeId, ShapedRecipe,
+    ShapelessRecipe, SmithingTransformRecipe, SmithingTrimRecipe, Uuid,
 };
 pub use start_game::{
     BlockPaletteEntry, EducationUriResource, Experiment, Experiments, GameRule, GameRuleValue,
@@ -102,6 +133,16 @@ pub enum ProtocolError {
     },
     /// Invalid `Login` `ConnectionRequest` inner payload.
     InvalidLoginPayload(&'static str),
+    /// Invalid inventory or item-stack payload.
+    InvalidInventoryPayload(&'static str),
+    /// Unknown `ItemStackRequestAction` type ID.
+    UnknownItemStackRequestAction(u8),
+    /// Invalid crafting recipe payload.
+    InvalidRecipePayload(&'static str),
+    /// Unknown crafting recipe entry type ID.
+    UnknownRecipeType(i32),
+    /// Invalid container packet payload.
+    InvalidContainerPayload(&'static str),
 }
 
 impl From<CodecError> for ProtocolError {
@@ -129,6 +170,13 @@ impl fmt::Display for ProtocolError {
                 write!(f, "expected packet id 0x{expected:X}, got 0x{actual:X}")
             }
             Self::InvalidLoginPayload(msg) => write!(f, "invalid Login payload: {msg}"),
+            Self::InvalidInventoryPayload(msg) => write!(f, "invalid inventory payload: {msg}"),
+            Self::UnknownItemStackRequestAction(id) => {
+                write!(f, "unknown ItemStackRequest action type {id}")
+            }
+            Self::InvalidRecipePayload(msg) => write!(f, "invalid recipe payload: {msg}"),
+            Self::UnknownRecipeType(id) => write!(f, "unknown recipe entry type {id}"),
+            Self::InvalidContainerPayload(msg) => write!(f, "invalid container payload: {msg}"),
         }
     }
 }

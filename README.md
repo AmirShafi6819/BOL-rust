@@ -17,9 +17,9 @@
 
 ## Current Workspace
 
-15 crates: `bol-core`, `bol-codec`, `bol-nbt`, `bol-raknet`, `bol-protocol`, `bol-auth`, `bol-session`, `bol-world`, `bol-physics`, `bol-assets`, `bol-mesh`, `bol-render`, `bol-text`, `bol-cli`, `bol-client`.
+16 crates: `bol-core`, `bol-codec`, `bol-nbt`, `bol-raknet`, `bol-protocol`, `bol-auth`, `bol-session`, `bol-world`, `bol-game`, `bol-physics`, `bol-assets`, `bol-mesh`, `bol-render`, `bol-text`, `bol-cli`, `bol-client`.
 
-Implemented and tested: RakNet v11 Sans-I/O transport + live UDP driver, protocol-766 framing/compression/encryption and login/pack/spawn flow subset, offline login + Microsoft/Xbox Live device-code authentication + P-384 JWT/ECDH helpers, LevelDB-backed world metadata/chunks/actors, CPU physics primitives, resource-pack stack/atlas/manifest parsing + bounded SHA-256 pack disk cache, mesher + `wgpu` GL/Vulkan renderer with real-window tests, demo client streaming scene.
+Implemented and tested: RakNet v11 Sans-I/O transport + live UDP driver, protocol-766 framing/compression/encryption and login/pack/spawn flow subset, protocol-766 inventory/recipe/creative/container codecs + authoritative player-inventory/crafting executor (`bol-game`), offline login + Microsoft/Xbox Live device-code authentication + P-384 JWT/ECDH helpers, LevelDB-backed world metadata/chunks/actors, CPU physics primitives, resource-pack stack/atlas/manifest parsing + bounded SHA-256 pack disk cache, mesher + `wgpu` GL/Vulkan renderer with real-window tests, demo client streaming scene.
 
 ## Non-Goals
 
