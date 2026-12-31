@@ -537,6 +537,15 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - Merged tree on `main@44f79bc` re-verified with `tools/verify.sh` all 11 stages PASS in 101s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-005.log`).
 - Docs sync `docs/m1-005-integrated`: task-registry `INTEGRATED`; HANDOVER/README/roadmap updated. Next: live Microsoft sign-in requires the user's legitimate account (`bol-client --online --server ...`); `M1-006` official BDS acceptance blocked pending user-supplied BDS/endpoint.
 
+## 2026-12-31 — M1-008 RakNet security cookie + negative client GUID (third-party live probe)
+
+- **Branch:** `feat/raknet-security-cookie` off `main@c24230a`.
+- **Problem:** connecting to modern third-party server `play.rlmc.ir:19132` (MOTD protocol `2259` / `1.26.70`) initially failed because its `OpenConnectionReply1` sets RakNet `use_security=1` and expects the per-connection cookie echoed in `OpenConnectionRequest2`; go-raknet-style servers also reject non-negative `ClientGUID` in OCR2 (and may rate-limit the IP after invalid probes).
+- **`bol-raknet`:** `OpenConnectionReply1.cookie: Option<u32>` (wire present only when `use_security`), `OpenConnectionRequest2.cookie: Option<u32>` (encoded as `cookie u32 BE` + reserved `0` byte = 5-byte security prefix), `OfflinePacket::decode_ocr2(bytes, server_has_security)`; `ClientSession` stores `security_cookie` from Reply1 and echoes it in Request2 instead of disconnecting on the security flag. Regression tests: secure Reply1/OCR2 roundtrip (32-byte Reply1, 39-byte IPv4 OCR2) and session echo test (`bol-raknet` 14 lib).
+- **`bol-session`:** `random_client_guid()` always returns a negative `i64`; test `generated_client_guid_is_always_negative` (`bol-session` 5 unit + 4 integration). `FakeServer` Reply1 updated with `cookie: None`.
+- **Live probe:** with security cookie + negative GUID the server accepts the handshake -> `NetworkSettings` -> encrypted login `LoginSuccess` -> `ResourcePacksInfo` (7 required encrypted packs). Server then sends all 7 `ResourcePackDataInfo` in one batch but never answers `ResourcePackChunkRequest`; reproduced with reference gophertunnel Go probe (protocol 2259), so not our client bug. Skipping packs triggers `Disconnect` reason 41 `Connection to auth1 failed: Packet processing error (Error ID: 69e9-35a7-e8a8)`. Recorded as `EV-055`/`EV-056` and `UNK-013`; server unreachable at end of session via `arman-vpn` (UDP ping timeout), so live re-check is pending.
+- **Docs:** `EV-055`/`EV-056`, `UNK-013`, task-registry `M1-008` (`READY_FOR_INTEGRATION`), parity SYS-01, README, roadmap, HANDOVER.
+- **Next:** full 11-stage `tools/verify.sh`, commit/push/PR/merge `M1-008`, docs sync; then continue third-party server diagnosis (pack stall/auth1) and official BDS `M1-006` when available.
 ## 2026-12-31 — Merged `test/low-memory-verification` (IMPL-034..IMPL-036, NBT/storage hardening)
 
 ## Wave 32: recipe/creative/container codecs + grid crafting (`IMPL-036`)

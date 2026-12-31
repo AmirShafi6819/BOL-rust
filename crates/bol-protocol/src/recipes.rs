@@ -159,6 +159,27 @@ fn write_string_limited(w: &mut ByteWriter, s: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_bytes_limited(r: &mut ByteReader<'_>, what: &'static str) -> Result<Vec<u8>> {
+    let len = r.read_var_u32()? as usize;
+    if len > MAX_INVENTORY_STRING_BYTES {
+        return Err(ProtocolError::InvalidRecipePayload(what));
+    }
+    Ok(r.read_slice(len)?.to_vec())
+}
+
+fn write_bytes_limited(w: &mut ByteWriter, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_INVENTORY_STRING_BYTES {
+        return Err(ProtocolError::InvalidRecipePayload(
+            "recipe identifier exceeds limit",
+        ));
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| ProtocolError::InvalidRecipePayload("identifier length overflow"))?;
+    w.write_var_u32(len);
+    w.write_bytes(bytes);
+    Ok(())
+}
+
 fn write_recipe_net_id(w: &mut ByteWriter, id: u32) {
     w.write_var_u32(id);
 }
@@ -266,8 +287,8 @@ fn read_outputs(r: &mut ByteReader<'_>) -> Result<Vec<ItemStack>> {
 pub struct ShapedRecipe {
     /// Wire recipe type ID (`1` or `7`).
     pub type_id: i32,
-    /// Recipe identifier string (often BE-packed net ID).
-    pub recipe_id: String,
+    /// Opaque recipe identifier bytes (BE-packed network ID or UTF-8 text).
+    pub recipe_id: Vec<u8>,
     /// Grid width (`1..=3`).
     pub width: i32,
     /// Grid height (`1..=3`).
@@ -320,7 +341,7 @@ impl ShapedRecipe {
 
     fn encode_payload(&self, w: &mut ByteWriter) -> Result<()> {
         self.validate()?;
-        write_string_limited(w, &self.recipe_id)?;
+        write_bytes_limited(w, &self.recipe_id)?;
         w.write_var_i32(self.width);
         w.write_var_i32(self.height);
         for row in &self.input {
@@ -343,7 +364,7 @@ impl ShapedRecipe {
             type_id,
             &[RECIPE_ENTRY_SHAPED, RECIPE_ENTRY_SHAPED_CHEMISTRY],
         )?;
-        let recipe_id = read_string_limited(r, "recipe id exceeds limit")?;
+        let recipe_id = read_bytes_limited(r, "recipe id exceeds limit")?;
         let width = r.read_var_i32()?;
         let height = r.read_var_i32()?;
         if !(1..=MAX_RECIPE_GRID_DIM).contains(&width)
@@ -392,8 +413,8 @@ impl ShapedRecipe {
 pub struct ShapelessRecipe {
     /// Wire recipe type ID (`0`, `5`, or `6`).
     pub type_id: i32,
-    /// Recipe identifier string.
-    pub recipe_id: String,
+    /// Opaque recipe identifier bytes (BE-packed network ID or UTF-8 text).
+    pub recipe_id: Vec<u8>,
     /// Ingredient list.
     pub input: Vec<RecipeIngredient>,
     /// Result stacks.
@@ -432,7 +453,7 @@ impl ShapelessRecipe {
 
     fn encode_payload(&self, w: &mut ByteWriter) -> Result<()> {
         self.validate()?;
-        write_string_limited(w, &self.recipe_id)?;
+        write_bytes_limited(w, &self.recipe_id)?;
         w.write_var_u32(self.input.len() as u32);
         for ingredient in &self.input {
             ingredient.encode(w)?;
@@ -455,7 +476,7 @@ impl ShapelessRecipe {
                 RECIPE_ENTRY_SHAPELESS_CHEMISTRY,
             ],
         )?;
-        let recipe_id = read_string_limited(r, "recipe id exceeds limit")?;
+        let recipe_id = read_bytes_limited(r, "recipe id exceeds limit")?;
         let count = read_count(
             r,
             MAX_UNLOCKING_INGREDIENTS,
@@ -584,8 +605,8 @@ impl MultiRecipe {
 /// Smithing transform recipe (`type_id` `8`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmithingTransformRecipe {
-    /// Recipe identifier string.
-    pub recipe_id: String,
+    /// Opaque recipe identifier bytes (BE-packed network ID or UTF-8 text).
+    pub recipe_id: Vec<u8>,
     /// Template ingredient.
     pub template: RecipeIngredient,
     /// Base input ingredient.
@@ -602,7 +623,7 @@ pub struct SmithingTransformRecipe {
 
 impl SmithingTransformRecipe {
     fn encode_payload(&self, w: &mut ByteWriter) -> Result<()> {
-        write_string_limited(w, &self.recipe_id)?;
+        write_bytes_limited(w, &self.recipe_id)?;
         self.template.encode(w)?;
         self.input.encode(w)?;
         self.addition.encode(w)?;
@@ -614,7 +635,7 @@ impl SmithingTransformRecipe {
 
     fn decode_payload(r: &mut ByteReader<'_>) -> Result<Self> {
         Ok(Self {
-            recipe_id: read_string_limited(r, "recipe id exceeds limit")?,
+            recipe_id: read_bytes_limited(r, "recipe id exceeds limit")?,
             template: RecipeIngredient::decode(r)?,
             input: RecipeIngredient::decode(r)?,
             addition: RecipeIngredient::decode(r)?,
@@ -628,8 +649,8 @@ impl SmithingTransformRecipe {
 /// Smithing trim recipe (`type_id` `9`, no output stack on the wire).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmithingTrimRecipe {
-    /// Recipe identifier string.
-    pub recipe_id: String,
+    /// Opaque recipe identifier bytes (BE-packed network ID or UTF-8 text).
+    pub recipe_id: Vec<u8>,
     /// Template ingredient.
     pub template: RecipeIngredient,
     /// Base input ingredient.
@@ -644,7 +665,7 @@ pub struct SmithingTrimRecipe {
 
 impl SmithingTrimRecipe {
     fn encode_payload(&self, w: &mut ByteWriter) -> Result<()> {
-        write_string_limited(w, &self.recipe_id)?;
+        write_bytes_limited(w, &self.recipe_id)?;
         self.template.encode(w)?;
         self.input.encode(w)?;
         self.addition.encode(w)?;
@@ -655,7 +676,7 @@ impl SmithingTrimRecipe {
 
     fn decode_payload(r: &mut ByteReader<'_>) -> Result<Self> {
         Ok(Self {
-            recipe_id: read_string_limited(r, "recipe id exceeds limit")?,
+            recipe_id: read_bytes_limited(r, "recipe id exceeds limit")?,
             template: RecipeIngredient::decode(r)?,
             input: RecipeIngredient::decode(r)?,
             addition: RecipeIngredient::decode(r)?,
@@ -1108,7 +1129,7 @@ mod tests {
     fn shaped_and_shapeless_recipe_roundtrip() {
         let shaped = RecipeWithTypeId::Shaped(ShapedRecipe {
             type_id: RECIPE_ENTRY_SHAPED,
-            recipe_id: "1700000001".to_owned(),
+            recipe_id: "1700000001".as_bytes().to_vec(),
             width: 2,
             height: 2,
             input: vec![
@@ -1137,7 +1158,7 @@ mod tests {
         });
         let shapeless = RecipeWithTypeId::Shapeless(ShapelessRecipe {
             type_id: RECIPE_ENTRY_SHAPELESS,
-            recipe_id: "1700000002".to_owned(),
+            recipe_id: "1700000002".as_bytes().to_vec(),
             input: vec![
                 ingredient(5, 0),
                 RecipeIngredient {
@@ -1165,12 +1186,53 @@ mod tests {
     }
 
     #[test]
+    fn binary_recipe_ids_roundtrip_without_utf8() {
+        let shaped = RecipeWithTypeId::Shaped(ShapedRecipe {
+            type_id: RECIPE_ENTRY_SHAPED,
+            recipe_id: vec![0x00, 0x00, 0x00, 0x80],
+            width: 1,
+            height: 1,
+            input: vec![vec![ingredient(5, 0)]],
+            output: vec![stack(9, 1, 0)],
+            uuid: Uuid::NIL,
+            block: "crafting_table".to_owned(),
+            priority: 50,
+            symmetric: true,
+            unlocking_requirement: unlocking(),
+            recipe_net_id: 128,
+        });
+        let shapeless = RecipeWithTypeId::Shapeless(ShapelessRecipe {
+            type_id: RECIPE_ENTRY_SHAPELESS,
+            recipe_id: vec![0xFF, 0xFE, 0x00, 0x81],
+            input: vec![ingredient(6, 0)],
+            output: vec![stack(10, 1, 0)],
+            uuid: Uuid::NIL,
+            block: "crafting_table".to_owned(),
+            priority: 50,
+            unlocking_requirement: unlocking(),
+            recipe_net_id: 129,
+        });
+        let packet = CraftingData {
+            recipes_with_type_ids: vec![shaped, shapeless],
+            clean_recipes: true,
+            ..CraftingData::default()
+        };
+        let bytes = packet.encode().unwrap();
+        let decoded = CraftingData::decode(&bytes).unwrap();
+        assert_eq!(decoded, packet);
+        let RecipeWithTypeId::Shaped(decoded_shaped) = &decoded.recipes_with_type_ids[0] else {
+            panic!("expected shaped recipe");
+        };
+        assert_eq!(decoded_shaped.recipe_id, vec![0x00, 0x00, 0x00, 0x80]);
+    }
+
+    #[test]
     fn all_recipe_families_and_aux_tables_roundtrip() {
         let packet = CraftingData {
             recipes_with_type_ids: vec![
                 RecipeWithTypeId::Shaped(ShapedRecipe {
                     type_id: RECIPE_ENTRY_SHAPED_CHEMISTRY,
-                    recipe_id: "chem_shaped".to_owned(),
+                    recipe_id: "chem_shaped".as_bytes().to_vec(),
                     width: 1,
                     height: 1,
                     input: vec![vec![ingredient(7, 3)]],
@@ -1184,7 +1246,7 @@ mod tests {
                 }),
                 RecipeWithTypeId::Shapeless(ShapelessRecipe {
                     type_id: RECIPE_ENTRY_SHAPELESS_CHEMISTRY,
-                    recipe_id: "chem_shapeless".to_owned(),
+                    recipe_id: "chem_shapeless".as_bytes().to_vec(),
                     input: vec![ingredient(7, 0)],
                     output: vec![stack(8, 1, 0)],
                     uuid: Uuid::NIL,
@@ -1215,7 +1277,7 @@ mod tests {
                     recipe_net_id: 12,
                 }),
                 RecipeWithTypeId::SmithingTransform(SmithingTransformRecipe {
-                    recipe_id: "smith_transform".to_owned(),
+                    recipe_id: "smith_transform".as_bytes().to_vec(),
                     template: ingredient(1, 0),
                     input: ingredient(2, 1),
                     addition: ingredient(3, 2),
@@ -1224,7 +1286,7 @@ mod tests {
                     recipe_net_id: 13,
                 }),
                 RecipeWithTypeId::SmithingTrim(SmithingTrimRecipe {
-                    recipe_id: "smith_trim".to_owned(),
+                    recipe_id: "smith_trim".as_bytes().to_vec(),
                     template: ingredient(1, 0),
                     input: ingredient(2, 1),
                     addition: ingredient(3, 2),
@@ -1275,7 +1337,7 @@ mod tests {
 
         let recipe = RecipeWithTypeId::Shaped(ShapedRecipe {
             type_id: RECIPE_ENTRY_SHAPED,
-            recipe_id: "r".to_owned(),
+            recipe_id: "r".as_bytes().to_vec(),
             width: 1,
             height: 1,
             input: vec![vec![RecipeIngredient {
@@ -1348,7 +1410,7 @@ mod tests {
     fn malformed_recipes_and_limits_are_rejected() {
         let bad_dim = RecipeWithTypeId::Shaped(ShapedRecipe {
             type_id: RECIPE_ENTRY_SHAPED,
-            recipe_id: "bad".to_owned(),
+            recipe_id: "bad".as_bytes().to_vec(),
             width: 0,
             height: 1,
             input: Vec::new(),
@@ -1364,7 +1426,7 @@ mod tests {
 
         let bad_type = RecipeWithTypeId::Shaped(ShapedRecipe {
             type_id: RECIPE_ENTRY_SHAPELESS,
-            recipe_id: "bad".to_owned(),
+            recipe_id: "bad".as_bytes().to_vec(),
             width: 1,
             height: 1,
             input: vec![vec![RecipeIngredient {

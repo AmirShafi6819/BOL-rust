@@ -193,6 +193,7 @@ impl FakeServer {
                 OfflinePacket::OpenConnectionReply1 {
                     server_guid: SERVER_GUID,
                     use_security: false,
+                    cookie: None,
                     mtu: 1400,
                 }
             }

@@ -1193,6 +1193,11 @@ impl RequestContext<'_> {
             .recipes
             .recipe(recipe_id)
             .ok_or(InventoryError::UnknownRecipe(recipe_id))?;
+        if !recipe.fits_player_grid() {
+            return Err(InventoryError::CraftingTransactionMismatch(
+                "recipe does not fit the player's 2x2 crafting grid",
+            ));
+        }
         let expected_outputs = recipe
             .outputs_for(u16::from(repetitions))
             .map_err(map_crafting_error)?;
@@ -2830,6 +2835,95 @@ mod tests {
             ContainerUiId::INVENTORY
         );
         assert_eq!(outcome.response.containers[1].slots.len(), 2);
+    }
+
+    #[test]
+    fn craft_recipe_rejects_recipes_larger_than_player_grid() {
+        let mut book = RecipeBook::new();
+        book.register(
+            10,
+            crate::crafting::CraftingRecipe::Shaped {
+                width: 3,
+                height: 3,
+                pattern: vec![
+                    vec![
+                        Some(Ingredient::Exact {
+                            item_id: 5,
+                            meta: 0
+                        });
+                        3
+                    ];
+                    3
+                ],
+                outputs: vec![stack(9, 1)],
+                block: "crafting_table".to_owned(),
+                priority: 50,
+                symmetric: true,
+            },
+        )
+        .unwrap();
+        book.register(
+            11,
+            crate::crafting::CraftingRecipe::Shapeless {
+                ingredients: vec![
+                    Ingredient::Exact {
+                        item_id: 5,
+                        meta: 0
+                    };
+                    5
+                ],
+                outputs: vec![stack(9, 1)],
+                block: "crafting_table".to_owned(),
+                priority: 50,
+            },
+        )
+        .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.set_recipes(book);
+        inventory
+            .set_stack(ContainerKind::CraftingInput, 0, Some(stack(5, 1)))
+            .unwrap();
+        assert_eq!(
+            inventory.execute_request(&request(
+                -1,
+                vec![ItemStackRequestAction::CraftRecipe {
+                    recipe_id: 10,
+                    repetitions: 1,
+                }],
+            )),
+            Err(InventoryError::CraftingTransactionMismatch(
+                "recipe does not fit the player's 2x2 crafting grid"
+            ))
+        );
+        assert_eq!(
+            inventory.execute_request(&request(
+                -3,
+                vec![ItemStackRequestAction::CraftRecipeAuto {
+                    recipe_id: 11,
+                    repetitions: 1,
+                    repetitions2: 0,
+                    ingredients: Vec::new(),
+                }],
+            )),
+            Err(InventoryError::CraftingTransactionMismatch(
+                "recipe does not fit the player's 2x2 crafting grid"
+            ))
+        );
+        assert_eq!(
+            inventory
+                .slot(ContainerKind::CraftingInput, 0)
+                .unwrap()
+                .stack()
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(
+            inventory
+                .slot(ContainerKind::Inventory, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

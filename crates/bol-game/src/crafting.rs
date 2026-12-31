@@ -127,9 +127,9 @@ impl Ingredient {
     }
 
     fn from_wire(ingredient: &WireRecipeIngredient) -> Result<Self, CraftingError> {
-        if ingredient.count < 0 {
+        if ingredient.count != 1 {
             return Err(CraftingError::InvalidIngredient(
-                "negative ingredient count",
+                "only unit recipe ingredient counts are supported",
             ));
         }
         let descriptor = ingredient
@@ -205,6 +205,19 @@ impl CraftingRecipe {
     pub fn outputs(&self) -> &[ItemStack] {
         match self {
             Self::Shaped { outputs, .. } | Self::Shapeless { outputs, .. } => outputs,
+        }
+    }
+
+    /// Returns whether this recipe fits the player's 2x2 crafting grid.
+    #[must_use]
+    pub fn fits_player_grid(&self) -> bool {
+        match self {
+            Self::Shaped { width, height, .. } => {
+                *width <= CRAFTING_GRID_DIM && *height <= CRAFTING_GRID_DIM
+            }
+            Self::Shapeless { ingredients, .. } => {
+                ingredients.len() <= CRAFTING_GRID_DIM * CRAFTING_GRID_DIM
+            }
         }
     }
 
@@ -913,7 +926,7 @@ mod tests {
     ) -> RecipeWithTypeId {
         RecipeWithTypeId::Shaped(ShapedRecipe {
             type_id: bol_protocol::RECIPE_ENTRY_SHAPED,
-            recipe_id: id.to_string(),
+            recipe_id: id.to_string().into_bytes(),
             width,
             height,
             input,
@@ -934,7 +947,7 @@ mod tests {
     ) -> RecipeWithTypeId {
         RecipeWithTypeId::Shapeless(ShapelessRecipe {
             type_id: bol_protocol::RECIPE_ENTRY_SHAPELESS,
-            recipe_id: id.to_string(),
+            recipe_id: id.to_string().into_bytes(),
             input,
             output,
             uuid: Uuid::NIL,
@@ -1297,5 +1310,64 @@ mod tests {
             "sanity check for default stack limit"
         );
         let _ = InventoryError::InvalidItemId;
+    }
+
+    #[test]
+    fn non_unit_ingredient_counts_are_rejected() {
+        let mut bad_shaped = wire_ingredient(5, 0);
+        bad_shaped.count = 2;
+        let recipe = shaped_wire(0, 1, 1, vec![vec![bad_shaped]], vec![wire_stack(9, 0, 1)]);
+        let mut book = RecipeBook::new();
+        assert_eq!(
+            book.register_wire_recipe(&recipe),
+            Err(CraftingError::InvalidIngredient(
+                "only unit recipe ingredient counts are supported"
+            ))
+        );
+
+        let mut bad_shapeless = wire_ingredient(6, 0);
+        bad_shapeless.count = 3;
+        let recipe = shapeless_wire(1, vec![bad_shapeless], vec![wire_stack(9, 0, 1)]);
+        assert_eq!(
+            book.register_wire_recipe(&recipe),
+            Err(CraftingError::InvalidIngredient(
+                "only unit recipe ingredient counts are supported"
+            ))
+        );
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    fn player_grid_fit_rejects_larger_recipes() {
+        let fit_shaped = shaped_wire(
+            0,
+            2,
+            2,
+            vec![vec![wire_ingredient(5, 0), wire_ingredient(5, 0)]; 2],
+            vec![wire_stack(9, 0, 1)],
+        );
+        let mut book = RecipeBook::new();
+        book.register_wire_recipe(&fit_shaped).unwrap();
+        assert!(book.recipe(0).unwrap().fits_player_grid());
+
+        let big_shaped = shaped_wire(
+            1,
+            3,
+            3,
+            vec![vec![wire_ingredient(5, 0); 3]; 3],
+            vec![wire_stack(9, 0, 1)],
+        );
+        book.register_wire_recipe(&big_shaped).unwrap();
+        assert!(!book.recipe(1).unwrap().fits_player_grid());
+
+        let four_shapeless =
+            shapeless_wire(2, vec![wire_ingredient(5, 0); 4], vec![wire_stack(9, 0, 1)]);
+        book.register_wire_recipe(&four_shapeless).unwrap();
+        assert!(book.recipe(2).unwrap().fits_player_grid());
+
+        let five_shapeless =
+            shapeless_wire(3, vec![wire_ingredient(5, 0); 5], vec![wire_stack(9, 0, 1)]);
+        book.register_wire_recipe(&five_shapeless).unwrap();
+        assert!(!book.recipe(3).unwrap().fits_player_grid());
     }
 }
