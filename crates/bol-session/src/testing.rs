@@ -17,15 +17,16 @@ use base64::engine::general_purpose::STANDARD;
 use bol_auth::{SessionKeyPair, sign_es384_jwt, verify_es384_jwt};
 use bol_codec::{ByteReader, ByteWriter, CompressionAlgorithm, PacketHeader};
 use bol_protocol::{
-    BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings, PLAYER_AUTH_INPUT_ID,
-    PlayStatus, PlayerAuthInput, REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID,
-    RESOURCE_PACK_CHUNK_REQUEST_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
-    RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
+    BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, COMMAND_REQUEST_ID,
+    ChunkRadiusUpdated, ClientToServerHandshake, CommandRequest, INVENTORY_TRANSACTION_ID,
+    InventoryTransaction, LOGIN_ID, LevelChunk, Login, NetworkSettings, PLAYER_ACTION_ID,
+    PLAYER_AUTH_INPUT_ID, PlayStatus, PlayerAction, PlayerAuthInput, REQUEST_CHUNK_RADIUS_ID,
+    REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CHUNK_REQUEST_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID,
+    RequestChunkRadius, RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
     ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
     ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
-    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TexturePackInfo,
-    generator_type, resource_pack_type,
+    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TEXT_ID, TextPacket,
+    TexturePackInfo, generator_type, resource_pack_type,
 };
 use bol_raknet::connected::unspecified_v4;
 use bol_raknet::{
@@ -72,6 +73,14 @@ pub struct FakeServerReport {
     /// Number of valid `PlayerAuthInput` (`0x90`) packets received after play
     /// started.
     pub player_auth_inputs_received: usize,
+    /// Decoded `PlayerAction` (`0x24`) packets received after play started.
+    pub player_actions_received: Vec<PlayerAction>,
+    /// Number of valid `InventoryTransaction` (`0x1E`) packets received.
+    pub inventory_transactions_received: usize,
+    /// Number of valid client `Text` (`0x09`) packets received.
+    pub text_packets_received: usize,
+    /// Number of valid `CommandRequest` (`0x4D`) packets received.
+    pub command_requests_received: usize,
 }
 
 /// Loopback fake Bedrock server running in a background thread.
@@ -577,6 +586,22 @@ impl FakeServer {
                 PLAYER_AUTH_INPUT_ID => {
                     PlayerAuthInput::decode(&packet).map_err(|e| e.to_string())?;
                     self.report.player_auth_inputs_received += 1;
+                }
+                PLAYER_ACTION_ID => {
+                    let action = PlayerAction::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.player_actions_received.push(action);
+                }
+                INVENTORY_TRANSACTION_ID => {
+                    InventoryTransaction::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.inventory_transactions_received += 1;
+                }
+                TEXT_ID => {
+                    TextPacket::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.text_packets_received += 1;
+                }
+                COMMAND_REQUEST_ID => {
+                    CommandRequest::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.command_requests_received += 1;
                 }
                 other => {
                     return Err(format!("unexpected client packet 0x{other:02X}"));

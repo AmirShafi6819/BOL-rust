@@ -8,7 +8,11 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use bol_protocol::{StartGame, generator_type, resource_pack_type};
+use bol_protocol::{
+    CommandOrigin, CommandRequest, InventoryTransaction, InventoryTransactionData, PlayerAction,
+    StartGame, TextPacket, TextType, UBlockPos, command_origin, generator_type, player_action,
+    resource_pack_type,
+};
 use bol_session::testing::{FakeBedrockServer, PACK_DATA_LEN, PACK_UUID, PACK_VERSION};
 use bol_session::{
     ClientConnection, ConnectionConfig, ConnectionEvent, GameSessionEvent, GameSessionPhase,
@@ -153,6 +157,51 @@ fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
     );
     assert!(!connection.is_disconnected());
 
+    let action = PlayerAction {
+        entity_runtime_id: 777,
+        action_type: player_action::START_BREAK,
+        block_position: UBlockPos::new(3, 64, -5),
+        result_position: UBlockPos::new(3, 64, -5),
+        block_face: 1,
+    };
+    let inventory = InventoryTransaction {
+        legacy_request_id: 0,
+        legacy_set_item_slots: Vec::new(),
+        actions: Vec::new(),
+        transaction_data: InventoryTransactionData::Normal,
+    };
+    let chat = TextPacket {
+        text_type: TextType::Raw,
+        needs_translation: false,
+        source_name: String::new(),
+        message: "hello".to_owned(),
+        parameters: Vec::new(),
+        xuid: String::new(),
+        platform_chat_id: String::new(),
+        filtered_message: String::new(),
+    };
+    let command = CommandRequest {
+        command_line: "say hi".to_owned(),
+        origin: CommandOrigin {
+            origin: command_origin::PLAYER,
+            uuid: [0x11; 16],
+            request_id: "live-connection-test".to_owned(),
+            player_unique_id: 0,
+        },
+        internal: false,
+        version: 1,
+    };
+    let action_bytes = action.encode();
+    let inventory_bytes = inventory.encode().expect("encode inventory transaction");
+    let chat_bytes = chat.encode().expect("encode chat");
+    let command_bytes = command.encode().expect("encode command");
+    connection
+        .send_packets(&[&action_bytes, &inventory_bytes, &chat_bytes, &command_bytes])
+        .expect("send gameplay packets");
+    connection
+        .poll(Duration::from_millis(100))
+        .expect("poll after gameplay packets");
+
     connection.disconnect();
     assert!(connection.is_disconnected());
     assert_eq!(
@@ -190,6 +239,10 @@ fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
     assert_eq!(report.request_chunk_radius, Some((8, 16)));
     assert_eq!(report.initialized_entity_runtime_id, Some(777));
     assert!(report.pings_handled >= 1);
+    assert_eq!(report.player_actions_received, vec![action]);
+    assert_eq!(report.inventory_transactions_received, 1);
+    assert_eq!(report.text_packets_received, 1);
+    assert_eq!(report.command_requests_received, 1);
     assert!(report.disconnect_notification_seen);
 }
 

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["third_party/winit"]
 members = [
     "crates/bol-core",
     "crates/bol-codec",
@@ -44,3 +45,9 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Local patch to winit 0.30.13: initialize XInput before selecting XInput2
+# event masks so libXi 1.8.2 cannot process a queued GenericEvent with an
+# uninitialized version pointer. See third_party/winit/PATCHES.md.
+[patch.crates-io]
+winit = { path = "third_party/winit" }
