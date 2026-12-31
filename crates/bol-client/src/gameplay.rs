@@ -362,6 +362,9 @@ impl FormQueue {
             },
             _ => return Err("form response does not match form kind"),
         };
+        packet
+            .encode()
+            .map_err(|_| "form response exceeds wire limit")?;
         self.forms.remove(index);
         Ok(packet)
     }
@@ -1134,6 +1137,23 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn oversized_response_can_be_retried() {
+        let mut q = FormQueue::default();
+        q.apply_request(&ModalFormRequest {
+            form_id: 7,
+            form_data: r#"{"type":"custom_form","content":[{"type":"input"}]}"#.into(),
+        });
+        assert!(
+            q.respond(7, FormResponse::Custom(vec!["x".repeat(1_048_576).into()]))
+                .is_err()
+        );
+        assert!(
+            q.respond(7, FormResponse::Custom(vec!["ok".into()]))
+                .is_ok()
+        );
     }
 
     #[test]
