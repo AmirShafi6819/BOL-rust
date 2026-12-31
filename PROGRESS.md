@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-004 merged + integration docs sync
+
+- **Merged:** PR #73 (`feat/m2-004-pack-atlas-layering`) merged as `51bd055` after two review rounds: Round 1 fixed retained per-session server pack layers across download batches and session/scene + base atlas resets on error-driven reconnects (including legacy CLI/fallback atlas restore); Round 2 clean. CI green.
+- **Merged-main verification:** full 11-stage `tools/verify.sh` passed on `51bd055` in 94s, 455 tests (`/tmp/verify-main-m2-004.log`).
+- **Docs sync (`docs/m2-004-integrated`):** task-registry `M2-004` -> `INTEGRATED` with merged PR #73; HANDOVER rewritten for M2 through `M2-004` (main verified at `51bd055`); README/roadmap/PROGRESS updated; evidence `EV-063` current; parity `SYS-08`/`SYS-09` updated for dynamic atlas layering.
+- **Next:** M2 non-cube block models/states, biome tint/lighting/fluids/sky, optional dense-scene upload pacing (`RSK-010`); `M1-006` official BDS acceptance remains blocked; live Microsoft sign-in remains user-interactive.
+
+
 ## 2026-12-31 — M2-004: layer CLI/server packs into the dynamic game-data atlas
 
 - **Assets:** `GameTerrainAssets::with_higher_priority_layers` rebuilds merged terrain/blocks metadata and the dynamic 64-column atlas with extra pack layers above the vanilla stack (first extra highest priority), replaces prior extras idempotently, enforces the 64-layer cap, and supports metadata/alias/block/PNG-only overrides; pixel-level synthetic test verifies stone/dirt/extra-block overrides and vanilla restoration.
