@@ -930,6 +930,9 @@ impl ClientApp {
         self.player_runtime_id = 0;
         self.session_playing = false;
         self.server_tick = 0;
+        self.pending_teleport_ack = false;
+        self.was_sprinting = false;
+        self.controller.clear_keys();
         self.tick_accumulator = 0.0;
         self.chat_open = false;
         self.chat_input.clear();
