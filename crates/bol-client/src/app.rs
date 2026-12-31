@@ -1215,7 +1215,8 @@ impl ClientApp {
     }
 
     /// Bounded runs (`--frames`/`--run-seconds`) are smoke checks and keep a
-    /// deterministic camera; interactive runs grab the cursor for mouse look.
+    /// deterministic camera with gameplay mouse input ignored; interactive
+    /// runs grab the cursor for mouse look, breaking, and placing blocks.
     fn accepts_pointer_input(&self) -> bool {
         self.config.max_frames.is_none() && self.config.run_seconds.is_none()
     }
@@ -1374,7 +1375,8 @@ impl ClientApp {
     }
 
     fn handle_mouse_button(&mut self, state: ElementState, button: MouseButton) {
-        if !self.focused
+        if !self.accepts_pointer_input()
+            || !self.focused
             || self.chat_open
             || !self.session_playing
             || self.player.is_none()
