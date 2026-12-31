@@ -494,6 +494,7 @@ struct ClientApp {
     base_game_assets: Option<bol_assets::GameTerrainAssets>,
     game_assets: Option<bol_assets::GameTerrainAssets>,
     game_assets_layered: bool,
+    server_pack_layers: Vec<bol_assets::PackLayer>,
     last_start_game: Option<StartGame>,
     block_visuals: Option<BlockVisuals>,
     server_scene_dirty: bool,
@@ -531,6 +532,7 @@ impl ClientApp {
             base_game_assets: None,
             game_assets: None,
             game_assets_layered: false,
+            server_pack_layers: Vec::new(),
             last_start_game: None,
             block_visuals: None,
             server_scene_dirty: false,
@@ -588,6 +590,15 @@ impl ClientApp {
         }
         for message in &messages {
             println!("{}", format_server_message(message));
+            if matches!(
+                message,
+                ServerMessage::Connecting { .. }
+                    | ServerMessage::OnlineConnecting { .. }
+                    | ServerMessage::AttemptFailed { .. }
+                    | ServerMessage::ReconnectScheduled { .. }
+            ) {
+                self.reset_connection_attempt("server reconnect");
+            }
             if let ServerMessage::DownloadedPacks { packs, .. } = message {
                 self.apply_downloaded_packs(packs, event_loop);
             }
@@ -612,25 +623,80 @@ impl ClientApp {
         }
     }
 
-    /// Drops any downloaded server pack layers from the active game-data
-    /// atlas, restoring the vanilla + CLI-layer base for the next session.
+    /// Clears per-session server pack layers and restores the base atlas
+    /// (dynamic vanilla+CLI atlas when game data is active, otherwise the CLI
+    /// legacy pack atlas or the default clean-room fallback atlas).
     fn reset_server_packs(&mut self) {
-        if !self.game_assets_layered {
-            return;
-        }
-        let Some(base) = self.base_game_assets.clone() else {
+        let had_server_layers = !self.server_pack_layers.is_empty();
+        self.server_pack_layers.clear();
+        if self.game_assets_layered {
+            let Some(base) = self.base_game_assets.clone() else {
+                self.game_assets_layered = false;
+                return;
+            };
+            if let Some(renderer) = self.renderer.as_mut()
+                && let Err(error) = renderer.upload_terrain_atlas(
+                    base.atlas.width,
+                    base.atlas.height,
+                    &base.atlas.rgba,
+                )
+            {
+                self.fail(ClientError::Renderer(error));
+                return;
+            }
+            self.game_assets = Some(base);
             self.game_assets_layered = false;
             return;
-        };
-        if let Some(renderer) = self.renderer.as_mut()
-            && let Err(error) =
-                renderer.upload_terrain_atlas(base.atlas.width, base.atlas.height, &base.atlas.rgba)
-        {
-            self.fail(ClientError::Renderer(error));
+        }
+        if !had_server_layers || self.base_game_assets.is_some() {
             return;
         }
-        self.game_assets = Some(base);
-        self.game_assets_layered = false;
+        let atlas = if self.cli_pack_layers.is_empty() {
+            None
+        } else {
+            match bol_assets::build_pack_atlas_from_stack(&bol_assets::PackStack::new(
+                self.cli_pack_layers.clone(),
+            )) {
+                Ok(atlas) => Some(atlas),
+                Err(error) => {
+                    eprintln!(
+                        "bol-client: base pack atlas restore error: {error}; using fallback atlas"
+                    );
+                    None
+                }
+            }
+        };
+        let (width, height, rgba) = match atlas {
+            Some(atlas) => (atlas.width, atlas.height, atlas.rgba),
+            None => (
+                bol_render::atlas::ATLAS_WIDTH,
+                bol_render::atlas::ATLAS_HEIGHT,
+                bol_render::atlas::fallback_atlas_rgba(),
+            ),
+        };
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(error) = renderer.upload_terrain_atlas(width, height, &rgba)
+        {
+            self.fail(ClientError::Renderer(error));
+        }
+    }
+
+    /// Resets session state and server pack layers at reconnect/failure
+    /// boundaries, including error-driven worker retries that do not emit a
+    /// `ConnectionEvent::Disconnected`.
+    fn reset_connection_attempt(&mut self, reason: &str) {
+        let had_session = self.block_visuals.is_some()
+            || !self.received_chunks.is_empty()
+            || self.server_scene_center.is_some()
+            || self.last_start_game.is_some();
+        let had_packs = self.game_assets_layered || !self.server_pack_layers.is_empty();
+        if !had_session && !had_packs {
+            return;
+        }
+        if had_session {
+            self.reset_server_session(reason);
+        }
+        self.reset_server_packs();
     }
 
     /// Clears per-session chunk/scene state so a disconnect, reconnect, or new
@@ -748,9 +814,9 @@ impl ClientApp {
         packs: &[DownloadedResourcePack],
         event_loop: &ActiveEventLoop,
     ) {
-        let mut server_layers = Vec::new();
+        let mut new_layers = Vec::new();
         for (index, pack) in packs.iter().enumerate() {
-            let ordinal = index + 1;
+            let ordinal = self.server_pack_layers.len() + index + 1;
             if let Some(reason) = server_pack_skip_reason(pack) {
                 eprintln!(
                     "bol-client: server pack {ordinal}: {} version={} skipped: {reason}",
@@ -801,14 +867,16 @@ impl ClientApp {
                     }
                 }
             }
-            server_layers.push(layer);
+            new_layers.push(layer);
         }
-        if server_layers.is_empty() {
+        if new_layers.is_empty() {
             return;
         }
+        let mut candidate_server_layers = self.server_pack_layers.clone();
+        candidate_server_layers.extend(new_layers);
         let mut layers = self.cli_pack_layers.clone();
-        layers.extend(server_layers.iter().cloned());
-        let origin = format_pack_origin(&self.cli_pack_layers, &server_layers);
+        layers.extend(candidate_server_layers.iter().cloned());
+        let origin = format_pack_origin(&self.cli_pack_layers, &candidate_server_layers);
         if let Some(base_assets) = self.base_game_assets.as_ref() {
             let layered = match base_assets.with_higher_priority_layers(&layers) {
                 Ok(layered) => layered,
@@ -842,6 +910,7 @@ impl ClientApp {
                 layered.atlas.height,
                 layered.atlas.missing_tile_fallbacks(),
             );
+            self.server_pack_layers = candidate_server_layers;
             self.game_assets = Some(layered);
             self.game_assets_layered = true;
             self.refresh_visuals_and_scenes_after_atlas_change();
@@ -866,6 +935,7 @@ impl ClientApp {
             event_loop.exit();
             return;
         }
+        self.server_pack_layers = candidate_server_layers;
         println!(
             "bol-client: pack atlas from {origin}: {} tile(s) from pack, {} fallback tile(s)",
             atlas.pack_tile_count(),
