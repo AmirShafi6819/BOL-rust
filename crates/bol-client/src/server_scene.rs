@@ -197,6 +197,12 @@ impl ServerChunkStore {
             .first()
     }
 
+    /// Whether the chunk column containing the block coordinates is loaded.
+    pub(crate) fn has_column_at(&self, x: i32, z: i32) -> bool {
+        self.columns
+            .contains_key(&[x.div_euclid(16), z.div_euclid(16)])
+    }
+
     /// Returns the layer-0 palette entry at world block coordinates.
     pub(crate) fn block_entry(&self, x: i32, y: i32, z: i32) -> Option<&PaletteEntry> {
         let cx = x.div_euclid(16);
@@ -1281,5 +1287,14 @@ mod tests {
         assert!(!view.is_targetable(1, 1, 1));
         assert_eq!(view.block_boxes(17, 1, 1), vec![ModelBox::FULL]);
         assert!(view.is_targetable(17, 1, 1));
+    }
+
+    #[test]
+    fn column_presence_handles_negative_coordinates() {
+        let mut store = ServerChunkStore::new();
+        store.insert([-1, 0], test_column(-1, 0));
+        assert!(store.has_column_at(-1, 15));
+        assert!(!store.has_column_at(0, 0));
+        assert!(!store.has_column_at(-17, 0));
     }
 }

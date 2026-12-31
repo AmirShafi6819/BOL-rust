@@ -1616,6 +1616,17 @@ impl ClientApp {
             let Some(visuals) = self.block_visuals.as_ref() else {
                 break;
             };
+            // Unloaded terrain has no collision; simulating there would make
+            // the player fall through the world and fight server corrections.
+            let Some(feet) = self.player.as_ref().map(|player| player.state().pos) else {
+                break;
+            };
+            if !self
+                .received_chunks
+                .has_column_at(feet.x.floor() as i32, feet.z.floor() as i32)
+            {
+                break;
+            }
             let view = ServerWorldView::new(&self.received_chunks, visuals);
             let (previous, state) = {
                 let Some(player) = self.player.as_mut() else {
