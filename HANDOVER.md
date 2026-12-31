@@ -1,33 +1,105 @@
-# HANDOVER — M2-001 chunk streaming on PR #53; M1-004 integrated on main
+# HANDOVER — Milestone 1 in progress (`M1-001`..`M1-005`, `M1-007` merged; `M1-006` blocked on BDS / live sign-in)
 
-**Date:** 2026-12-30
-**Branch / PR:** `arena/ada16544-bol-rust` (PR #53, onto `main` = `3b3e66f`, which includes PR #60 M1-004; earlier PR #57 full `StartGame` codec, PR #58 M1-003 resource-pack transfer, and PR #59 M1-003 docs are also included)
-**Scope:** PR #53 carries the M2-001 chunk-streaming increment (session `LevelChunk` capture + `ChunkColumn` assembly + driver passthrough) on top of the merged M1-001 connection driver (#55), docs reconciliation (#56), M1-002 full `StartGame` codec (#57), M1-003 resource-pack transfer (#58), and M1-004 client connection flow (#60). The earlier standalone client connect mode was superseded by M1-001's `ClientConnection`; M1-004 now provides the client-facing flow on top of that driver.
+**Date:** 2026-12-31
+**Main verified at:** `44f79bc` (`Merge pull request #64`, M1-005 Microsoft/Xbox Live device-code authentication)
+**Working branch convention:** feature branch + PR only; never commit directly to `main`.
+**Active branch:** `docs/m1-005-integrated` (status sync only; next work awaits live Microsoft sign-in and official BDS).
 
-## 1. What is on this branch (vs main `3b3e66f`)
+## 1. What is done and verified
 
-- **`crates/bol-session`**: `LEVEL_CHUNK_ID` capture in `Spawning`/`Playing` (bounded `MAX_PENDING_CHUNKS = 4096`, `SessionError::ChunkQueueOverflow`), `take_chunks`/`pending_chunks` on `GameClientSession` AND `ClientConnection` passthrough, `LevelChunk` + `SUBCHUNK_REQUEST_MODE_*` re-exports (no direct client->protocol edge), loopback test extended with chunk capture/drain asserts. The merge also includes main's `test-support` fake-server module.
-- **`crates/bol-world`**: `chunk_from_network_payload` (SubChunk records via `SubChunk::decode_prefix`, tag-less `Data3D` via `Data3D::decode_prefix`, Network LE NBT block entities), `ByteReader::advance`, `ChunkError::NetworkPayloadTruncated`; 3 new network-payload tests.
-- **Docs**: registry `M2-001` (TESTING), `EV-053` (renumbered from `EV-051` because main's PR #60 assigned `EV-051` to the M1-004 client flow and `EV-052` to its X11 smoke fix), parity `SYS-06` (M2-001 network assembly) + `SYS-07` (#57 registries), PROGRESS session section (stale `IMPL-035` id corrected to `M2-001`).
+### PR backlog cleanup and docs reconciliation (completed)
+- Merged: PR #38, #40, #36, #42, #43, #44, #39, and world stack #46 -> #48 -> #49 -> #50 -> #51 -> #52 (`IMPL-028`..`IMPL-033`); closed superseded PRs.
+- PR #54 (`de9821c`): fixed debug-build `u8` addition overflow in `crates/bol-render/tests/per_face_tint.rs`.
+- PR #56 (`f780680`): reconciled `README.md`, `HANDOVER.md`, `PROGRESS.md`, parity matrix, roadmap, task registry, evidence ledger (`EV-048`), risk register; added 11-stage `tools/verify.sh`.
 
-## 2. Verification status
+### M1-001: Live UDP client connection driver (PR #55, merged `726779c`)
+- `bol-session::ClientConnection` over `std::net::UdpSocket` uniting `bol-raknet::ClientSession` + `GameClientSession`: non-blocking poll/tick, ping/pong keepalive, timeouts, clean disconnect, lifecycle events.
+- `crates/bol-session/tests/live_connection.rs`: real loopback UDP fake server covering handshake, ACK/split, settings/compression, login + ECDH encryption, pack info/stack, full `StartGame`, RequestChunkRadius, spawn, stay-connected >750 ms, disconnect notification.
+- Session wiring: `RequestChunkRadius` after `StartGame`, `ResourcePackStack` -> `Completed`, configured device UUID into offline login.
 
-- **Local execution: 27/27 `bol-world` tests pass** (std-only rustc 1.101 chain; sandbox has no crates.io egress, so CI remains the full-workspace gate).
-- PR #53 Rust + CI were green at `64fdf88` before this merge; the temporary dump steps have been removed from both workflows. A fresh CI run is required on the merge commit containing main `3b3e66f`.
-- Main integration: PR #60 added the M1-004 `--server`/`--username`/`--run-seconds` client flow, background `ServerWorker`, ADR-0009, `bol-session` `test-support`, and real-window loopback smoke coverage.
-- Live-BDS verification (M1-006 + M2 acceptance) remains BLOCKED pending a user-hosted server.
+### M1-002: Full `StartGame` (`0x0B`) protocol-766 codec (PR #57, merged `210c38a`)
+- ADR-0008: `bol-protocol` L2 (`bol-codec`, `bol-nbt`), `bol-session` L3; `tools/layers.json` and `docs/architecture/workspace.md` updated.
+- `crates/bol-protocol/src/start_game.rs`: full encode/decode pinned to `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50` commit `c4d62581cb62d29ec426914c6b4d7e0ff835da9c` (`EV-049`): `LevelSettings`/`SpawnSettings`, game rules, experiments, Network LE NBT block palette, item table, player actor properties, UUID, `NetworkPermissions`; bounds/finite/trailing checks.
+- `GameSessionEvent::StartGame(Box<StartGame>)`; loopback + live UDP tests updated.
+- Verified on branch: fmt, workspace clippy `-D warnings`, `check_layers.py`, `check_public_tree.py`, full 11-stage `tools/verify.sh` passed on rerun (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-002b.log`). First full run failed stage 7 on two real-window `bol-client` smoke tests; both passed standalone and on rerun (suspected GPU/window timing flake, monitor if it recurs). CI green (`check`, `build`).
 
-## 3. Main integration included from PR #60
+### M1-003: Resource-pack negotiation + required-pack download (PR #58, merged `cb8028f`)
+- **Protocol** (`crates/bol-protocol/src/post_login.rs`, exports in `lib.rs`): `ResourcePackDataInfo` (`0x52` S->C), `ResourcePackChunkData` (`0x53` S->C with raw binary chunk payload), `ResourcePackChunkRequest` (`0x54` C->S), `resource_pack_type` constants `0..=8`, `MAX_RESOURCE_PACK_CHUNK_BYTES = 16 MiB`; exact-byte fixtures, roundtrip, every-prefix truncation, trailing, invalid pack type, SHA length != 32, oversize payload/string tests. `bol-protocol`: 16 unit + 5 integration.
+- **Session** (`crates/bol-session/src/lib.rs`, `connection.rs`, dep `sha2 = "0.11"`):
+  - Non-empty `ResourcePacksInfo` -> `SendPacks` with `UUID_Version` ids; empty -> immediate `HaveAllPacks`.
+  - `ResourcePackDataInfo` -> validates transfer dimensions/bounds, requests chunk 0 with pack id from DataInfo; one outstanding chunk request; validates chunk pack id/index/offset/non-final size/final total; assembles archive; verifies raw 32-byte SHA-256 + compressed size; emits `GameSessionEvent::ResourcePackDownloaded { pack_id, size }`; stores `DownloadedResourcePack` (`pack_id`, `version`, `content_key`, `pack_type`, `data`); starts next pack or sends `HaveAllPacks` after all packs complete; `ResourcePackStack` accepted only after `HaveAllPacks`.
+  - Bounds: chunk <= 16 MiB, chunks <= 65,536, per-pack <= 256 MiB, total <= 512 MiB, chunk_count == ceil(size / max_chunk_size). `SessionError::ResourcePack`; accessors `downloaded_resource_packs()`/`take_downloaded_resource_packs()` on `GameClientSession` + `ClientConnection`.
+  - Loopback unit tests: two-pack multi-chunk transfer (non-UTF-8 bytes, events, request ordering, HaveAllPacks, Stack/Completed/Spawning, take accessor) and rejection matrix (SHA mismatch, wrong index, wrong offset, short non-final chunk, inconsistent chunk count, unknown pack, duplicate DataInfo, over-limit advertised pack). Live UDP fake server serves a 317-byte synthetic pack in 3 chunks and asserts `SendPacks` id, chunk requests `[0,1,2]`, verified downloaded data and events. `bol-session`: 4 unit + 2 integration.
+  - Evidence `EV-050` (pinned `pmmp/BedrockProtocol@35.0.3+bedrock-1.21.50`: `ResourcePack{DataInfo,ChunkData,ChunkRequest}Packet.php`, `types/resourcepacks/ResourcePackType.php`; `pmmp/PocketMine-MP 5.24.0`: `ResourcePacksPacketHandler.php`, `ZippedResourcePack.php`, `ResourcePack.php`); schema re-expressed, no code copied verbatim, no pack assets committed.
+  - **Limitations / deferred:** encrypted packs (`content_key` non-empty) are stored/verified as wire bytes but not decrypted. On-disk cache + client `PackStack`/atlas consumption deferred to new task `M1-007` (client has no server connection flow until `M1-004`).
+- Local checks: `bol-protocol` 16 unit + 5 integration pass; `bol-session` 4 unit + 2 integration pass; fmt + workspace clippy `-D warnings` pass; full 11-stage `tools/verify.sh` passed in 188s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-003.log`); CI `check` x2 + `build` green; merged as PR #58 (`cb8028f`); branch deleted.
 
-- `crates/bol-client/src/server_connection.rs`: `ServerWorker` owns `ClientConnection` on a named background thread, retries with exponential backoff, communicates through `mpsc` + winit user events, and shuts down with `disconnect()` + join.
-- `crates/bol-client/src/app.rs`: explicit offline `--server HOST:PORT`, optional `--username NAME`, bounded `--run-seconds S`; no Microsoft fallback.
-- `crates/bol-session/src/testing.rs`: `test-support` exposes the loopback `FakeBedrockServer` used by session and client integration tests.
-- Evidence `EV-051` records the M1-004 client connection flow; `EV-052` records the deterministic bounded-smoke cursor-grab fix. Limitations remain: offline servers only, downloaded packs are not yet cached/consumed into `PackStack`/atlas (`M1-007`), and official BDS acceptance is still `M1-006`.
+### M1-004: Desktop client server connection flow (PR #60, merged `3b3e66f`)
+- **ADR-0009** (`docs/architecture/adr/0009-client-session-dependency-and-background-worker.md`): `bol-client` (L5) may depend on `bol-session` (L3); networking runs on a background thread, UI communicates via `mpsc` + winit `EventLoopProxy` user events. `tools/layers.json`, `tools/check_layers.py` (ignores self dev-dependency), `docs/architecture/workspace.md` updated.
+- **Session test support:** `bol-session` non-default `test-support` feature exposes `bol_session::testing::{FakeBedrockServer, FakeServerReport, PACK_CHUNK_SIZE, PACK_UUID, PACK_VERSION, PACK_DATA_LEN}`; extracted from `tests/live_connection.rs`, which now uses it; `bol-session` self dev-dependency enables the feature. `bol-client` dev-depends on `bol-session` with `test-support`.
+- **Client worker (`crates/bol-client/src/server_connection.rs`):** `ServerMessage` (`Connecting`, `Event`, `AttemptFailed`, `ReconnectScheduled`, `ShuttingDown`, `DisconnectedCleanly`, `Stopped`), deterministic `format_server_message`, `ServerWorker::spawn/try_recv/shutdown` owning `ClientConnection` on named thread `bol-server-connection`; exponential retry 250 ms -> 5 s; poll interval 20 ms; shutdown calls `ClientConnection::disconnect()` then joins. 3 unit tests (backoff, log formatting, retry on invalid endpoint + shutdown).
+- **Client CLI/run loop (`crates/bol-client/src/app.rs`, `main.rs`):** `--server HOST:PORT`, `--username NAME` (requires `--server`, default `BolPlayer`), `--run-seconds S`; `EventLoop::with_user_event()` + proxy wakeups; worker started once in `resumed`; messages drained/logged on user events; worker shut down + joined after event loop on all exit paths; explicit offline mode only (no Microsoft fallback). 5 new unit tests for args/validation (`bol-client` 39 lib unit tests).
+- **Real-window smoke (`crates/bol-client/tests/server_smoke.rs`):** spawns `bol-client --server 127.0.0.1:<port> --username BolSmoke --run-seconds 2 --width 96 --height 96` against `FakeBedrockServer`; asserts all lifecycle log lines (connect, MTU 1400, phases, encryption, login success, pack info/download 317 bytes/stack, `StartGame` world/entity 777, player spawn, playing, clean shutdown) and server report (protocol 766, handshake, `SendPacks`, chunk requests `[0,1,2]`, `HaveAllPacks`, completed, chunk radius, initialization, ping/pong, `disconnect_notification_seen`). `run_smoke.rs` extended for `--help`/invalid `--server`/orphan `--username`.
+- **Deterministic smoke fix (`EV-052`):** bounded smoke runs (`--frames`/`--run-seconds`) skip cursor grab so X11 pointer-confine warp cannot inject synthetic mouse motion and rotate the capture camera (previously intermittent `corner_brightness=0`, 12/15/18 drawn buckets); 12/12 runs now deterministic (`drew 18/27`, center=304, corner=319). `EV-051` records the client connection flow.
+- **Local checks:** `bol-session` 4 unit + 2 integration; `bol-client` 39 lib + 6 integration (5 `run_smoke` + 1 `server_smoke`, display available); fmt + workspace clippy `-D warnings`; full 11-stage `tools/verify.sh` passed in 81s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-004.log`); CI `check` x2 + `build` green; merged as PR #60 (`3b3e66f`); branch deleted.
+- **Limitations:** only explicit offline-mode servers (`online-mode=false`); client logs pack events but does not yet cache/consume downloaded packs into `PackStack`/atlas (`M1-007`); official BDS live acceptance remains blocked (`M1-006`).
 
-## 4. Exact next tasks (in order)
+### M1-007: Client resource-pack disk cache + `PackStack`/atlas consumption (PR #62, merged `3bd97d5`)
+- **Cache (`crates/bol-assets/src/pack_cache.rs`, new; `sha2 = 0.11` dep):** `PackCache` content-addressed `<sha256>.mcpack` entries; defaults 64 entries / 256 MiB per entry / 512 MiB total; `with_limits` validates bounds; `store()` verifies and reuses existing matching entries (refreshing mtime), rejects oversized input before disk writes, evicts oldest-by-mtime entries to fit, writes atomically (temp + fsync + rename); `load_verified()` re-hashes and deletes corrupt/oversized entries and refuses symlinks/non-files; invalid digests rejected. 4 unit tests (`bol-assets` 38 unit total).
+- **Session test support:** `FakeBedrockServer::start_with_pack(bytes)` serves a caller-provided non-empty synthetic archive (chunk count/SHA-256/DataInfo derived from bytes).
+- **Worker -> UI:** `ServerMessage::DownloadedPacks { attempt, packs }` sent from `ClientConnection::take_downloaded_resource_packs()` after poll in `crates/bol-client/src/server_connection.rs`, with deterministic formatted summary.
+- **Client wiring (`crates/bol-client/src/app.rs`):** new `--pack-cache-dir DIR` (optional, non-empty; cache opened/logged at startup). `process_server_messages` calls `apply_downloaded_packs`: encrypted (`content_key` non-empty) and non-resource (`pack_type != 6`) packs are logged and skipped for stack/atlas/cache; malformed archives are reported (stderr) without dropping the connection; valid archives become `PackLayer::from_archive_bytes` layers cached on disk (`stored`/`reused` logs); stack combines CLI layers (highest priority) then server packs in download order; atlas rebuilds and uploads via `Renderer::upload_terrain_atlas` with pack/fallback logs; renderer upload failure is fatal. 41 lib tests (2 new).
+- **Real-window smoke (`crates/bol-client/tests/server_smoke.rs`):** `client_caches_applies_and_reuses_server_resource_pack` serves a clean-room STORE ZIP (manifest + `terrain_texture.json` + solid stone PNG) twice against one cache dir, asserting `stored` then `reused` cache logs, cache file bytes equal the archive, SHA-256 log, atlas `1 tile(s) from pack, 10 fallback tile(s)`, clean disconnect, and empty stderr. `run_smoke.rs` covers `--pack-cache-dir` usage error. `bol-client` 48 tests (41 lib + 5 `run_smoke` + 2 `server_smoke`).
+- **Checks:** fmt clean; workspace clippy `-D warnings` clean; full 11-stage `tools/verify.sh` passed in 43s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-007.log`); CI `check` x2 + `build` green; merged as PR #62 (`3bd97d5`); merged `main` re-verified with all 11 stages in 144s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-007.log`).
+- **Limitations:** encrypted packs (`content_key` non-empty) are still downloaded/hash-verified as wire bytes but not decrypted and are skipped for cache/atlas; server pack changes only replace the atlas on the next `DownloadedPacks` delivery (current packs kept if rebuild fails); no live BDS pack transfer yet (`M1-006`); no Mojang assets committed.
 
-1. Finish merging main `3b3e66f` into this branch, get PR #53 CI green at the merge commit, then land PR #53.
-2. M2 step two: attach decoded columns to the renderer — drain `ClientConnection::take_chunks` in a unified client loop and feed the wave-25 `ChunkStreamer`/upload path; block-palette translation to render tiles (`StartGame.block_palette` from #57 supplies the palette).
-3. M1-007 (client resource-pack consumption: on-disk cache, verified pack handoff) is the next pack-flow gap on the client side.
-4. Use M1-004's `ClientConnection`-based client flow as the foundation for the unified loop, not the old standalone loop.
-5. Live-BDS acceptance (M1-006) needs the owner's server; Microsoft auth (M1-005) needs the owner's account interaction (stop and ask).
+### M1-005: Legitimate Microsoft/Xbox Live device-code authentication (PR #64, merged `44f79bc`)
+- **Merge:** `feat/m1-005-microsoft-auth` pushed; PR #64 opened; CI `check` x2 + `build` passed; merged as `44f79bc`; branch deleted. Full `tools/verify.sh` 11 stages passed on branch in 118s (`/tmp/opencode/bol-verify-m1-005.log`) and on merged `main` in 101s (`/tmp/opencode/bol-verify-main-m1-005.log`).
+- **ADR-0005** (Accepted) governs device-code Live Connect -> Xbox Live (P-256 `ProofKey` signatures) -> XSTS -> `multiplayer.minecraft.net/authentication` -> 3-link Mojang-rooted P-384 chain, explicit offline/online separation, Linux Secret Service caching, and secret redaction.
+- **`bol-auth`** (new modules `http.rs`, `proof_key.rs`, `credential_store.rs`, `client_data.rs`, `online.rs`, `microsoft.rs`; `offline.rs`/`jwt.rs`/`keys.rs` refactored):
+  - Injectable `HttpTransport` (`ureq` + rustls/`webpki-roots` production, HTTPS-only, redirects disabled, timeouts; redacted zeroizing request/response), `CredentialStore` (`keyring` + pure-Rust `async-secret-service`/`async-io`/`crypto-rust` production + in-memory test store), `AuthEnvironment` (cancellation-aware system clock/sleep).
+  - Live Connect device-code flow (`oauth20_connect.srf`, `Set-Cookie` pair, `oauth20_token.srf` polling with deadline/interval, refresh-token rotation, forced refresh) and cached refresh-token reuse with fallback to device code on invalid/expired/revoked grants.
+  - P-256 `ProofKey` JWK + `ProofOfPossession` signatures (canonical `POST` path/body buffer with FILETIME timestamp), signed Xbox Live device/user/title/XSTS requests (canonical headers, `XErr` parsing), `multiplayer.minecraft.net/authentication` chain fetch, Mojang-root-validated 3-link prepared chain (client self-signed link + 2-link chain, `extraData.titleId` check) + matching ES384 `clientData`; up to 2 chain-fetch retries with forced refresh; typed redacted `AuthError`s; cancellation without offline fallback.
+  - 29 unit tests (15 `microsoft.rs`, 4 `online.rs`, 2 each `http`/`proof_key`/`credential_store`, 2 `jwt`, 1 `keys`, 1 `offline`).
+- **`bol-session`**: `GameClientSession::new_online` + shared `LoginMaterial`, `ConnectionConfig::online` sharing the session P-384 keypair and device UUID, `OnlineAuthMaterial`/`OnlineAuthenticator` production wrapper (re-exported auth facade so `bol-client` keeps no direct `bol-auth` edge), fake server captures raw login chain/`clientData`; 4 unit + 4 integration tests (loopback UDP 3-link chain + `clientData` signed by matching keypair; offline-mode/missing-material/nil-device rejection).
+- **`bol-client`**: explicit `--online` flag (requires `--server`; rejects `--username`; default remains explicit offline mode), background worker authenticates via device-code prompt then connects, cancellation on shutdown, `AuthFailed` logged with no offline fallback; 44 lib tests (3 new) + 5 `run_smoke` (online usage errors) + 2 `server_smoke`.
+- **Docs:** `EV-054`; parity SYS-02/03/04/08/17; task-registry `M1-005`; README; roadmap; workspace architecture; `UNK-010` partial update.
+- **Limitations / pending:** live sign-in with the user's legitimate Microsoft account requires user interaction; online `clientData` full skin/device field parity unverified/unimplemented; strict online server `DeviceOS` policy unverified; OAuth revocation endpoint not implemented; official BDS online-mode acceptance remains `M1-006`.
+
+## 2. Milestone status
+
+| Milestone | Status |
+| :--- | :--- |
+| M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-006` blocked on BDS |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | Not started |
+| M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
+| M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
+| M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
+| M6 — Menus/server list/settings/input/all dimensions/death-respawn | Not started |
+| M7 — Singleplayer local server/world lifecycle/generation/redstone/mob AI | Not started (ADR comparing options required first) |
+| M8 — Performance/stability/packaging/parity sweep | Not started |
+
+Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-server/client verification has been possible yet. See `docs/compatibility/parity-matrix.md`.
+
+## 3. Blocked / unverified items
+
+- **M1-006 official BDS live acceptance (`BLOCKED`)**: host has no legitimate `bedrock_server` (`1.21.51`/`1.21.50`) and no server endpoint was provided. Requires user-supplied BDS binary or address/port. Do not fabricate live-server verification.
+- **M1-005 Microsoft sign-in live verification**: deterministic fake-transport coverage is complete; live sign-in requires user interaction with their legitimate Microsoft account. `DeviceOS`/platform-profile policy on strict online servers and revocation endpoint remain unverified (`UNK-010`).
+- **Visual checks**: real-window rendering tests run on the host's `radeonsi` GL; checks needing human visual judgment or a real Bedrock client remain user-side.
+- **Unmerged branch decision pending**: `test/low-memory-verification` has 8 commits after `ff29dd0` (no open PR); treat as unreviewed and do not merge blindly.
+- **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
+- **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
+
+## 4. Exact next task
+
+1. Ask the user to complete live Microsoft device-code sign-in with their legitimate account (`bol-client --online --server ...`), recording the online-mode acceptance result.
+2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; captures pack transfer/`StartGame`/persistence evidence (both offline and online mode).
+3. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
+
+## 5. Useful context
+
+- Repo: `https://github.com/AmirShafi6819/BOL-rust` (public). Repo visibility was confirmed and disclosed before any external code adaptation; no code copied verbatim.
+- Host: 4 cores, ~4.8 GiB RAM; serial builds with `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=1`; hardware GL via `radeonsi`, Vulkan only `llvmpipe`; `DISPLAY=:0.0` available.
+- Shared target dir: `/home/amirhossein/Desktop/BOL-rust/target` via `CARGO_TARGET_DIR`.
+- `/tmp` is limited tmpfs; clean ephemeral files when full.
+- Running session log: `/tmp/opencode/session-progress.md`; durable log: repo `PROGRESS.md`.

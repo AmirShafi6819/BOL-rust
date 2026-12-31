@@ -13,7 +13,7 @@
 use crate::{
     DownloadedResourcePack, GameClientSession, GameSessionEvent, GameSessionPhase, SessionError,
 };
-use bol_auth::SessionKeyPair;
+use bol_auth::{AuthMode, MicrosoftAuthCredentials, SessionKeyPair};
 use bol_core::TargetVersion;
 use bol_raknet::{
     ClientSession, RakNetError, SessionEvent, SessionState, bind_for_target, resolve_server,
@@ -25,12 +25,13 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// Configuration for an offline-mode [`ClientConnection`].
+/// Configuration for a [`ClientConnection`].
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
     /// Server endpoint as `host:port` (also sent in the login `clientData` JWT).
     pub server_address: String,
-    /// Offline player display name (used only with `online-mode=false` servers).
+    /// Offline player display name (used only with `online-mode=false` servers;
+    /// empty for online connections).
     pub username: String,
     /// Target Bedrock version.
     pub version: TargetVersion,
@@ -40,6 +41,19 @@ pub struct ConnectionConfig {
     pub client_guid: i64,
     /// Stable device UUID sent in the login `clientData` JWT.
     pub device_id: Uuid,
+    online: Option<MicrosoftAuthCredentials>,
+    keypair: Option<SessionKeyPair>,
+}
+
+fn random_client_guid() -> i64 {
+    let bytes = *Uuid::new_v4().as_bytes();
+    let mut guid_bytes = [0u8; 8];
+    guid_bytes.copy_from_slice(&bytes[..8]);
+    let mut client_guid = i64::from_le_bytes(guid_bytes);
+    if client_guid == 0 {
+        client_guid = 1;
+    }
+    client_guid
 }
 
 impl ConnectionConfig {
@@ -47,21 +61,87 @@ impl ConnectionConfig {
     /// `username` with a random per-session GUID and device ID.
     #[must_use]
     pub fn offline(server_address: impl Into<String>, username: impl Into<String>) -> Self {
-        let bytes = *Uuid::new_v4().as_bytes();
-        let mut guid_bytes = [0u8; 8];
-        guid_bytes.copy_from_slice(&bytes[..8]);
-        let mut client_guid = i64::from_le_bytes(guid_bytes);
-        if client_guid == 0 {
-            client_guid = 1;
-        }
         Self {
             server_address: server_address.into(),
             username: username.into(),
             version: TargetVersion::V1_21_51,
             desired_chunk_radius: 8,
-            client_guid,
+            client_guid: random_client_guid(),
             device_id: Uuid::new_v4(),
+            online: None,
+            keypair: None,
         }
+    }
+
+    /// Creates an online-mode configuration from verified Microsoft/Xbox Live
+    /// credentials and the same session P-384 keypair that signed them.
+    ///
+    /// `device_id` must match the device UUID embedded in the credentials'
+    /// `clientData` JWT. The credentials must be
+    /// [`AuthMode::MicrosoftOnline`] and non-empty; offline credentials are
+    /// rejected to preserve explicit offline/online separation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionError::InvalidState`] if the server address is
+    /// empty, the credentials are not online mode or are missing material, or
+    /// the device ID is nil.
+    pub fn online(
+        server_address: impl Into<String>,
+        credentials: MicrosoftAuthCredentials,
+        keypair: SessionKeyPair,
+        device_id: Uuid,
+    ) -> Result<Self, ConnectionError> {
+        let server_address = server_address.into();
+        if server_address.trim().is_empty() {
+            return Err(ConnectionError::InvalidState(
+                "online server address must not be empty",
+            ));
+        }
+        if credentials.mode != AuthMode::MicrosoftOnline {
+            return Err(ConnectionError::InvalidState(
+                "online connection requires MicrosoftOnline credentials",
+            ));
+        }
+        if credentials.chain_json.trim().is_empty() || credentials.client_data_jwt.trim().is_empty()
+        {
+            return Err(ConnectionError::InvalidState(
+                "online credentials are missing chain or clientData",
+            ));
+        }
+        if device_id.is_nil() {
+            return Err(ConnectionError::InvalidState(
+                "online device ID must not be nil",
+            ));
+        }
+        Ok(Self {
+            server_address,
+            username: String::new(),
+            version: TargetVersion::V1_21_51,
+            desired_chunk_radius: 8,
+            client_guid: random_client_guid(),
+            device_id,
+            online: Some(credentials),
+            keypair: Some(keypair),
+        })
+    }
+
+    /// Whether this configuration uses authenticated Microsoft/Xbox Live login.
+    #[must_use]
+    pub const fn is_online(&self) -> bool {
+        self.online.is_some()
+    }
+
+    /// Returns the online credentials when configured for online mode.
+    #[must_use]
+    pub fn online_credentials(&self) -> Option<&MicrosoftAuthCredentials> {
+        self.online.as_ref()
+    }
+
+    /// Returns the shared session keypair when one was supplied explicitly.
+    #[must_use]
+    pub fn session_keypair(&self) -> Option<&SessionKeyPair> {
+        self.keypair.as_ref()
     }
 
     /// Selects the target Bedrock version (`1.21.51` primary or `1.21.50` compat).
@@ -198,22 +278,41 @@ impl ClientConnection {
     /// Returns [`ConnectionError::InvalidState`] for an empty username or a
     /// socket/session error when binding or starting the handshake fails.
     pub fn connect_to(config: ConnectionConfig, peer: SocketAddr) -> Result<Self, ConnectionError> {
-        if config.username.trim().is_empty() {
+        if let Some(credentials) = &config.online {
+            if credentials.mode != AuthMode::MicrosoftOnline {
+                return Err(ConnectionError::InvalidState(
+                    "online connection requires MicrosoftOnline credentials",
+                ));
+            }
+        } else if config.username.trim().is_empty() {
             return Err(ConnectionError::InvalidState(
                 "offline username must not be empty",
             ));
         }
         let socket = bind_for_target(peer)?;
         socket.set_nonblocking(true)?;
-        let keypair = SessionKeyPair::generate().map_err(SessionError::Auth)?;
-        let game = GameClientSession::new(
-            config.version,
-            config.username,
-            config.server_address,
-            keypair,
-            config.desired_chunk_radius,
-        )
-        .with_device_id(config.device_id);
+        let keypair = match config.keypair.clone() {
+            Some(keypair) => keypair,
+            None => SessionKeyPair::generate().map_err(SessionError::Auth)?,
+        };
+        let game = match config.online.clone() {
+            Some(credentials) => GameClientSession::new_online(
+                config.version,
+                config.server_address.clone(),
+                keypair,
+                credentials,
+                config.desired_chunk_radius,
+            )?
+            .with_device_id(config.device_id),
+            None => GameClientSession::new(
+                config.version,
+                config.username.clone(),
+                config.server_address.clone(),
+                keypair,
+                config.desired_chunk_radius,
+            )
+            .with_device_id(config.device_id),
+        };
         let now_ms = 0;
         let mut raknet = ClientSession::new(peer, config.client_guid, now_ms);
         let mut events = Vec::new();

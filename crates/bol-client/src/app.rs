@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
-use bol_session::ConnectionConfig;
+use bol_session::{AuthTitle, ConnectionConfig, DownloadedResourcePack};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -38,7 +38,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
-use crate::server_connection::{ServerWorker, format_server_message};
+use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
 use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS};
 
 /// Default inner window width in logical pixels.
@@ -57,9 +57,12 @@ pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 /// Default offline-mode username used with `--server` when `--username` is absent.
 pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
+/// `resource_pack_type::RESOURCES` from protocol 766 (`ResourcePackDataInfo`).
+const RESOURCE_PACK_TYPE_RESOURCES: u8 = 6;
 /// Command-line usage text (also printed by `--help`).
 pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--width W] [--height H] \
-    [--capture] [--server HOST:PORT] [--username NAME] [--pack-dir DIR]... [--pack-file FILE]...\n\n\
+    [--capture] [--server HOST:PORT] [--online] [--username NAME] [--pack-dir DIR]... \
+    [--pack-file FILE]... [--pack-cache-dir DIR]\n\n\
     Options:\n  \
       --frames N       render N frames, print a summary, and exit (smoke check)\n  \
       --run-seconds S  stop after S seconds of rendering (smoke check)\n  \
@@ -67,18 +70,27 @@ pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--wid
       --height H       initial window height in physical pixels (default 600)\n  \
       --capture        with --frames: read back the final frame and print a\n                       \
                        brightness diagnostic (visible-geometry verification)\n  \
-      --server ADDR    connect to an offline-mode Bedrock server (host:port);\n                       \
-                       requires online-mode=false on the server\n  \
-      --username NAME  offline username for --server (default BolPlayer)\n  \
+      --server ADDR    connect to a Bedrock server (host:port)\n  \
+      --online         authenticate with Microsoft/Xbox Live device-code sign-in\n                       \
+                       for --server (no silent offline fallback; refresh token\n                       \
+                       cached in Linux Secret Service)\n  \
+      --username NAME  offline username for --server (default BolPlayer);\n                       \
+                       requires online-mode=false on the server and cannot\n                       \
+                       be combined with --online\n  \
       --pack-dir DIR   load terrain PNG tiles from a resource-pack directory;\n                       \
                        repeatable, earlier flags have higher priority\n  \
       --pack-file FILE load terrain PNG tiles from an in-memory .mcpack/.zip\n                       \
                        archive; repeatable, earlier flags have higher priority\n  \
+      --pack-cache-dir DIR  cache verified server resource packs on disk at DIR\n                       \
+                       (SHA-256 verified, reused when unchanged)\n  \
       -h, --help       show this help\n\n\
     Pack layers are resolved in command-line order (first = highest priority);\n\
-    without pack flags the clean-room fallback atlas is used.\n\
-    Offline mode is explicit: Microsoft authentication is not yet available\n\
-    (M1-005), so --server only works with servers configured for offline mode.\n\n\
+    user-supplied pack layers take priority over packs downloaded from a server.\n\
+    Without pack flags and server packs the clean-room fallback atlas is used.\n\
+    Authentication mode is explicit: without --online, --server uses offline\n\
+    username login (online-mode=false servers only); with --online, sign-in\n\
+    uses your legitimate Microsoft account and never silently falls back to\n\
+    offline mode.\n\n\
     Controls: WASD/arrows move, Space/Shift move up/down, mouse looks, Esc exits.";
 
 /// One user-supplied resource-pack layer source from the command line.
@@ -116,9 +128,12 @@ pub struct AppConfig {
     pub max_frames: Option<u32>,
     /// When set, exit the event loop after rendering for this many seconds.
     pub run_seconds: Option<u32>,
-    /// Offline-mode Bedrock server (`host:port`) to connect to on startup.
+    /// Bedrock server (`host:port`) to connect to on startup.
     pub server_address: Option<String>,
-    /// Offline-mode username used for `--server` logins.
+    /// When `false` (default), `--server` uses explicit offline username login.
+    /// When `true`, `--online` enables Microsoft/Xbox Live device-code sign-in.
+    pub online: bool,
+    /// Offline-mode username used for `--server` logins when `online` is `false`.
     pub username: String,
     /// Initial window width in physical pixels.
     pub width: u32,
@@ -132,6 +147,9 @@ pub struct AppConfig {
     /// flag on the command line) has highest priority. Empty means the
     /// clean-room fallback atlas.
     pub pack_sources: Vec<PackSource>,
+    /// Optional directory for the bounded on-disk cache of verified server
+    /// resource packs (`--pack-cache-dir DIR`).
+    pub pack_cache_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -140,11 +158,13 @@ impl Default for AppConfig {
             max_frames: None,
             run_seconds: None,
             server_address: None,
+            online: false,
             username: DEFAULT_OFFLINE_USERNAME.to_string(),
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
             capture_last_frame: false,
             pack_sources: Vec::new(),
+            pack_cache_dir: None,
         }
     }
 }
@@ -155,10 +175,13 @@ impl AppConfig {
     /// `--help` is handled by the binary before calling this; here
     /// `--frames N` (with `N >= 1`), `--run-seconds S` (with `S >= 1`),
     /// `--width W`/`--height H` (with `W/H >= 1`), `--capture`,
-    /// `--server HOST:PORT`, `--username NAME`, repeatable `--pack-dir DIR`,
-    /// and repeatable `--pack-file FILE` are accepted. Pack layers are stored
-    /// in command-line order (first flag = highest priority). `--username`
-    /// requires `--server`, and `--server` requires a `host:port` endpoint.
+    /// `--server HOST:PORT`, `--online`, `--username NAME`, repeatable
+    /// `--pack-dir DIR`, repeatable `--pack-file FILE`, and
+    /// `--pack-cache-dir DIR` are accepted. Pack layers are stored in
+    /// command-line order (first flag = highest priority). `--username`
+    /// requires `--server`, `--online` requires `--server` and cannot be
+    /// combined with `--username`, and `--server` requires a `host:port`
+    /// endpoint.
     ///
     /// # Errors
     ///
@@ -208,6 +231,7 @@ impl AppConfig {
                     validate_server_address(server)?;
                     config.server_address = Some(server.to_string());
                 }
+                "--online" => config.online = true,
                 "--username" => {
                     let value = iter
                         .next()
@@ -264,11 +288,28 @@ impl AppConfig {
                         .pack_sources
                         .push(PackSource::Archive(PathBuf::from(value.as_ref())));
                 }
+                "--pack-cache-dir" => {
+                    let value = iter.next().ok_or_else(|| {
+                        "--pack-cache-dir requires a directory\n{USAGE}".to_string()
+                    })?;
+                    if value.as_ref().is_empty() {
+                        return Err(format!(
+                            "--pack-cache-dir requires a non-empty path\n{USAGE}"
+                        ));
+                    }
+                    config.pack_cache_dir = Some(PathBuf::from(value.as_ref()));
+                }
                 other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
             }
         }
         if username_set && config.server_address.is_none() {
             return Err(format!("--username requires --server\n{USAGE}"));
+        }
+        if config.online && config.server_address.is_none() {
+            return Err(format!("--online requires --server\n{USAGE}"));
+        }
+        if config.online && username_set {
+            return Err(format!("--username cannot be used with --online\n{USAGE}"));
         }
         Ok(config)
     }
@@ -310,7 +351,7 @@ pub enum ClientError {
     Window(winit::error::OsError),
     /// The renderer failed to initialize or render a frame.
     Renderer(RendererError),
-    /// The user-supplied resource-pack terrain atlas failed to load.
+    /// A resource-pack layer, cache, or terrain atlas failed to load.
     Assets(String),
     /// The event loop exited before the window/renderer was ever created.
     NeverResumed,
@@ -418,6 +459,8 @@ struct ClientApp {
     cursor_grab_warned: bool,
     fatal_error: Option<ClientError>,
     last_capture: Option<CapturedFrame>,
+    pack_cache: Option<bol_assets::PackCache>,
+    cli_pack_layers: Vec<bol_assets::PackLayer>,
 }
 
 impl ClientApp {
@@ -443,6 +486,8 @@ impl ClientApp {
             cursor_grab_warned: false,
             fatal_error: None,
             last_capture: None,
+            pack_cache: None,
+            cli_pack_layers: Vec::new(),
         }
     }
 
@@ -459,12 +504,17 @@ impl ClientApp {
         if self.server_worker.is_some() {
             return;
         }
-        let config = ConnectionConfig::offline(server_address, self.config.username.clone());
         let proxy = self.wake_proxy.clone();
         let wake = Box::new(move || {
             let _ = proxy.send_event(());
         });
-        match ServerWorker::spawn(config, wake) {
+        let spawned = if self.config.online {
+            ServerWorker::spawn_online(server_address, AuthTitle::default(), wake)
+        } else {
+            let config = ConnectionConfig::offline(server_address, self.config.username.clone());
+            ServerWorker::spawn(config, wake)
+        };
+        match spawned {
             Ok(worker) => self.server_worker = Some(worker),
             Err(error) => {
                 self.fail(ClientError::ConnectionWorker(error));
@@ -473,7 +523,7 @@ impl ClientApp {
         }
     }
 
-    fn process_server_messages(&mut self) {
+    fn process_server_messages(&mut self, event_loop: &ActiveEventLoop) {
         let mut messages = Vec::new();
         if let Some(worker) = &self.server_worker {
             while let Some(message) = worker.try_recv() {
@@ -482,6 +532,126 @@ impl ClientApp {
         }
         for message in &messages {
             println!("{}", format_server_message(message));
+            if let ServerMessage::DownloadedPacks { packs, .. } = message {
+                self.apply_downloaded_packs(packs, event_loop);
+            }
+        }
+    }
+
+    /// Caches verified server resource packs and rebuilds the layered pack
+    /// stack + terrain atlas (user CLI layers first, then server packs in
+    /// download order). Encrypted or non-resource packs are reported and
+    /// skipped; malformed server archives are reported without aborting the
+    /// connection.
+    fn apply_downloaded_packs(
+        &mut self,
+        packs: &[DownloadedResourcePack],
+        event_loop: &ActiveEventLoop,
+    ) {
+        let mut server_layers = Vec::new();
+        for (index, pack) in packs.iter().enumerate() {
+            let ordinal = index + 1;
+            if let Some(reason) = server_pack_skip_reason(pack) {
+                eprintln!(
+                    "bol-client: server pack {ordinal}: {} version={} skipped: {reason}",
+                    pack.pack_id, pack.version
+                );
+                continue;
+            }
+            let label = format!("{}@{}", pack.pack_id, pack.version);
+            let layer = match bol_assets::PackLayer::from_archive_bytes(label, &pack.data) {
+                Ok(layer) => layer,
+                Err(error) => {
+                    eprintln!(
+                        "bol-client: server pack {ordinal}: {} version={} rejected: {error}",
+                        pack.pack_id, pack.version
+                    );
+                    continue;
+                }
+            };
+            println!(
+                "bol-client: server pack {ordinal}: {} version={} type={} ({} bytes, {} file(s))",
+                pack.pack_id,
+                pack.version,
+                pack.pack_type,
+                pack.data.len(),
+                layer.entry_count()
+            );
+            if let Some(manifest) = layer.manifest() {
+                println!(
+                    "bol-client: server pack {ordinal} manifest: {}",
+                    format_layer_manifest(manifest)
+                );
+            }
+            if let Some(cache) = &self.pack_cache {
+                match cache.store(&pack.data) {
+                    Ok(info) => {
+                        println!(
+                            "bol-client: server pack {ordinal} cache: {} verified entry {} (sha256={}, {} bytes)",
+                            if info.reused { "reused" } else { "stored" },
+                            info.path.display(),
+                            info.sha256,
+                            info.size
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "bol-client: server pack {ordinal} cache error: {error} (using in-memory pack)"
+                        );
+                    }
+                }
+            }
+            server_layers.push(layer);
+        }
+        if server_layers.is_empty() {
+            return;
+        }
+        let mut layers = self.cli_pack_layers.clone();
+        layers.extend(server_layers.iter().cloned());
+        let stack = bol_assets::PackStack::new(layers);
+        let atlas = match bol_assets::build_pack_atlas_from_stack(&stack) {
+            Ok(atlas) => atlas,
+            Err(error) => {
+                eprintln!(
+                    "bol-client: server pack atlas error: {error}; keeping the existing atlas"
+                );
+                return;
+            }
+        };
+        let upload = match self.renderer.as_mut() {
+            Some(renderer) => renderer.upload_terrain_atlas(atlas.width, atlas.height, &atlas.rgba),
+            None => return,
+        };
+        if let Err(error) = upload {
+            self.fail(ClientError::Renderer(error));
+            event_loop.exit();
+            return;
+        }
+        let origin = if self.cli_pack_layers.is_empty() {
+            format!(
+                "{} server pack(s) (highest priority \"{}\")",
+                server_layers.len(),
+                server_layers[0].name
+            )
+        } else {
+            format!(
+                "{} user layer(s) (highest priority \"{}\") + {} server pack(s) (highest priority \"{}\")",
+                self.cli_pack_layers.len(),
+                self.cli_pack_layers[0].name,
+                server_layers.len(),
+                server_layers[0].name
+            )
+        };
+        println!(
+            "bol-client: pack atlas from {origin}: {} tile(s) from pack, {} fallback tile(s)",
+            atlas.pack_tile_count(),
+            atlas.fallback_tile_count(),
+        );
+        for fallback in &atlas.fallbacks {
+            println!(
+                "bol-client: pack atlas fallback {}: {}",
+                fallback.block_id, fallback.reason
+            );
         }
     }
 
@@ -703,6 +873,26 @@ impl ApplicationHandler for ClientApp {
         camera.pitch = INITIAL_CAMERA_PITCH;
         renderer.update_camera(&camera);
 
+        if let Some(cache_dir) = &self.config.pack_cache_dir {
+            match bol_assets::PackCache::new(cache_dir) {
+                Ok(cache) => {
+                    println!(
+                        "bol-client: pack cache: {} (max {} entries, {} bytes/entry, {} bytes total)",
+                        cache.root().display(),
+                        cache.max_entries(),
+                        cache.max_entry_bytes(),
+                        cache.max_total_bytes(),
+                    );
+                    self.pack_cache = Some(cache);
+                }
+                Err(error) => {
+                    self.fail(ClientError::Assets(error.to_string()));
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+
         if !self.config.pack_sources.is_empty() {
             let sources = self.config.pack_sources.clone();
             let mut layers = Vec::with_capacity(sources.len());
@@ -739,7 +929,8 @@ impl ApplicationHandler for ClientApp {
                     }
                 }
             }
-            let stack = bol_assets::PackStack::new(layers);
+            let stack = bol_assets::PackStack::new(layers.clone());
+            self.cli_pack_layers = layers;
             let atlas = match bol_assets::build_pack_atlas_from_stack(&stack) {
                 Ok(atlas) => atlas,
                 Err(error) => {
@@ -820,8 +1011,8 @@ impl ApplicationHandler for ClientApp {
         window.request_redraw();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
-        self.process_server_messages();
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
+        self.process_server_messages(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -866,6 +1057,23 @@ impl ApplicationHandler for ClientApp {
             renderer.update_camera(&camera);
         }
     }
+}
+
+/// Returns a human-readable skip reason when a downloaded server pack cannot
+/// participate in the terrain `PackStack`/atlas.
+fn server_pack_skip_reason(pack: &DownloadedResourcePack) -> Option<String> {
+    if !pack.content_key.is_empty() {
+        return Some(
+            "encrypted pack (content_key set); decryption is not implemented yet".to_owned(),
+        );
+    }
+    if pack.pack_type != RESOURCE_PACK_TYPE_RESOURCES {
+        return Some(format!(
+            "unsupported pack_type {} (only resources type {RESOURCE_PACK_TYPE_RESOURCES} is used for terrain)",
+            pack.pack_type
+        ));
+    }
+    None
 }
 
 /// Formats parsed `manifest.json` metadata for the per-layer client log.
@@ -1024,6 +1232,46 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_online_requires_server_and_forbids_username() {
+        let config = AppConfig::parse_args(["--online", "--server", "127.0.0.1:19132"])
+            .expect("--online with --server is valid");
+        assert!(config.online);
+        assert_eq!(config.server_address.as_deref(), Some("127.0.0.1:19132"));
+        assert_eq!(config.username, DEFAULT_OFFLINE_USERNAME);
+
+        let offline = AppConfig::parse_args(["--server", "127.0.0.1:19132"])
+            .expect("--server without --online remains explicit offline mode");
+        assert!(!offline.online);
+
+        let missing_server =
+            AppConfig::parse_args(["--online"]).expect_err("--online needs --server");
+        assert!(missing_server.contains("--online requires --server"));
+
+        for args in [
+            vec![
+                "--online",
+                "--username",
+                "Alice",
+                "--server",
+                "127.0.0.1:19132",
+            ],
+            vec![
+                "--username",
+                "Alice",
+                "--online",
+                "--server",
+                "127.0.0.1:19132",
+            ],
+        ] {
+            let conflict = AppConfig::parse_args(&args).expect_err("username + online must fail");
+            assert!(
+                conflict.contains("--username cannot be used with --online"),
+                "unexpected error: {conflict}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_args_rejects_bad_server_username_and_run_seconds() {
         for args in [
             vec!["--server"],
@@ -1048,5 +1296,43 @@ mod tests {
                 "args {args:?} must be rejected"
             );
         }
+    }
+    #[test]
+    fn parse_args_accepts_pack_cache_dir_and_rejects_empty() {
+        let config = AppConfig::parse_args(["--pack-cache-dir", "/tmp/bol-pack-cache"])
+            .expect("valid --pack-cache-dir");
+        assert_eq!(
+            config.pack_cache_dir,
+            Some(PathBuf::from("/tmp/bol-pack-cache"))
+        );
+        let error = AppConfig::parse_args(["--pack-cache-dir", ""])
+            .expect_err("empty cache dir must be rejected");
+        assert!(error.contains("--pack-cache-dir requires a non-empty path"));
+    }
+
+    #[test]
+    fn server_pack_skip_reason_flags_encrypted_and_non_resource_packs() {
+        let base = DownloadedResourcePack {
+            pack_id: "pack-a".to_string(),
+            version: "1.0.0".to_string(),
+            content_key: String::new(),
+            pack_type: RESOURCE_PACK_TYPE_RESOURCES,
+            data: vec![1, 2, 3],
+        };
+        assert!(server_pack_skip_reason(&base).is_none());
+        let mut encrypted = base.clone();
+        encrypted.content_key = "c2VjcmV0".to_string();
+        assert!(
+            server_pack_skip_reason(&encrypted)
+                .expect("encrypted skipped")
+                .contains("encrypted pack")
+        );
+        let mut behavior = base;
+        behavior.pack_type = 4;
+        assert!(
+            server_pack_skip_reason(&behavior)
+                .expect("non-resource skipped")
+                .contains("unsupported pack_type 4")
+        );
     }
 }

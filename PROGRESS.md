@@ -5,7 +5,7 @@
 - `bol-session` captures `LevelChunk` packets (bounded queue 4096, `take_chunks`/`pending_chunks`) + the `StartGame` spawn pose; re-exports `LevelChunk` + request sentinels (client layer edges unchanged).
 - `bol-world`: `chunk_from_network_payload` assembles full `ChunkColumn`s from network payloads (SubChunk records via new `SubChunk::decode_prefix`, tag-less `Data3D` via new `Data3D::decode_prefix`, Network LE NBT block entities); `ByteReader::advance`; `ChunkError::NetworkPayloadTruncated`.
 - Client-facing drain is NOT in this increment: the old standalone `--server` connect mode was superseded by M1-001's `ClientConnection` and removed; decoded columns reach the renderer in M2 step two via `ClientConnection::take_chunks`.
-- **Local execution: 27/27 bol-world tests pass** on the std-only rustc chain (codec -> nbt -> world; pypi rustc 1.101 + gold linker). Session verified by CI + local stub type-check; evidence `EV-053`.
+- **Local execution: 27/27 bol-world tests pass** on the std-only rustc chain (codec -> nbt -> world; pypi rustc 1.101 + gold linker). Session verified by CI + local stub type-check; evidence `EV-059`.
 - LevelChunk wire layout itself still awaits live-BDS confirmation (UNK-005 family). Next: M2 step two — attach columns to the renderer (unify connect + windowed loops).
 
 
@@ -514,3 +514,41 @@ Searched for a historical `gophertunnel` tag/commit pinned to protocol 766 (1.21
 - **Docs synced:** `EV-051`, `EV-052`, task-registry `M1-004` (`READY_FOR_INTEGRATION`), parity matrix SYS-01/03/08/17 (`bol-client` 39 lib + 6 integration), roadmap (`ADR-0009`, evidence range), README status, workspace architecture, HANDOVER.
 - **Checks:** `bol-session` 4 unit + 2 integration; `bol-client` 39 lib + 6 integration; fmt + workspace clippy `-D warnings`; full `tools/verify.sh` all 11 stages passed in 81s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-004.log`). Earlier verify attempts hit pre-existing X11 capture/pointer flake plus one transient SIGSEGV in a smoke subprocess, resolved by `EV-052`/rerun.
 - **Next:** commit/push/PR for M1-004; merge when CI green; docs sync `INTEGRATED`; then `M1-007` client pack cache + `PackStack`/atlas consumption.
+
+## 2026-12-30 — M1-004 merged (PR #60)
+
+- `feat/m1-004-client-server-flow` pushed; PR #60 opened; CI checks (`check` x2, `build`) passed; merged as `3b3e66f`; remote/local branch deleted; `main` fast-forwarded.
+- Full `tools/verify.sh` passed all 11 stages in 81s on the feature branch (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-m1-004.log`).
+- Task-registry `M1-004` marked `INTEGRATED`; docs/status sync branch `docs/m1-004-integrated`; next task `M1-007` (client pack on-disk cache + `PackStack`/atlas consumption).
+- Merged tree on `main@00bc34f` re-verified with `tools/verify.sh` all 11 stages PASS in 46s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-004.log`); earlier two runs hit a transient `SIGSEGV` in `bol-render --test material_passes` (passed standalone), consistent with prior GL/window flake.
+
+## 2026-12-30 — M1-007 client resource-pack cache + PackStack/atlas consumption
+
+- **Branch:** `feat/m1-007-client-packs` off `main@00bc34f`.
+- **`bol-assets`:** new `pack_cache.rs` (`PackCache`, `CachedPackInfo`, default bounds 64 entries/256 MiB per entry/512 MiB total; content-addressed `<sha256>.mcpack`; verify/reuse, atomic write, eviction, corruption deletion, symlink refusal) with `sha2 = 0.11` dep (already in lockfile, no layer change); 4 new unit tests (`bol-assets` 38 unit).
+- **`bol-session` test support:** `FakeBedrockServer::start_with_pack(bytes)` serves caller-provided synthetic pack archives.
+- **`bol-client` worker/UI:** `ServerMessage::DownloadedPacks` from `take_downloaded_resource_packs()`; `--pack-cache-dir DIR`; `apply_downloaded_packs` skips encrypted/non-resource packs with logs, parses `PackLayer::from_archive_bytes` (malformed reported nonfatally), caches verified bytes (`stored`/`reused`), combines CLI layers + server layers into `PackStack`, rebuilds/uploads terrain atlas; 41 lib unit (2 new) + 5 `run_smoke` + 2 `server_smoke` (new real-window two-run cache/atlas test).
+- **Docs synced:** task-registry `M1-007` `READY_FOR_INTEGRATION`, `EV-053`, workspace architecture (`sha2` dep note), parity SYS-08/09/17, roadmap, README, HANDOVER.
+- **Checks:** fmt clean; workspace clippy `-D warnings` clean; full `tools/verify.sh` all 11 stages passed in 43s (`VERIFY_EXIT=0`, log `/tmp/opencode/bol-verify-m1-007.log`).
+- **Next:** commit/push/PR for M1-007, merge when CI green, docs sync `INTEGRATED`, then M1-005 (Microsoft auth with injectable transport) and M1-006 (blocked on official BDS).
+
+## 2026-12-30 — M1-007 merged (PR #62)
+
+- `feat/m1-007-client-packs` pushed; PR #62 opened; CI checks (`check` x2, `build`) passed; merged as `3bd97d5`; remote/local branch deleted; `main` fast-forwarded.
+- Merged tree on `main@3bd97d5` re-verified with `tools/verify.sh` all 11 stages PASS in 144s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-007.log`).
+- Task-registry `M1-007` marked `INTEGRATED`; docs/status sync branch `docs/m1-007-integrated`; next task `M1-005` (legitimate Microsoft/Xbox Live device-code auth with injectable transport; live login needs user interaction), `M1-006` official BDS acceptance blocked on server.
+
+## 2026-12-31 — M1-005 Microsoft/Xbox Live device-code authentication
+
+- **Branch:** `feat/m1-005-microsoft-auth` off `main@0ead72d` (ADR-0005).
+- **`bol-auth`:** injectable `HttpTransport` (production `ureq`+rustls HTTPS-only, redirects disabled, timeouts; redacted zeroizing request/response), `CredentialStore` (Linux Secret Service via pure-Rust `keyring`; in-memory test double), `ProofKey` (P-256 JWK + FILETIME P1363 `ProofOfPossession` request signatures), shared `client_data` builder, Live Connect device-code + refresh-token OAuth with cancellation/deadline/rotation, P-256-signed XBL device/user/title/XSTS, `multiplayer.minecraft.net/authentication` chain fetch, Mojang-root-validated 3-link chain preparation + matching ES384 `clientData`, up to 2 chain-fetch retries with forced refresh, cached invalid/expired refresh fallback to device code, typed redacted `AuthError`s; 29 unit tests (15 `microsoft.rs`, 4 `online.rs`, 2 each `http`/`proof_key`/`credential_store`, 2 `jwt`, 1 `keys`, 1 `offline`).
+- **`bol-session`:** `GameClientSession::new_online` + shared `LoginMaterial`, `ConnectionConfig::online` reusing the session P-384 keypair/device UUID, `OnlineAuthenticator` production/custom-component wrapper, fake-server report captures raw login chain/`clientData`; 4 unit + 4 integration tests (3-link chain + `clientData` signed by matching keypair over real loopback UDP; offline-mode/missing-material rejection).
+- **`bol-client`:** explicit `--online` flag (requires `--server`, conflicts with `--username`, explicit offline mode otherwise), background worker authenticates via device-code prompt then connects; cancellation on shutdown; `AuthFailed` logged with no offline fallback; 44 lib (3 new) + 5 `run_smoke` + 2 `server_smoke` tests.
+- **Docs:** `EV-054`; parity SYS-02/03/04/08/17; task-registry `M1-005`; roadmap; README; workspace architecture; `UNK-010` partial update; HANDOVER.
+- **Checks:** fmt clean, workspace clippy `-D warnings` clean; `bol-auth` 29, `bol-session` 4+4, `bol-client` 44 lib pass.
+
+## 2026-12-31 — M1-005 merged (PR #64)
+
+- `feat/m1-005-microsoft-auth` pushed; PR #64 opened; CI `check` x2 + `build` passed; merged as `44f79bc`; remote/local branch deleted; `main` fast-forwarded.
+- Merged tree on `main@44f79bc` re-verified with `tools/verify.sh` all 11 stages PASS in 101s (`VERIFY_EXIT=0`, `/tmp/opencode/bol-verify-main-m1-005.log`).
+- Docs sync `docs/m1-005-integrated`: task-registry `INTEGRATED`; HANDOVER/README/roadmap updated. Next: live Microsoft sign-in requires the user's legitimate account (`bol-client --online --server ...`); `M1-006` official BDS acceptance blocked pending user-supplied BDS/endpoint.

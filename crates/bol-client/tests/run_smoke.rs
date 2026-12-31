@@ -106,6 +106,16 @@ fn client_binary_help_and_bad_args_need_no_window() {
         file_stderr.contains("--pack-file requires an archive path"),
         "expected --pack-file usage error, got:\n{file_stderr}"
     );
+    let missing_cache = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .arg("--pack-cache-dir")
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(!missing_cache.status.success());
+    let cache_stderr = String::from_utf8_lossy(&missing_cache.stderr);
+    assert!(
+        cache_stderr.contains("--pack-cache-dir requires a directory"),
+        "expected --pack-cache-dir usage error, got:\n{cache_stderr}"
+    );
     let bad_server = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .args(["--server", "localhost"])
         .output()
@@ -132,6 +142,40 @@ fn client_binary_help_and_bad_args_need_no_window() {
     assert!(
         orphan_stderr.contains("--username requires --server"),
         "expected --username usage error, got:\n{orphan_stderr}"
+    );
+
+    let orphan_online = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .arg("--online")
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !orphan_online.status.success(),
+        "--online without --server must fail"
+    );
+    let orphan_online_stderr = String::from_utf8_lossy(&orphan_online.stderr);
+    assert!(
+        orphan_online_stderr.contains("--online requires --server"),
+        "expected --online usage error, got:\n{orphan_online_stderr}"
+    );
+
+    let online_username_conflict = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args([
+            "--online",
+            "--username",
+            "Alice",
+            "--server",
+            "127.0.0.1:19132",
+        ])
+        .output()
+        .expect("bol-client binary must spawn");
+    assert!(
+        !online_username_conflict.status.success(),
+        "--online with --username must fail"
+    );
+    let conflict_stderr = String::from_utf8_lossy(&online_username_conflict.stderr);
+    assert!(
+        conflict_stderr.contains("--username cannot be used with --online"),
+        "expected online/username conflict error, got:\n{conflict_stderr}"
     );
 
     for flag in ["--pack-dir", "--pack-file"] {

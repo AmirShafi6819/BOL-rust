@@ -3,6 +3,7 @@
 //! Never use this as a silent fallback when Microsoft/Xbox Live authentication fails.
 
 use crate::Result;
+use crate::client_data::{ClientDataParams, build_client_data_jwt};
 use crate::jwt::sign_es384_jwt;
 use crate::keys::SessionKeyPair;
 use bol_core::TargetVersion;
@@ -67,34 +68,6 @@ struct OfflineChainClaims<'a> {
     extra_data: OfflineExtraData<'a>,
 }
 
-#[derive(Serialize)]
-struct ClientDataClaims<'a> {
-    #[serde(rename = "ClientRandomId")]
-    client_random_id: i64,
-    #[serde(rename = "CurrentInputMode")]
-    current_input_mode: i32,
-    #[serde(rename = "DefaultInputMode")]
-    default_input_mode: i32,
-    #[serde(rename = "DeviceId")]
-    device_id: String,
-    #[serde(rename = "DeviceModel")]
-    device_model: &'static str,
-    #[serde(rename = "DeviceOS")]
-    device_os: i32,
-    #[serde(rename = "GameVersion")]
-    game_version: &'a str,
-    #[serde(rename = "GuiScale")]
-    gui_scale: i32,
-    #[serde(rename = "LanguageCode")]
-    language_code: &'a str,
-    #[serde(rename = "SelfSignedId")]
-    self_signed_id: String,
-    #[serde(rename = "ServerAddress")]
-    server_address: &'a str,
-    #[serde(rename = "UIProfile")]
-    ui_profile: i32,
-}
-
 /// Builds a self-signed ES384 login bundle for `online-mode=false` servers.
 pub fn build_offline_login(
     keypair: &SessionKeyPair,
@@ -123,21 +96,21 @@ pub fn build_offline_login(
     })
     .map_err(|e| crate::AuthError::Json(e.to_string()))?;
 
-    let client_claims = ClientDataClaims {
-        client_random_id: req.client_random_id,
-        current_input_mode: 1, // Keyboard & Mouse
-        default_input_mode: 1,
-        device_id: req.device_id.simple().to_string(),
-        device_model: "BOL-rust Linux",
-        device_os: 7, // Windows 10/Desktop enum value used for widest server compat (see UNK-010)
-        game_version: req.version.as_str(),
-        gui_scale: 0,
-        language_code: req.language_code,
-        self_signed_id: offline_uuid.to_string(),
-        server_address: req.server_address,
-        ui_profile: 0, // Classic
-    };
-    let client_data_jwt = sign_es384_jwt(keypair, &client_claims)?;
+    let offline_uuid_str = offline_uuid.to_string();
+    let client_data_jwt = build_client_data_jwt(
+        keypair,
+        &ClientDataParams {
+            device_id: req.device_id,
+            client_random_id: req.client_random_id,
+            // Windows 10/Desktop enum value used for widest offline server compat (see UNK-010).
+            device_os: 7,
+            game_version: req.version.as_str(),
+            language_code: req.language_code,
+            self_signed_id: &offline_uuid_str,
+            server_address: req.server_address,
+            third_party_name: None,
+        },
+    )?;
     Ok(OfflineLoginBundle {
         chain_json,
         client_data_jwt,
