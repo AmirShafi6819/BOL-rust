@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-005 merged + integration docs sync
+
+- **Merged:** PR #75 (`feat/m2-005-sky-shading-fog`) merged as `d01bbed` after two review rounds: Round 1 normalized BGRA/RGBA capture channels from `CapturedFrame::format` in the `renderer_api` helpers; Round 2 clean. CI green.
+- **Merged-main verification:** full 11-stage `tools/verify.sh` passed on `d01bbed` in 83s, 456 tests (`/tmp/verify-main-m2-005.log`).
+- **Docs sync (`docs/m2-005-integrated`):** task-registry `M2-005` -> `INTEGRATED` with merged PR #75; HANDOVER rewritten for M2 through `M2-005` (main verified at `d01bbed`); README/roadmap/PROGRESS updated; evidence `EV-064` current; parity `SYS-08` updated for sky/shading/fog captures.
+- **Next:** M2 non-cube block models/states (sub-block vertex precision), biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`); `M1-006` official BDS acceptance remains blocked; live Microsoft sign-in remains user-interactive.
+
+
 ## 2026-12-31 — M2-005: sky clear color, directional face shading, and distance fog
 
 - **Renderer:** `SkySettings` (`clear_color`, `fog_color`, `fog_start`, `fog_end`, `fog_enabled`) + `Renderer::sky_settings`/`set_sky_settings`; scene/blit passes use the configured clear color (default black `CLEAR_COLOR` for tests) with clean-room daylight `SKY_CLEAR_COLOR` `(0.47, 0.65, 0.91)`. `CameraUniform` carries world-space eye position + fog color/range (`set_fog` disables non-finite/non-positive spans).
