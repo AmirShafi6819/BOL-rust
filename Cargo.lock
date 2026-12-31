@@ -434,6 +434,7 @@ name = "bol-client"
 version = "0.1.0"
 dependencies = [
  "bol-assets",
+ "bol-core",
  "bol-mesh",
  "bol-render",
  "bol-session",

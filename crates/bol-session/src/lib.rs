@@ -84,6 +84,16 @@ pub enum SessionError {
     /// is expected to drain with [`GameClientSession::take_chunks`] (or the
     /// [`crate::ClientConnection`] equivalent) every poll.
     ChunkQueueOverflow,
+    /// The pending chunk queue exceeded [`MAX_PENDING_CHUNK_BYTES`] of retained
+    /// raw payload bytes before enqueueing another chunk.
+    ChunkQueueBytesExceeded {
+        /// Raw payload bytes already buffered.
+        pending_bytes: usize,
+        /// Raw payload bytes of the rejected incoming chunk.
+        incoming_bytes: usize,
+        /// Maximum retained raw payload bytes.
+        limit: usize,
+    },
 }
 
 impl From<ProtocolError> for SessionError {
@@ -112,6 +122,14 @@ impl fmt::Display for SessionError {
             Self::ChunkQueueOverflow => {
                 f.write_str("pending chunk queue overflowed; drain take_chunks more often")
             }
+            Self::ChunkQueueBytesExceeded {
+                pending_bytes,
+                incoming_bytes,
+                limit,
+            } => write!(
+                f,
+                "pending chunk payload bytes exceeded limit: {pending_bytes} + {incoming_bytes} > {limit}"
+            ),
         }
     }
 }
@@ -225,6 +243,11 @@ pub enum GameSessionPhase {
 /// [`GameClientSession::take_chunks`] drain (bounded memory; a real BDS
 /// sends a few hundred chunks per spawn at radius 8-16).
 pub const MAX_PENDING_CHUNKS: usize = 4096;
+/// Upper bound on retained raw `LevelChunk` payload bytes awaiting the
+/// caller's [`GameClientSession::take_chunks`] drain (`64 MiB`). Enforced
+/// before enqueueing so a malicious or oversized stream cannot retain
+/// gigabytes in the queue; draining resets the accounting.
+pub const MAX_PENDING_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 enum SessionLogin {
@@ -253,6 +276,8 @@ pub struct GameClientSession {
     /// Buffered `LevelChunk` packets (Spawning/Playing), drained by the
     /// caller through [`GameClientSession::take_chunks`] (`M2-001`).
     chunks: Vec<LevelChunk>,
+    /// Total raw payload bytes of [`Self::chunks`].
+    chunk_bytes: usize,
 }
 
 impl fmt::Debug for GameClientSession {
@@ -345,6 +370,7 @@ impl GameClientSession {
             max_chunk_radius: 16,
             local_runtime_id: 1,
             chunks: Vec::new(),
+            chunk_bytes: 0,
         }
     }
 
@@ -384,6 +410,7 @@ impl GameClientSession {
     /// Drains every buffered `LevelChunk` packet (`M2-001`); call once per
     /// poll — real servers stream a few hundred chunks at spawn.
     pub fn take_chunks(&mut self) -> Vec<LevelChunk> {
+        self.chunk_bytes = 0;
         mem::take(&mut self.chunks)
     }
 
@@ -391,6 +418,12 @@ impl GameClientSession {
     #[must_use]
     pub fn pending_chunks(&self) -> usize {
         self.chunks.len()
+    }
+
+    /// Total raw payload bytes of the buffered `LevelChunk` packets.
+    #[must_use]
+    pub fn pending_chunk_bytes(&self) -> usize {
+        self.chunk_bytes
     }
 
     /// Returns the encoded initial `RequestNetworkSettings` batch (`0xFE...`, no comp byte).
@@ -620,6 +653,22 @@ impl GameClientSession {
                     if self.chunks.len() >= MAX_PENDING_CHUNKS {
                         return Err(SessionError::ChunkQueueOverflow);
                     }
+                    let incoming_bytes = chunk.raw_payload.len();
+                    let Some(next_bytes) = self.chunk_bytes.checked_add(incoming_bytes) else {
+                        return Err(SessionError::ChunkQueueBytesExceeded {
+                            pending_bytes: self.chunk_bytes,
+                            incoming_bytes,
+                            limit: MAX_PENDING_CHUNK_BYTES,
+                        });
+                    };
+                    if next_bytes > MAX_PENDING_CHUNK_BYTES {
+                        return Err(SessionError::ChunkQueueBytesExceeded {
+                            pending_bytes: self.chunk_bytes,
+                            incoming_bytes,
+                            limit: MAX_PENDING_CHUNK_BYTES,
+                        });
+                    }
+                    self.chunk_bytes = next_bytes;
                     self.chunks.push(chunk);
                 }
                 _ => {}
@@ -1212,11 +1261,47 @@ mod tests {
             .unwrap();
         assert!(outcome.events.is_empty(), "chunks carry no session event");
         assert_eq!(client.pending_chunks(), 1);
+        assert_eq!(client.pending_chunk_bytes(), 2);
         let drained = client.take_chunks();
         assert_eq!(client.pending_chunks(), 0);
+        assert_eq!(client.pending_chunk_bytes(), 0);
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].position, [5, -3]);
         assert_eq!(drained[0].raw_payload, vec![0xAB, 0xCD]);
+
+        // 10. Aggregate payload byte budget is enforced before enqueueing and
+        // resets when drained.
+        client.chunk_bytes = MAX_PENDING_CHUNK_BYTES - 1;
+        let overflow = LevelChunk {
+            position: [6, -3],
+            dimension: 0,
+            sub_chunk_count: 1,
+            highest_sub_chunk: None,
+            cache_enabled: false,
+            blob_hashes: Vec::new(),
+            raw_payload: vec![0xAA, 0xBB],
+        };
+        let s8 = server_batch.encode_batch(&[&overflow.encode()]).unwrap();
+        assert_eq!(
+            client.handle_game_payload_events(&s8, 1_700_000_007),
+            Err(SessionError::ChunkQueueBytesExceeded {
+                pending_bytes: MAX_PENDING_CHUNK_BYTES - 1,
+                incoming_bytes: 2,
+                limit: MAX_PENDING_CHUNK_BYTES,
+            })
+        );
+        assert_eq!(client.pending_chunks(), 0);
+        assert_eq!(client.pending_chunk_bytes(), MAX_PENDING_CHUNK_BYTES - 1);
+        client.chunk_bytes = 0;
+        let accepted = client
+            .handle_game_payload_events(&s8, 1_700_000_008)
+            .unwrap();
+        assert!(accepted.events.is_empty());
+        assert_eq!(client.pending_chunks(), 1);
+        assert_eq!(client.pending_chunk_bytes(), 2);
+        let drained = client.take_chunks();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(client.pending_chunk_bytes(), 0);
     }
 
     #[test]

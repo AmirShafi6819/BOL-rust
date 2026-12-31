@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use bol_session::{
     AuthError, AuthTitle, ClientConnection, ConnectionConfig, ConnectionEvent, DeviceCodePrompt,
-    DownloadedResourcePack, GameSessionEvent, OnlineAuthMaterial, OnlineAuthenticator,
+    DownloadedResourcePack, GameSessionEvent, LevelChunk, OnlineAuthMaterial, OnlineAuthenticator,
     TargetVersion,
 };
 
@@ -73,6 +73,14 @@ pub enum ServerMessage {
         attempt: u32,
         /// Verified pack archives in download order.
         packs: Vec<DownloadedResourcePack>,
+    },
+    /// Streamed `LevelChunk` packets drained from the session so the UI can
+    /// assemble world columns (bounded by the session queue limits).
+    Chunks {
+        /// Attempt number that received the chunks.
+        attempt: u32,
+        /// Streamed chunk packets in receive order.
+        chunks: Vec<LevelChunk>,
     },
     /// An attempt failed before or during polling and a retry was scheduled.
     AttemptFailed {
@@ -143,6 +151,13 @@ pub fn format_server_message(message: &ServerMessage) -> String {
             format!(
                 "bol-client: server: [attempt {attempt}] delivered {} verified resource pack(s): {summary}",
                 packs.len()
+            )
+        }
+        ServerMessage::Chunks { attempt, chunks } => {
+            let payload_bytes: usize = chunks.iter().map(|chunk| chunk.raw_payload.len()).sum();
+            format!(
+                "bol-client: server: [attempt {attempt}] received {} chunk packet(s) ({payload_bytes} payload bytes)",
+                chunks.len()
             )
         }
         ServerMessage::AttemptFailed {
@@ -506,6 +521,16 @@ fn run_connection_loop(
                     {
                         return;
                     }
+                    let chunks = connection.take_chunks();
+                    if !chunks.is_empty()
+                        && !send_message(
+                            &messages,
+                            &wake,
+                            ServerMessage::Chunks { attempt, chunks },
+                        )
+                    {
+                        return;
+                    }
                     if disconnected {
                         let delay = retry_delay;
                         retry_delay = next_retry_delay(retry_delay);
@@ -683,6 +708,22 @@ mod tests {
                 server: "127.0.0.1:19132".to_string(),
             }),
             "bol-client: server: attempt 1 connecting to 127.0.0.1:19132 as Microsoft/Xbox Live online user"
+        );
+        let chunk_message = ServerMessage::Chunks {
+            attempt: 2,
+            chunks: vec![LevelChunk {
+                position: [1, -2],
+                dimension: 0,
+                sub_chunk_count: 1,
+                highest_sub_chunk: None,
+                cache_enabled: false,
+                blob_hashes: Vec::new(),
+                raw_payload: vec![0xAA, 0xBB, 0xCC],
+            }],
+        };
+        assert_eq!(
+            format_server_message(&chunk_message),
+            "bol-client: server: [attempt 2] received 1 chunk packet(s) (3 payload bytes)"
         );
         assert_eq!(
             format_server_message(&ServerMessage::ShuttingDown),

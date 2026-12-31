@@ -381,3 +381,95 @@ fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes());
     out
 }
+
+/// Builds a minimal protocol-766 network `LevelChunk` payload (one uniform
+/// air subchunk, 24 uniform biome sections, no block entities) using the
+/// real `bol-world` network encoder. Clean-room synthetic data only.
+fn synthetic_chunk_payload() -> Vec<u8> {
+    let mut column = bol_world::ChunkColumn::new(
+        bol_world::CHUNK_VERSION_1_21_40,
+        bol_core::ChunkPos::new(0, 0),
+        bol_core::DimensionId::Overworld,
+    )
+    .expect("valid chunk column");
+    let subchunk = bol_world::SubChunk {
+        version: 8,
+        subchunk_y: None,
+        layers: vec![bol_world::PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 0,
+            palette: vec![bol_world::PaletteEntry::Runtime(0)],
+            indices: vec![0; bol_world::SUBCHUNK_VOLUME],
+        }],
+    };
+    column.set_subchunk(-4, subchunk).expect("section -4");
+    column.data3d = Some(bol_world::Data3D {
+        heightmap: [0; 256],
+        sections: vec![bol_world::BiomeSection::uniform(1); bol_world::BIOME_SECTION_COUNT],
+    });
+    column.encode_network_payload().expect("network payload")
+}
+
+#[test]
+fn client_drains_and_decodes_streamed_server_chunks() {
+    if !has_display_server() {
+        eprintln!("no display server available in this environment; skipping");
+        return;
+    }
+    let server = FakeBedrockServer::start_with_chunk(synthetic_chunk_payload())
+        .expect("start fake loopback server");
+    let server_address = server.address().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
+        .args([
+            "--server",
+            &server_address,
+            "--username",
+            "BolChunkSmoke",
+            "--run-seconds",
+            "2",
+            "--width",
+            "96",
+            "--height",
+            "96",
+        ])
+        .output()
+        .expect("bol-client binary must spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report = match server.join() {
+        Ok(report) => report,
+        Err(error) => panic!(
+            "fake loopback server failed: {error}
+status={:?}
+stdout={stdout}
+stderr={stderr}",
+            output.status
+        ),
+    };
+    assert!(
+        output.status.success(),
+        "bol-client --server failed: status={:?}
+stdout={stdout}
+stderr={stderr}",
+        output.status
+    );
+    assert!(report.chunk_sent, "fake server must stream a chunk");
+    for expected in [
+        "received 1 chunk packet(s)",
+        "bol-client: chunks: decoded 1 of 1 received (0 skipped sentinel, 0 failed; 1 subchunk(s), 0 block entity(ies)",
+        "1 stored)",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing expected chunk log {expected:?} in stdout:
+{stdout}
+stderr:
+{stderr}"
+        );
+    }
+    assert!(
+        stderr.is_empty(),
+        "expected no stderr from chunk smoke run, got:
+{stderr}"
+    );
+}

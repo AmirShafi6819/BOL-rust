@@ -20,6 +20,8 @@ bol-mesh = { path = "../bol-mesh" }
 bol-world = { path = "../bol-world" }
 # Optional user-supplied resource-pack terrain atlas (PNG decode + pack loader).
 bol-assets = { path = "../bol-assets" }
+# World coordinate/dimension types for streamed server chunks.
+bol-core = { path = "../bol-core" }
 # Live offline server connection driver (M1-004; ADR-0009).
 bol-session = { path = "../bol-session" }
 # Vector math for camera-relative movement (same version as bol-render).
