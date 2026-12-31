@@ -25,6 +25,11 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+/// Drain buffered chunks once this many raw payload bytes accumulate during a
+/// single poll, keeping the session below `MAX_PENDING_CHUNK_BYTES` even when
+/// chunk-only datagrams arrive continuously.
+const CHUNK_DRAIN_THRESHOLD_BYTES: usize = crate::MAX_PENDING_CHUNK_BYTES / 2;
+
 /// Configuration for a [`ClientConnection`].
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
@@ -421,6 +426,11 @@ impl ClientConnection {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(ConnectionError::Io(error)),
                 }
+                if Instant::now() >= deadline
+                    || self.game.pending_chunk_bytes() >= CHUNK_DRAIN_THRESHOLD_BYTES
+                {
+                    break;
+                }
             }
 
             // Flush ACKs generated for datagrams just received in this step.
@@ -429,7 +439,10 @@ impl ClientConnection {
             self.raknet.tick(now_ms, &mut flush_events);
             self.process_raknet_events(flush_events, &mut out)?;
 
-            if !out.is_empty() || self.disconnected {
+            if !out.is_empty()
+                || self.disconnected
+                || self.game.pending_chunk_bytes() >= CHUNK_DRAIN_THRESHOLD_BYTES
+            {
                 return Ok(out);
             }
             let now = Instant::now();
@@ -465,6 +478,25 @@ impl ClientConnection {
         let mut ignored = Vec::new();
         self.process_raknet_events(events, &mut ignored)?;
         Ok(())
+    }
+
+    /// Drains `LevelChunk` packets buffered by the game session
+    /// (`M2-001`); call once per poll loop.
+    pub fn take_chunks(&mut self) -> Vec<crate::LevelChunk> {
+        self.game.take_chunks()
+    }
+
+    /// Number of `LevelChunk` packets currently buffered.
+    #[must_use]
+    pub fn pending_chunks(&self) -> usize {
+        self.game.pending_chunks()
+    }
+
+    /// Raw payload bytes currently buffered across pending `LevelChunk`
+    /// packets.
+    #[must_use]
+    pub fn pending_chunk_bytes(&self) -> usize {
+        self.game.pending_chunk_bytes()
     }
 
     /// Sends a RakNet disconnection notification and marks the connection closed.

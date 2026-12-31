@@ -27,7 +27,8 @@ pub use actors::{
 pub use chunk::{
     CHUNK_VERSION_1_18_30, CHUNK_VERSION_1_21_40, ChunkColumn, ChunkError, ChunkFinalization,
     ChunkRecordError, ChunkRecordStore, ChunkRecordWrite, MAX_BLOCK_ENTITIES_BYTES, MAX_SUBCHUNK_Y,
-    MIN_SUBCHUNK_Y, SUBCHUNK_SECTION_COUNT, delete_chunk, load_chunk, store_chunk,
+    MIN_SUBCHUNK_Y, SUBCHUNK_SECTION_COUNT, chunk_from_network_payload, delete_chunk, load_chunk,
+    store_chunk,
 };
 pub use data3d::{
     BIOME_SECTION_COUNT, BIOME_SENTINEL_BPB, BiomeSection, Data3D, Data3DError, HEIGHTMAP_BYTES,
@@ -50,4 +51,6 @@ pub use storage::{
     WORLD_DB_DIR_NAME, WorldDirectory, WorldDirectoryError, WorldInfo, WorldList, WorldStore,
     is_valid_world_dir, list_worlds,
 };
-pub use subchunk::{PalettedStorage, SUBCHUNK_VOLUME, SubChunk, SubChunkError, yzx_index};
+pub use subchunk::{
+    PaletteEntry, PalettedStorage, SUBCHUNK_VOLUME, SubChunk, SubChunkError, yzx_index,
+};

@@ -40,6 +40,24 @@ impl<'a> ByteReader<'a> {
         &self.data[self.pos..]
     }
 
+    /// Skips `n` unread bytes (for framing formats where a sub-decoder
+    /// consumed a variable-length prefix of [`Self::rest`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::UnexpectedEof`] when `n` exceeds the unread bytes.
+    pub fn advance(&mut self, n: usize) -> Result<()> {
+        let remaining = self.remaining();
+        if n > remaining {
+            return Err(CodecError::UnexpectedEof {
+                needed: n,
+                remaining,
+            });
+        }
+        self.pos += n;
+        Ok(())
+    }
+
     /// Reads an exact slice of `len` bytes without copying.
     pub fn read_slice(&mut self, len: usize) -> Result<&'a [u8]> {
         let remaining = self.remaining();

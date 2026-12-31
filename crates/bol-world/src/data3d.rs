@@ -14,6 +14,7 @@
 //! - Decoding ends exactly at the end of section 24 (no trailing bytes).
 
 use bol_codec::{ByteReader, ByteWriter, CodecError};
+use bol_core::DimensionId;
 use std::fmt;
 
 use crate::subchunk::{SUBCHUNK_VOLUME, VALID_BPB, yzx_index};
@@ -250,6 +251,129 @@ impl BiomeSection {
         })
     }
 
+    /// Decodes one network biome palette section (`LevelChunk` payload).
+    ///
+    /// Verified against pinned PMMP `5.24.0`
+    /// `ChunkSerializer::serializeBiomePalette`: one header byte
+    /// `(bpb << 1) | runtime_bit`, packed YZX `u32 LE` words when `bpb > 0`,
+    /// a zigzag-varint palette count when `bpb > 0`, and zigzag-varint biome
+    /// IDs (no disk heightmap and no fixed-width `i32 LE` palette).
+    pub fn decode_network(r: &mut ByteReader<'_>, section: usize) -> Result<Self, Data3DError> {
+        let header = r.read_u8()?;
+        let bpb = header >> 1;
+        if !VALID_BPB.contains(&bpb) {
+            return Err(Data3DError::InvalidBitsPerBlock(bpb));
+        }
+
+        let indices = if bpb == 0 {
+            vec![0u16; SUBCHUNK_VOLUME]
+        } else {
+            let blocks_per_word = 32usize / usize::from(bpb);
+            let mask = (1u32 << bpb) - 1;
+            let mut out = Vec::with_capacity(SUBCHUNK_VOLUME);
+            for _ in 0..Self::words_for(bpb) {
+                let word = r.read_u32_le()?;
+                for slot in 0..blocks_per_word {
+                    if out.len() == SUBCHUNK_VOLUME {
+                        break;
+                    }
+                    out.push(((word >> (slot * usize::from(bpb))) & mask) as u16);
+                }
+            }
+            out
+        };
+
+        let palette_len = if bpb == 0 {
+            1
+        } else {
+            let raw = r.read_var_i32()?;
+            let max = Self::max_palette_len(bpb);
+            if raw <= 0 || raw as usize > max {
+                return Err(Data3DError::InvalidPaletteLength {
+                    section,
+                    length: raw,
+                });
+            }
+            raw as usize
+        };
+        let mut palette = Vec::with_capacity(palette_len.min(64));
+        for _ in 0..palette_len {
+            palette.push(r.read_var_i32()?);
+        }
+        for &index in &indices {
+            if usize::from(index) >= palette.len() {
+                return Err(Data3DError::InvalidPaletteIndex {
+                    section,
+                    index: u32::from(index),
+                    palette_len: palette.len(),
+                });
+            }
+        }
+        Ok(Self {
+            bits_per_block: bpb,
+            palette,
+            indices,
+        })
+    }
+
+    /// Encodes this section in network biome-palette form (runtime flag set,
+    /// zigzag-varint palette count and IDs).
+    pub fn encode_network(&self, w: &mut ByteWriter, section: usize) -> Result<(), Data3DError> {
+        let bpb = self.bits_per_block;
+        if !VALID_BPB.contains(&bpb) {
+            return Err(Data3DError::InvalidBitsPerBlock(bpb));
+        }
+        if self.indices.len() != SUBCHUNK_VOLUME {
+            return Err(Data3DError::InvalidIndexCount {
+                section,
+                count: self.indices.len(),
+            });
+        }
+        let max = Self::max_palette_len(bpb);
+        if self.palette.is_empty() || self.palette.len() > max {
+            return Err(Data3DError::InvalidPaletteLength {
+                section,
+                length: self.palette.len() as i32,
+            });
+        }
+        let max_index = if bpb == 16 {
+            u32::from(u16::MAX)
+        } else {
+            (1u32 << bpb) - 1
+        };
+        for &index in &self.indices {
+            if u32::from(index) > max_index || usize::from(index) >= self.palette.len() {
+                return Err(Data3DError::InvalidPaletteIndex {
+                    section,
+                    index: u32::from(index),
+                    palette_len: self.palette.len(),
+                });
+            }
+        }
+
+        w.write_u8((bpb << 1) | 1);
+        if bpb > 0 {
+            let blocks_per_word = 32usize / usize::from(bpb);
+            let mut cursor = 0usize;
+            while cursor < SUBCHUNK_VOLUME {
+                let mut word = 0u32;
+                for slot in 0..blocks_per_word {
+                    if cursor >= SUBCHUNK_VOLUME {
+                        break;
+                    }
+                    word |= u32::from(self.indices[cursor]) << (slot * usize::from(bpb));
+                    cursor += 1;
+                }
+                w.write_u32_le(word);
+            }
+            w.write_var_i32(self.palette.len() as i32);
+        }
+        for biome in &self.palette {
+            w.write_var_i32(*biome);
+        }
+        Ok(())
+    }
+
     /// Encodes this section explicitly (never emits the repeat sentinel).
     fn encode(&self, w: &mut ByteWriter, section: usize) -> Result<(), Data3DError> {
         let bpb = self.bits_per_block;
@@ -318,9 +442,85 @@ pub struct Data3D {
 }
 
 impl Data3D {
+    /// Builds a 24-section overworld `Data3D` from network biome sections.
+    ///
+    /// Network `LevelChunk` payloads carry dimension-specific biome sections
+    /// (Overworld 24, Nether 8, End 16) and no heightmap; the heightmap is
+    /// zero-filled until computed from blocks.
+    pub fn from_network_sections(
+        dimension: DimensionId,
+        sections: Vec<BiomeSection>,
+    ) -> Result<Self, Data3DError> {
+        let expected = match dimension {
+            DimensionId::Overworld => BIOME_SECTION_COUNT,
+            DimensionId::Nether => 8,
+            DimensionId::End => 16,
+        };
+        if sections.len() != expected {
+            return Err(Data3DError::WrongSectionCount {
+                expected,
+                actual: sections.len(),
+            });
+        }
+        let fallback = sections
+            .first()
+            .and_then(|section| section.palette.first().copied())
+            .unwrap_or(0);
+        let mut out = vec![BiomeSection::uniform(fallback); BIOME_SECTION_COUNT];
+        let base_index = match dimension {
+            DimensionId::Overworld => 0,
+            DimensionId::Nether | DimensionId::End => 4,
+        };
+        for (offset, section) in sections.into_iter().enumerate() {
+            let index = base_index + offset;
+            if index < BIOME_SECTION_COUNT {
+                out[index] = section;
+            }
+        }
+        Ok(Self {
+            heightmap: [0i16; 256],
+            sections: out,
+        })
+    }
     /// Decodes a `Data3D` record expecting exactly 24 sections.
     pub fn decode(bytes: &[u8]) -> Result<Self, Data3DError> {
         Self::decode_with_section_count(bytes, BIOME_SECTION_COUNT)
+    }
+
+    /// Decodes exactly one `Data3D` (heightmap + 24 sections) from the
+    /// start of `bytes` and returns it with the unconsumed remainder.
+    ///
+    /// The network `LevelChunk` payload (protocol `766`) embeds the
+    /// biome/heightmap section **without a leading tag** and continues with
+    /// Network LE NBT block entities, so the record length must be derived
+    /// from the encoding itself instead of demanding an exact slice.
+    pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), Data3DError> {
+        if bytes.len() < HEIGHTMAP_BYTES {
+            return Err(Data3DError::TruncatedHeightmap);
+        }
+        let mut r = ByteReader::new(bytes);
+        let mut heightmap = [0i16; 256];
+        for height in &mut heightmap {
+            *height = r.read_i16_le()?;
+        }
+        let mut sections = Vec::with_capacity(BIOME_SECTION_COUNT);
+        for section in 0..BIOME_SECTION_COUNT {
+            if r.rest().is_empty() {
+                return Err(Data3DError::WrongSectionCount {
+                    expected: BIOME_SECTION_COUNT,
+                    actual: section,
+                });
+            }
+            let decoded = BiomeSection::decode(&mut r, sections.last(), section)?;
+            sections.push(decoded);
+        }
+        Ok((
+            Self {
+                heightmap,
+                sections,
+            },
+            r.rest(),
+        ))
     }
 
     /// Decodes a `Data3D` record expecting `section_count` sections.
@@ -588,5 +788,29 @@ mod tests {
         assert_eq!(BiomeSection::words_for(1), 128);
         assert_eq!(BiomeSection::words_for(3), 410);
         assert_eq!(BiomeSection::words_for(16), 2048);
+    }
+    #[test]
+    fn network_biome_sections_match_pmpm_varint_layout() {
+        let uniform = BiomeSection::uniform(7);
+        let mut w = ByteWriter::new();
+        uniform.encode_network(&mut w, 0).unwrap();
+        assert_eq!(w.as_bytes(), &[0x01, 0x0E]);
+        let mut r = ByteReader::new(w.as_bytes());
+        assert_eq!(BiomeSection::decode_network(&mut r, 0).unwrap(), uniform);
+        assert!(r.is_empty());
+
+        let mut varied = BiomeSection::uniform(1);
+        varied.bits_per_block = 1;
+        varied.palette = vec![1, 2];
+        varied.indices[0] = 1;
+        let mut w = ByteWriter::new();
+        varied.encode_network(&mut w, 3).unwrap();
+        let bytes = w.as_bytes();
+        assert_eq!(bytes.len(), 1 + 128 * 4 + 1 + 2);
+        assert_eq!(&bytes[..5], &[0x03, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(&bytes[bytes.len() - 3..], &[0x04, 0x02, 0x04]);
+        let mut r = ByteReader::new(bytes);
+        assert_eq!(BiomeSection::decode_network(&mut r, 3).unwrap(), varied);
+        assert!(r.is_empty());
     }
 }

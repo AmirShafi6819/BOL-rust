@@ -21,13 +21,16 @@ use bol_codec::{ByteReader, ByteWriter};
 use bol_core::{ChunkPos, DimensionId};
 use bol_nbt::{
     DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_disk_compound,
+    write_named_root,
 };
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::data3d::{BIOME_SECTION_COUNT, Data3D, Data3DError, WORLD_MAX_Y_EXCLUSIVE, WORLD_MIN_Y};
+use crate::data3d::{
+    BIOME_SECTION_COUNT, BiomeSection, Data3D, Data3DError, WORLD_MAX_Y_EXCLUSIVE, WORLD_MIN_Y,
+};
 use crate::keys::{ChunkKeyTag, LevelDbKey, encode_chunk_key};
-use crate::subchunk::{PaletteEntry, SubChunk, SubChunkError};
+use crate::subchunk::{PaletteEntry, PalettedStorage, SubChunk, SubChunkError};
 
 /// Chunk format version byte of `1.18.30` (`24`-section modern layout).
 pub const CHUNK_VERSION_1_18_30: u8 = 40;
@@ -185,6 +188,17 @@ pub enum ChunkError {
     BlockEntityNotCompound(u8),
     /// NBT decode failure.
     Nbt(NbtError),
+    /// A network `LevelChunk` payload ended mid-record (fewer subchunk
+    /// record bytes than the declared count needs).
+    NetworkPayloadTruncated {
+        /// Bytes the next record needed.
+        needed: usize,
+        /// Bytes actually left in the payload.
+        remaining: usize,
+    },
+    /// Network chunk payload carried a non-zero legacy border-block array
+    /// count, which this decoder does not support.
+    UnsupportedBorderBlocks(u8),
 }
 
 impl fmt::Display for ChunkError {
@@ -233,6 +247,16 @@ impl fmt::Display for ChunkError {
                 write!(f, "block entity root tag id {tag} is not a compound")
             }
             Self::Nbt(e) => write!(f, "NBT error: {e}"),
+            Self::NetworkPayloadTruncated { needed, remaining } => {
+                write!(
+                    f,
+                    "network chunk payload ended mid-record: needed {needed} bytes, {remaining} left"
+                )
+            }
+            Self::UnsupportedBorderBlocks(count) => write!(
+                f,
+                "network chunk border-block array count {count} is unsupported (expected 0)"
+            ),
         }
     }
 }
@@ -299,6 +323,73 @@ impl ChunkColumn {
         })
     }
 
+    /// Approximate retained memory footprint of this column in bytes.
+    ///
+    /// Counts inline struct storage plus heap buffers of biome sections,
+    /// paletted subchunk layers, and block-entity NBT values. Intended for
+    /// memory budgets on long-lived decoded-column stores, not exact allocator
+    /// accounting.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        if let Some(data3d) = &self.data3d {
+            total = total.saturating_add(std::mem::size_of::<Data3D>());
+            total = total.saturating_add(
+                data3d
+                    .sections
+                    .len()
+                    .saturating_mul(std::mem::size_of::<BiomeSection>()),
+            );
+            for section in &data3d.sections {
+                total = total.saturating_add(
+                    section
+                        .indices
+                        .len()
+                        .saturating_mul(std::mem::size_of::<u16>()),
+                );
+                total = total.saturating_add(
+                    section
+                        .palette
+                        .len()
+                        .saturating_mul(std::mem::size_of::<i32>()),
+                );
+            }
+        }
+        for subchunk in self.subchunks.values() {
+            total = total.saturating_add(std::mem::size_of::<SubChunk>());
+            total = total.saturating_add(
+                subchunk
+                    .layers
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PalettedStorage>()),
+            );
+            for layer in &subchunk.layers {
+                total = total.saturating_add(
+                    layer
+                        .indices
+                        .len()
+                        .saturating_mul(std::mem::size_of::<u16>()),
+                );
+                total = total.saturating_add(
+                    layer
+                        .palette
+                        .len()
+                        .saturating_mul(std::mem::size_of::<PaletteEntry>()),
+                );
+                for entry in &layer.palette {
+                    if let PaletteEntry::Persistent(map) = entry {
+                        total = total.saturating_add(compound_heap_bytes(map));
+                    }
+                }
+            }
+        }
+        for entity in &self.block_entities {
+            total = total.saturating_add(std::mem::size_of::<BTreeMap<String, Tag>>());
+            total = total.saturating_add(compound_heap_bytes(entity));
+        }
+        total
+    }
+
     /// Maps a world Y coordinate (`-64..=319`) to its signed section Y (`-4..=19`).
     #[must_use]
     pub fn section_y_for_world_y(world_y: i32) -> Option<i8> {
@@ -333,6 +424,63 @@ impl ChunkColumn {
     #[must_use]
     pub fn subchunk(&self, section_y: i8) -> Option<&SubChunk> {
         self.subchunks.get(&section_y)
+    }
+
+    /// Encodes this column as a network `LevelChunk` payload matching PMMP
+    /// `ChunkSerializer::serializeFullChunk`: contiguous SubChunk records
+    /// bottom-up from the dimension minimum section Y, dimension biome
+    /// palette sections, one zero border-block count byte, and concatenated
+    /// Network LE NBT block entities. Runtime-palette subchunks are required
+    /// for vanilla network payloads.
+    pub fn encode_network_payload(&self) -> Result<Vec<u8>, ChunkError> {
+        let data3d =
+            self.data3d
+                .as_ref()
+                .ok_or(ChunkError::Data3D(Data3DError::WrongSectionCount {
+                    expected: BIOME_SECTION_COUNT,
+                    actual: 0,
+                }))?;
+        if data3d.sections.len() != BIOME_SECTION_COUNT {
+            return Err(ChunkError::Data3D(Data3DError::WrongSectionCount {
+                expected: BIOME_SECTION_COUNT,
+                actual: data3d.sections.len(),
+            }));
+        }
+        let mut out = Vec::new();
+        let min_y = min_section_y(self.dimension);
+        if let Some(&max_y) = self.subchunks.keys().next_back() {
+            for section_y in min_y..=max_y {
+                let empty = SubChunk {
+                    version: 8,
+                    subchunk_y: None,
+                    layers: Vec::new(),
+                };
+                let subchunk = self.subchunks.get(&section_y).unwrap_or(&empty);
+                out.extend_from_slice(&subchunk.encode()?);
+            }
+        }
+        let mut writer = ByteWriter::new();
+        let biome_sections: &[BiomeSection] = match self.dimension {
+            DimensionId::Overworld => &data3d.sections,
+            DimensionId::Nether => &data3d.sections[4..12],
+            DimensionId::End => &data3d.sections[4..20],
+        };
+        for (index, section) in biome_sections.iter().enumerate() {
+            section.encode_network(&mut writer, index)?;
+        }
+        out.extend_from_slice(writer.as_bytes());
+        out.push(0);
+        let mut writer = ByteWriter::new();
+        for entity in &self.block_entities {
+            write_named_root(
+                &mut writer,
+                "",
+                &Tag::Compound(entity.clone()),
+                NbtEncoding::NetworkLittleEndian,
+            )?;
+        }
+        out.extend_from_slice(writer.as_bytes());
+        Ok(out)
     }
 
     /// Block palette entry at column-local `(x, world_y, z)`.
@@ -447,6 +595,104 @@ fn encode_block_entities(entities: &[BTreeMap<String, Tag>]) -> Result<Vec<u8>, 
         )?;
     }
     Ok(writer.into_bytes())
+}
+
+/// Loads a chunk column from `store`.
+///
+/// Returns `Ok(None)` only when no version record exists. A legacy `0x76`
+/// Minimum section Y per dimension (Overworld `-4`, Nether `0`, End `0`),
+/// the bottom-up start of the network `LevelChunk` subchunk order.
+const fn min_section_y(dimension: DimensionId) -> i8 {
+    match dimension {
+        DimensionId::Overworld => MIN_SUBCHUNK_Y,
+        DimensionId::Nether | DimensionId::End => 0,
+    }
+}
+
+/// Decodes Network LE NBT compounds (block entities) until `bytes` is
+/// exhausted; mirrors the on-disk decoder but with Bedrock network string
+/// length prefixes. Every root must be a compound.
+fn decode_block_entities_network(bytes: &[u8]) -> Result<Vec<BTreeMap<String, Tag>>, ChunkError> {
+    if bytes.len() > MAX_BLOCK_ENTITIES_BYTES {
+        return Err(ChunkError::BlockEntitiesTooLarge {
+            len: bytes.len(),
+            limit: MAX_BLOCK_ENTITIES_BYTES,
+        });
+    }
+    let mut reader = ByteReader::new(bytes);
+    let mut entities = Vec::new();
+    while !reader.is_empty() {
+        let (_, tag) = read_named_root(
+            &mut reader,
+            NbtEncoding::NetworkLittleEndian,
+            DEFAULT_MAX_DEPTH,
+        )?;
+        match tag {
+            Tag::Compound(map) => entities.push(map),
+            other => return Err(ChunkError::BlockEntityNotCompound(other.id())),
+        }
+    }
+    Ok(entities)
+}
+
+/// Assembles a [`ChunkColumn`] from a network `LevelChunk` payload
+/// (protocol `766`, blob cache disabled): `sub_chunk_count` SubChunk
+/// records (version byte + v8/v9 data), one biome palette section per
+/// dimension section (Overworld 24, Nether 8, End 16; no heightmap and no
+/// disk `i32 LE` palette), one legacy border-block count byte (must be 0),
+/// then trailing Network LE NBT block entities.
+///
+/// Layout verified against pinned PMMP `5.24.0`
+/// `ChunkSerializer::{serializeFullChunk, serializeSubChunk, serializeBiomePalette}`.
+/// Subchunk placement: v9 records carry their own signed section Y; v8
+/// records are placed bottom-up from the dimension's minimum section Y in
+/// payload order. The column is version [`CHUNK_VERSION_1_21_40`] (the
+/// network always sends modern chunks); its `data3d` heightmap is
+/// zero-filled because network payloads do not carry one.
+///
+/// # Errors
+///
+/// Typed [`ChunkError`]s for truncated/malformed subchunk records, invalid
+/// network biome palettes, a non-zero border-block count, v9 embedded-Y
+/// mismatches, out-of-range section placement, and malformed or
+/// non-compound block entities.
+pub fn chunk_from_network_payload(
+    sub_chunk_count: usize,
+    pos: ChunkPos,
+    dimension: DimensionId,
+    payload: &[u8],
+) -> Result<ChunkColumn, ChunkError> {
+    let mut reader = ByteReader::new(payload);
+    let mut column = ChunkColumn::new(CHUNK_VERSION_1_21_40, pos, dimension)?;
+    for index in 0..sub_chunk_count {
+        let (decoded, consumed) = SubChunk::decode_prefix(reader.rest())?;
+        reader
+            .advance(consumed)
+            .map_err(|_| ChunkError::NetworkPayloadTruncated {
+                needed: consumed,
+                remaining: reader.remaining(),
+            })?;
+        let section_y = decoded.subchunk_y.unwrap_or_else(|| {
+            min_section_y(dimension).saturating_add(i8::try_from(index).unwrap_or(i8::MAX))
+        });
+        column.set_subchunk(section_y, decoded)?;
+    }
+    let biome_section_count = match dimension {
+        DimensionId::Overworld => BIOME_SECTION_COUNT,
+        DimensionId::Nether => 8,
+        DimensionId::End => 16,
+    };
+    let mut biomes = Vec::with_capacity(biome_section_count);
+    for section in 0..biome_section_count {
+        biomes.push(BiomeSection::decode_network(&mut reader, section)?);
+    }
+    column.data3d = Some(Data3D::from_network_sections(dimension, biomes)?);
+    let border_blocks = reader.read_u8().map_err(Data3DError::from)?;
+    if border_blocks != 0 {
+        return Err(ChunkError::UnsupportedBorderBlocks(border_blocks));
+    }
+    column.block_entities = decode_block_entities_network(reader.rest())?;
+    Ok(column)
 }
 
 /// Loads a chunk column from `store`.
@@ -644,6 +890,34 @@ pub fn delete_chunk(
     Ok(existed)
 }
 
+fn tag_heap_bytes(tag: &Tag) -> usize {
+    let inline = std::mem::size_of::<Tag>();
+    inline.saturating_add(match tag {
+        Tag::Byte(_)
+        | Tag::Short(_)
+        | Tag::Int(_)
+        | Tag::Long(_)
+        | Tag::Float(_)
+        | Tag::Double(_) => 0,
+        Tag::ByteArray(bytes) | Tag::RawString(bytes) => bytes.len(),
+        Tag::String(text) => text.len(),
+        Tag::List(items) => items
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(tag_heap_bytes(item))),
+        Tag::Compound(map) => compound_heap_bytes(map),
+        Tag::IntArray(items) => items.len().saturating_mul(std::mem::size_of::<i32>()),
+        Tag::LongArray(items) => items.len().saturating_mul(std::mem::size_of::<i64>()),
+    })
+}
+
+fn compound_heap_bytes(map: &BTreeMap<String, Tag>) -> usize {
+    map.iter().fold(0usize, |acc, (key, tag)| {
+        acc.saturating_add(std::mem::size_of::<(String, Tag)>())
+            .saturating_add(key.len())
+            .saturating_add(tag_heap_bytes(tag))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +999,221 @@ mod tests {
                 indices,
             }],
         }
+    }
+
+    fn runtime_subchunk(version: u8, section_y: i8, palette: Vec<i32>) -> SubChunk {
+        let mut indices = vec![0u16; SUBCHUNK_VOLUME];
+        if palette.len() > 1 {
+            indices[yzx_index(1, 2, 3)] = 1;
+        }
+        SubChunk {
+            version,
+            subchunk_y: (version == 9).then_some(section_y),
+            layers: vec![PalettedStorage {
+                is_runtime: true,
+                bits_per_block: if palette.len() > 1 { 1 } else { 0 },
+                palette: palette.into_iter().map(PaletteEntry::Runtime).collect(),
+                indices,
+            }],
+        }
+    }
+
+    fn sample_network_biomes() -> Vec<BiomeSection> {
+        let mut sections = vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT];
+        sections[0] = BiomeSection::uniform(193);
+        sections[23] = BiomeSection::uniform(42);
+        let mut varied = BiomeSection::uniform(1);
+        varied.bits_per_block = 1;
+        varied.palette = vec![1, 2];
+        varied.indices[yzx_index(1, 2, 3)] = 1;
+        sections[5] = varied;
+        sections
+    }
+
+    fn build_network_payload(
+        subchunks: &[SubChunk],
+        biomes: &[BiomeSection],
+        block_entities: &[BTreeMap<String, Tag>],
+        border_count: u8,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for subchunk in subchunks {
+            payload.extend_from_slice(&subchunk.encode().unwrap());
+        }
+        let mut writer = ByteWriter::new();
+        for (index, biome) in biomes.iter().enumerate() {
+            biome.encode_network(&mut writer, index).unwrap();
+        }
+        payload.extend_from_slice(writer.as_bytes());
+        payload.push(border_count);
+        let mut writer = ByteWriter::new();
+        for entity in block_entities {
+            write_named_root(
+                &mut writer,
+                "",
+                &Tag::Compound(entity.clone()),
+                NbtEncoding::NetworkLittleEndian,
+            )
+            .unwrap();
+        }
+        payload.extend_from_slice(writer.as_bytes());
+        payload
+    }
+
+    fn network_payload_roundtrip_case(v9: bool) {
+        let first_y = if v9 { 0 } else { -4 };
+        let second_y = if v9 { 1 } else { -3 };
+        let sc = runtime_subchunk(if v9 { 9 } else { 8 }, first_y, vec![10]);
+        let second = runtime_subchunk(if v9 { 9 } else { 8 }, second_y, vec![10, 11]);
+        let biomes = sample_network_biomes();
+        let block = persistent_block("minecraft:chest");
+        let payload = build_network_payload(&[sc.clone(), second.clone()], &biomes, &[block], 0);
+
+        let parsed =
+            chunk_from_network_payload(2, ChunkPos::new(3, -7), DimensionId::Overworld, &payload)
+                .unwrap();
+        assert_eq!(parsed.pos, ChunkPos::new(3, -7));
+        assert_eq!(parsed.dimension, DimensionId::Overworld);
+        assert_eq!(parsed.subchunks.len(), 2);
+        assert_eq!(parsed.subchunks[&first_y], sc);
+        assert_eq!(parsed.subchunks[&second_y], second);
+        let data3d = parsed.data3d.as_ref().unwrap();
+        assert_eq!(data3d.sections, biomes);
+        assert_eq!(data3d.heightmap, [0i16; 256]);
+        assert_eq!(parsed.block_entities.len(), 1);
+        assert_eq!(
+            parsed.block_entities[0].get("name").unwrap(),
+            &Tag::String("minecraft:chest".into())
+        );
+    }
+
+    #[test]
+    fn network_payload_encoder_roundtrips_through_decoder() {
+        let mut column = ChunkColumn::new(
+            CHUNK_VERSION_1_21_40,
+            ChunkPos::new(2, -5),
+            DimensionId::Overworld,
+        )
+        .unwrap();
+        column
+            .set_subchunk(-4, runtime_subchunk(8, -4, vec![10, 11]))
+            .unwrap();
+        column
+            .set_subchunk(-3, runtime_subchunk(8, -3, vec![10]))
+            .unwrap();
+        let biomes = sample_network_biomes();
+        column.data3d = Some(Data3D {
+            heightmap: [0i16; 256],
+            sections: biomes.clone(),
+        });
+        column.block_entities = vec![persistent_block("minecraft:chest")];
+        let payload = column.encode_network_payload().unwrap();
+        let parsed =
+            chunk_from_network_payload(2, ChunkPos::new(2, -5), DimensionId::Overworld, &payload)
+                .unwrap();
+        assert_eq!(parsed.subchunks, column.subchunks);
+        assert_eq!(parsed.data3d.unwrap().sections, biomes);
+        assert_eq!(parsed.block_entities, column.block_entities);
+    }
+
+    #[test]
+    fn network_payload_roundtrips_v9_and_v8() {
+        network_payload_roundtrip_case(true);
+        network_payload_roundtrip_case(false);
+    }
+
+    #[test]
+    fn network_payload_decodes_compact_uniform_biomes_without_heightmap() {
+        let sc = runtime_subchunk(8, -4, vec![0]);
+        let biomes = vec![BiomeSection::uniform(7); BIOME_SECTION_COUNT];
+        let payload = build_network_payload(&[sc], &biomes, &[], 0);
+        let biome_start = payload.len() - 1 - 2 * BIOME_SECTION_COUNT;
+        assert_eq!(&payload[biome_start..biome_start + 2], &[0x01, 0x0E]);
+        let parsed =
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &payload)
+                .unwrap();
+        let data3d = parsed.data3d.unwrap();
+        assert_eq!(data3d.sections.len(), BIOME_SECTION_COUNT);
+        assert!(data3d.sections.iter().all(|s| s.palette == vec![7]));
+        assert_eq!(data3d.sections[0].bits_per_block, 0);
+    }
+
+    #[test]
+    fn network_payload_decodes_nether_and_end_biome_counts() {
+        let nether_biomes = vec![BiomeSection::uniform(8); 8];
+        let payload =
+            build_network_payload(&[runtime_subchunk(8, 0, vec![0])], &nether_biomes, &[], 0);
+        let parsed =
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Nether, &payload)
+                .unwrap();
+        assert!(parsed.subchunk(0).is_some());
+        let data3d = parsed.data3d.unwrap();
+        assert_eq!(data3d.sections[4], BiomeSection::uniform(8));
+        assert_eq!(data3d.sections[11], BiomeSection::uniform(8));
+        assert_eq!(data3d.sections[0], BiomeSection::uniform(8));
+
+        let end_biomes = vec![BiomeSection::uniform(9); 16];
+        let payload =
+            build_network_payload(&[runtime_subchunk(8, 0, vec![0])], &end_biomes, &[], 0);
+        let parsed =
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::End, &payload).unwrap();
+        let data3d = parsed.data3d.unwrap();
+        assert_eq!(data3d.sections[4], BiomeSection::uniform(9));
+        assert_eq!(data3d.sections[19], BiomeSection::uniform(9));
+    }
+
+    #[test]
+    fn network_payload_rejects_nonzero_border_blocks() {
+        let payload = build_network_payload(
+            &[runtime_subchunk(8, -4, vec![0])],
+            &vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+            &[],
+            2,
+        );
+        assert_eq!(
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &payload),
+            Err(ChunkError::UnsupportedBorderBlocks(2))
+        );
+    }
+
+    #[test]
+    fn network_payload_without_block_entities_has_no_leftovers() {
+        let payload = build_network_payload(
+            &[runtime_subchunk(8, -4, vec![0])],
+            &vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+            &[],
+            0,
+        );
+        let parsed =
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &payload)
+                .unwrap();
+        assert_eq!(parsed.subchunks.len(), 1);
+        assert!(parsed.block_entities.is_empty());
+    }
+
+    #[test]
+    fn network_payload_rejects_truncated_and_foreign_block_entities() {
+        let payload = build_network_payload(
+            &[runtime_subchunk(8, -4, vec![0])],
+            &vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+            &[],
+            0,
+        );
+        let mut bad = payload.clone();
+        bad.push(0x7F);
+        assert!(
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, &bad)
+                .is_err()
+        );
+        let truncated = &payload[..payload.len() - 1 - 2 * BIOME_SECTION_COUNT];
+        assert!(
+            chunk_from_network_payload(1, ChunkPos::new(0, 0), DimensionId::Overworld, truncated)
+                .is_err()
+        );
+        assert!(
+            chunk_from_network_payload(2, ChunkPos::new(0, 0), DimensionId::Overworld, &payload)
+                .is_err()
+        );
     }
 
     fn sample_data3d() -> Data3D {
@@ -1226,5 +1715,45 @@ mod tests {
         let mut truncated = bytes;
         truncated.pop();
         assert!(decode_block_entities(&truncated).is_err());
+    }
+
+    #[test]
+    fn estimated_bytes_counts_subchunks_biomes_and_block_entities() {
+        let mut column = ChunkColumn::new(
+            CHUNK_VERSION_1_21_40,
+            ChunkPos::new(0, 0),
+            DimensionId::Overworld,
+        )
+        .unwrap();
+        let empty = column.estimated_bytes();
+        column
+            .set_subchunk(
+                MIN_SUBCHUNK_Y,
+                SubChunk {
+                    version: 8,
+                    subchunk_y: None,
+                    layers: vec![PalettedStorage {
+                        is_runtime: true,
+                        bits_per_block: 0,
+                        palette: vec![PaletteEntry::Runtime(0)],
+                        indices: vec![0; SUBCHUNK_VOLUME],
+                    }],
+                },
+            )
+            .unwrap();
+        let with_subchunk = column.estimated_bytes();
+        assert!(with_subchunk > empty + SUBCHUNK_VOLUME * 2);
+        column.data3d = Some(Data3D {
+            heightmap: [0; 256],
+            sections: vec![BiomeSection::uniform(1); BIOME_SECTION_COUNT],
+        });
+        let with_biomes = column.estimated_bytes();
+        assert!(with_biomes > with_subchunk + BIOME_SECTION_COUNT * SUBCHUNK_VOLUME * 2);
+        let mut entity = BTreeMap::new();
+        entity.insert("id".to_string(), Tag::String("minecraft:chest".to_string()));
+        entity.insert("payload".to_string(), Tag::ByteArray(vec![7; 1024]));
+        column.block_entities.push(entity);
+        let with_entity = column.estimated_bytes();
+        assert!(with_entity > with_biomes + 1024);
     }
 }

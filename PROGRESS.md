@@ -1,4 +1,36 @@
-# BOL-rust Progress Log
+# Progress Log
+
+## 2026-12-31 — M2-001 Round 2 fixes: bounded decoded store and poll drain cadence (PR #53)
+
+- **Decoded chunk memory budget:** added `ChunkColumn::estimated_bytes` (inline storage + biome/subchunk heap buffers + block-entity NBT) in `bol-world`; replaced the client's unbounded decoded map with `ServerChunkStore`, a FIFO bounded by 4096 columns and 128 MiB estimated decoded bytes that evicts the oldest-inserted column (not the lowest coordinate). Unit tests cover insertion-order eviction, byte budget, count cap, and replacement refresh.
+- **Poll drain cadence:** `ClientConnection::poll` now checks the poll deadline inside the receive loop and returns once `pending_chunk_bytes` reaches half of `MAX_PENDING_CHUNK_BYTES` (32 MiB), letting the worker drain before the 64 MiB session cap can trip; added `ClientConnection::pending_chunk_bytes()` passthrough.
+- **Verification:** `bol-world` 34 lib, `bol-session` 5 lib + 4 integration, `bol-client` 46 lib + 3 `server_smoke`; targeted tests pass locally, full `tools/verify.sh` re-run before push.
+
+
+## 2026-12-31 — M2-001 review fixes: verified network chunk framing, byte budget, client drain (PR #53)
+
+- **Network framing verified + fixed:** cross-checked pinned PMMP `5.24.0` `ChunkSerializer.php` (`gh api` fetch); protocol-766 `LevelChunk` payloads are subchunk records, then per-dimension network biome palette sections (Overworld 24 / Nether 8 / End 16; `(bpb << 1) + 1` header, packed YZX `u32` LE words, zigzag-varint palette count and biome IDs), then one border-block count byte (must be 0), then Network LE NBT block entities. Replaced the incorrect disk-style `Data3D` parser with `BiomeSection::decode_network`/`encode_network`, `Data3D::from_network_sections`, `chunk_from_network_payload`, and `ChunkColumn::encode_network_payload`; added `ChunkError::UnsupportedBorderBlocks`; tests cover v8/v9, compact uniform biomes, Nether/End counts, border rejection, encoder roundtrip, and exact network biome bytes.
+- **Session memory bound:** added `MAX_PENDING_CHUNK_BYTES = 64 MiB` aggregate payload budget with `SessionError::ChunkQueueBytesExceeded`, `pending_chunk_bytes()` accessor, and reset on `take_chunks`; loopback test asserts rejection leaves queue/bytes unchanged and drain resets the counter.
+- **Client drain:** `bol-client` worker drains `ClientConnection::take_chunks()` every poll (`ServerMessage::Chunks`), and `app.rs` decodes into a bounded `BTreeMap<[i32;2], ChunkColumn>` (max 4096), skipping sentinel subchunk counts and logging received/decoded/failed/subchunk/block-entity totals. New real-window `server_smoke` test `client_drains_and_decodes_streamed_server_chunks` streams a synthetic runtime-palette v8 chunk from the fake server and asserts the decode log, `chunk_sent`, clean disconnect, and empty stderr.
+- **Verification:** `bol-world` 33 lib, `bol-session` 5 lib + 2 integration, `bol-client` 44 lib + 3 `server_smoke`; fmt, workspace clippy `-D warnings`, full `tools/verify.sh` pass locally (log `/tmp/verify-m2.log`). Evidence `EV-059`, task `M2-001`.
+- **Remaining:** live-BDS wire confirmation (`M1-006`), heightmap/sentinel semantics, and rendering decoded server columns with runtime-loaded game assets (M2 next step).
+
+
+## 2026-12-30 — M2 step one: server chunks reach the client (`M2-001`, on PR #53)
+
+- `bol-session` captures `LevelChunk` packets (bounded queue 4096, `take_chunks`/`pending_chunks`) + the `StartGame` spawn pose; re-exports `LevelChunk` + request sentinels (client layer edges unchanged).
+- `bol-world`: `chunk_from_network_payload` assembles full `ChunkColumn`s from network payloads (SubChunk records via new `SubChunk::decode_prefix`, tag-less `Data3D` via new `Data3D::decode_prefix`, Network LE NBT block entities); `ByteReader::advance`; `ChunkError::NetworkPayloadTruncated`.
+- Client-facing drain is NOT in this increment: the old standalone `--server` connect mode was superseded by M1-001's `ClientConnection` and removed; decoded columns reach the renderer in M2 step two via `ClientConnection::take_chunks`.
+- **Local execution: 27/27 bol-world tests pass** on the std-only rustc chain (codec -> nbt -> world; pypi rustc 1.101 + gold linker). Session verified by CI + local stub type-check; evidence `EV-059`.
+- LevelChunk wire layout itself still awaits live-BDS confirmation (UNK-005 family). Next: M2 step two — attach columns to the renderer (unify connect + windowed loops).
+
+
+## 2026-12-30 — Workspace recovery + M1 client network integration (`IMPL-034`, ADR-0008)
+
+- **Recovery:** new sandbox; the pre-mission, never-pushed simulation increments (old IMPL-025..037 demo-scene gameplay work) were recovered into a patch snapshot (`/tmp/arena-workspace/pre-mission-sim{,-full}.patch`, session-local) and superseded by the mission pivot; the pushed branch had already absorbed all merged waves (PRs #36-#52 merged into main at 10:15-10:16Z; PR queue empty; main = `79d0855`). Session memory numbering vs wave numbering differ; the wave sessions' docs are authoritative.
+- **Owner finding (mission pre-flight):** the repository is **public** (`isPrivate: false`) — per the mission copy rules, external-reference copying (VeloRS / limonite-client) is on hold pending the owner's go-ahead. All work remains clean-room.
+- **M1 integration:** `bol-client --server ADDR [--user NAME] [--connect-seconds N]` — headless connect mode driving real UDP through `bol-raknet::ClientSession` + `bol-session::GameClientSession` (offline-first identity), full transcript (`AwaitingNetworkSettings` -> `LoggingIn` -> `NegotiatingPacks` -> `Spawning` -> `Playing`), stay-connected window, clean disconnect. `main.rs` routes it before any wgpu/winit setup. ADR-0008 + `layers.json` extension (client -> raknet/session/auth, downward-only, check_layers-guarded). Parse tests + connect unit tests; CI gates verify the build on this push.
+- **Blocked:** live-BDS end-to-end verification (sandbox egress cannot download BDS) — needs a user-hosted server. Local cargo is fully blocked (workspace resolution needs crates.io; SSL EOF on egress) — CI is the gate authority.
 
 > **Latest state:** see "2026-12-30 — Main reconciliation, PR cleanup, M1-001" at the end of this file. Earlier "Current State"/"Next Task at takeover" sections below are historical.
 

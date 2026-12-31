@@ -306,8 +306,12 @@ pub struct SubChunk {
 }
 
 impl SubChunk {
-    /// Decodes a SubChunk v8 or v9 payload.
-    pub fn decode(bytes: &[u8]) -> Result<Self, SubChunkError> {
+    /// Decodes one SubChunk v8 or v9 record from the start of `bytes` and
+    /// returns it with the exact number of bytes consumed — the network
+    /// `LevelChunk` payload (protocol `766`) concatenates records, so the
+    /// record length must be derived from the encoding. Unlike
+    /// [`Self::decode`], trailing bytes after the record are allowed.
+    pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), SubChunkError> {
         let mut r = ByteReader::new(bytes);
         let version = r.read_u8()?;
         let (layer_count, subchunk_y) = match version {
@@ -319,14 +323,24 @@ impl SubChunk {
         for _ in 0..layer_count {
             layers.push(PalettedStorage::decode(&mut r)?);
         }
-        if !r.rest().is_empty() {
-            return Err(SubChunkError::TrailingBytes(r.rest().len()));
+        Ok((
+            Self {
+                version,
+                subchunk_y,
+                layers,
+            },
+            r.position(),
+        ))
+    }
+
+    /// Decodes a SubChunk v8 or v9 payload (exactly one record, no
+    /// trailing bytes).
+    pub fn decode(bytes: &[u8]) -> Result<Self, SubChunkError> {
+        let (decoded, consumed) = Self::decode_prefix(bytes)?;
+        if consumed != bytes.len() {
+            return Err(SubChunkError::TrailingBytes(bytes.len() - consumed));
         }
-        Ok(Self {
-            version,
-            subchunk_y,
-            layers,
-        })
+        Ok(decoded)
     }
 
     /// Encodes a SubChunk v8 or v9 payload.

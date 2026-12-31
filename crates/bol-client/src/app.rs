@@ -20,14 +20,19 @@
 //! `unsafe`, and no `with_any_thread` (production event loops must stay on
 //! the real main thread).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bol_core::{ChunkPos, DimensionId};
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
 use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
-use bol_session::{AuthTitle, ConnectionConfig, DownloadedResourcePack};
+use bol_session::{
+    AuthTitle, ConnectionConfig, DownloadedResourcePack, LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED,
+    SUBCHUNK_REQUEST_MODE_LIMITLESS,
+};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -59,6 +64,10 @@ pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 pub const DEFAULT_OFFLINE_USERNAME: &str = "BolPlayer";
 /// `resource_pack_type::RESOURCES` from protocol 766 (`ResourcePackDataInfo`).
 const RESOURCE_PACK_TYPE_RESOURCES: u8 = 6;
+/// Maximum decoded server chunk columns retained in memory.
+const MAX_STORED_SERVER_CHUNKS: usize = 4096;
+/// Maximum estimated decoded bytes retained across stored server chunks.
+const MAX_STORED_SERVER_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 /// Command-line usage text (also printed by `--help`).
 pub const USAGE: &str = "usage: bol-client [--frames N] [--run-seconds S] [--width W] [--height H] \
     [--capture] [--server HOST:PORT] [--online] [--username NAME] [--pack-dir DIR]... \
@@ -438,6 +447,60 @@ pub fn run(config: AppConfig) -> Result<RunSummary, ClientError> {
     })
 }
 
+/// Bounded FIFO store of decoded server chunk columns.
+///
+/// Both column count and estimated decoded bytes are budgeted so tiny network
+/// payloads that expand into full paletted/biome columns cannot exhaust memory.
+struct ServerChunkStore {
+    max_columns: usize,
+    max_bytes: usize,
+    columns: BTreeMap<[i32; 2], bol_world::ChunkColumn>,
+    order: VecDeque<[i32; 2]>,
+    bytes: usize,
+}
+
+impl ServerChunkStore {
+    fn new() -> Self {
+        Self::with_limits(MAX_STORED_SERVER_CHUNKS, MAX_STORED_SERVER_CHUNK_BYTES)
+    }
+
+    fn with_limits(max_columns: usize, max_bytes: usize) -> Self {
+        Self {
+            max_columns,
+            max_bytes,
+            columns: BTreeMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn insert(&mut self, position: [i32; 2], column: bol_world::ChunkColumn) {
+        let column_bytes = column.estimated_bytes();
+        if let Some(previous) = self.columns.remove(&position) {
+            self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
+            self.order.retain(|entry| *entry != position);
+        }
+        while !self.columns.is_empty()
+            && (self.columns.len() >= self.max_columns
+                || self.bytes.saturating_add(column_bytes) > self.max_bytes)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.columns.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
+            }
+        }
+        self.order.push_back(position);
+        self.columns.insert(position, column);
+        self.bytes = self.bytes.saturating_add(column_bytes);
+    }
+}
+
 struct ClientApp {
     config: AppConfig,
     wake_proxy: EventLoopProxy<()>,
@@ -461,6 +524,7 @@ struct ClientApp {
     last_capture: Option<CapturedFrame>,
     pack_cache: Option<bol_assets::PackCache>,
     cli_pack_layers: Vec<bol_assets::PackLayer>,
+    received_chunks: ServerChunkStore,
 }
 
 impl ClientApp {
@@ -488,6 +552,7 @@ impl ClientApp {
             last_capture: None,
             pack_cache: None,
             cli_pack_layers: Vec::new(),
+            received_chunks: ServerChunkStore::new(),
         }
     }
 
@@ -535,7 +600,74 @@ impl ClientApp {
             if let ServerMessage::DownloadedPacks { packs, .. } = message {
                 self.apply_downloaded_packs(packs, event_loop);
             }
+            if let ServerMessage::Chunks { chunks, .. } = message {
+                self.apply_received_chunks(chunks);
+            }
         }
+    }
+
+    /// Decodes streamed server `LevelChunk` packets into world columns and
+    /// keeps them in a bounded position-keyed map for rendering. Malformed or
+    /// unsupported chunks are reported without aborting the connection.
+    fn apply_received_chunks(&mut self, chunks: &[LevelChunk]) {
+        let mut decoded = 0usize;
+        let mut failed = 0usize;
+        let mut skipped_sentinel = 0usize;
+        let mut subchunks = 0usize;
+        let mut block_entities = 0usize;
+        let mut payload_bytes = 0usize;
+        for chunk in chunks {
+            payload_bytes += chunk.raw_payload.len();
+            let Some(dimension) = DimensionId::from_i32(chunk.dimension) else {
+                eprintln!(
+                    "bol-client: chunk [{}, {}] decode failed: unknown dimension {}",
+                    chunk.position[0], chunk.position[1], chunk.dimension
+                );
+                failed += 1;
+                continue;
+            };
+            if chunk.sub_chunk_count == SUBCHUNK_REQUEST_MODE_LIMITLESS
+                || chunk.sub_chunk_count == SUBCHUNK_REQUEST_MODE_LIMITED
+            {
+                eprintln!(
+                    "bol-client: chunk [{}, {}] skipped: subchunk request mode sentinel 0x{:08X} is not supported yet",
+                    chunk.position[0], chunk.position[1], chunk.sub_chunk_count
+                );
+                skipped_sentinel += 1;
+                continue;
+            }
+            let Ok(sub_chunk_count) = usize::try_from(chunk.sub_chunk_count) else {
+                failed += 1;
+                continue;
+            };
+            let pos = ChunkPos::new(chunk.position[0], chunk.position[1]);
+            match bol_world::chunk_from_network_payload(
+                sub_chunk_count,
+                pos,
+                dimension,
+                &chunk.raw_payload,
+            ) {
+                Ok(column) => {
+                    subchunks += column.subchunks.len();
+                    block_entities += column.block_entities.len();
+                    self.received_chunks.insert(chunk.position, column);
+                    decoded += 1;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "bol-client: chunk [{}, {}] decode failed: {error}",
+                        chunk.position[0], chunk.position[1]
+                    );
+                    failed += 1;
+                }
+            }
+        }
+        println!(
+            "bol-client: chunks: decoded {decoded} of {} received ({skipped_sentinel} skipped sentinel, {failed} failed; {subchunks} subchunk(s), {block_entities} block entity(ies), {payload_bytes} payload bytes; {} stored) [{} decoded bytes retained]",
+            chunks.len(),
+            self.received_chunks.len(),
+            self.received_chunks.bytes
+        );
     }
 
     /// Caches verified server resource packs and rebuilds the layered pack
@@ -1334,5 +1466,46 @@ mod tests {
                 .expect("non-resource skipped")
                 .contains("unsupported pack_type 4")
         );
+    }
+
+    fn test_column(x: i32, z: i32) -> bol_world::ChunkColumn {
+        bol_world::ChunkColumn::new(
+            bol_world::CHUNK_VERSION_1_21_40,
+            ChunkPos::new(x, z),
+            DimensionId::Overworld,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn server_chunk_store_evicts_fifo_by_insertion_order_and_byte_budget() {
+        let sample = test_column(0, 0).estimated_bytes();
+        let mut store = ServerChunkStore::with_limits(4096, sample * 2);
+        store.insert([10, 10], test_column(10, 10));
+        store.insert([-5, 3], test_column(-5, 3));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.bytes, sample * 2);
+        store.insert([0, 0], test_column(0, 0));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.bytes, sample * 2);
+        assert!(!store.columns.contains_key(&[10, 10]));
+        assert!(store.columns.contains_key(&[-5, 3]));
+        assert!(store.columns.contains_key(&[0, 0]));
+    }
+
+    #[test]
+    fn server_chunk_store_enforces_count_cap_and_refreshes_replaced_position() {
+        let sample = test_column(0, 0).estimated_bytes();
+        let mut store = ServerChunkStore::with_limits(2, sample * 100);
+        store.insert([1, 1], test_column(1, 1));
+        store.insert([2, 2], test_column(2, 2));
+        store.insert([1, 1], test_column(1, 1));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.bytes, sample * 2);
+        store.insert([3, 3], test_column(3, 3));
+        assert_eq!(store.len(), 2);
+        assert!(!store.columns.contains_key(&[2, 2]));
+        assert!(store.columns.contains_key(&[1, 1]));
+        assert!(store.columns.contains_key(&[3, 3]));
     }
 }
