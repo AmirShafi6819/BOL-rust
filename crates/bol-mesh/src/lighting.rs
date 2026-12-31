@@ -104,6 +104,10 @@ impl SubChunkLighting {
         // Direct skylight: scan each column down from the top boundary until
         // the first opaque-layer cell. The up neighbor (when present) blocks
         // the whole column if it contains any opaque cell.
+        if neighbors.up.is_none() && !opaque.contains(&true) {
+            sky.fill(15);
+            return Self { block, sky };
+        }
         let mut sky_queue = VecDeque::new();
         for x in 0..16usize {
             for z in 0..16usize {
@@ -229,6 +233,14 @@ mod tests {
     fn compute(storage: &PalettedStorage, neighbors: SubChunkNeighbors<'_>) -> SubChunkLighting {
         let palette_info: Vec<_> = storage.palette.iter().map(test_info).collect();
         SubChunkLighting::compute(storage, neighbors, &palette_info, &mut test_info)
+    }
+
+    #[test]
+    fn open_sky_fast_path_preserves_emitter_light() {
+        let lit = compute(&storage(4, &[(8, 8, 8, 3)]), SubChunkNeighbors::default());
+        assert_eq!(lit.cell_light(8, 8, 8), Some((14, 15)));
+        assert_eq!(lit.cell_light(8, 8, 9), Some((13, 15)));
+        assert!(lit.sky.iter().all(|&level| level == 15));
     }
 
     #[test]
