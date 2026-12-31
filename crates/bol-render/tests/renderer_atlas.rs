@@ -84,7 +84,11 @@ fn quad_with_crops(tile: u16, u_crop: u8, v_crop: u8) -> MeshBuffer {
 }
 
 fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
-    let idx = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+    pixel_at(frame, frame.width / 2, frame.height / 2)
+}
+
+fn pixel_at(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * frame.width + x) * 4) as usize;
     [
         frame.pixels[idx],
         frame.pixels[idx + 1],
@@ -335,10 +339,68 @@ fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
         }
     }
 
+    // 6b. Glyph crop modes 7 (v = rows 6..16) and 8 (u = cols 7..9) sample the
+    //     torch/lever glyph region on every part of the face; the full-tile
+    //     mode on the same patterned tile reaches the red surround at the
+    //     sampled edge points.
+    let mut glyph_tile = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let color = if (7..9).contains(&x) && (6..16).contains(&y) {
+                [0, 255, 0, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+            let off = (y * 16 + x) * 4;
+            glyph_tile[off..off + 4].copy_from_slice(&color);
+        }
+    }
+    renderer
+        .upload_terrain_atlas(16, 16, &glyph_tile)
+        .map_err(|e| format!("glyph atlas upload: {e}"))?;
+    renderer.upload_chunk_meshes(&[quad_with_crops(0, 8, 7)]);
+    let glyph = renderer
+        .render_and_capture()
+        .map_err(|e| format!("glyph crop capture: {e}"))?;
+    for (x, y, point) in [
+        (glyph.width / 2, glyph.height / 2, "center"),
+        (glyph.width / 2 - glyph.width / 10, glyph.height / 2, "left"),
+        (
+            glyph.width / 2 + glyph.width / 10,
+            glyph.height / 2,
+            "right",
+        ),
+        (glyph.width / 2, glyph.height / 2 - glyph.width / 10, "top"),
+        (
+            glyph.width / 2,
+            glyph.height / 2 + glyph.width / 10,
+            "bottom",
+        ),
+    ] {
+        let px = pixel_at(&glyph, x, y);
+        assert!(
+            px[1] > 120 && px[0] < 80 && px[2] < 80,
+            "glyph crop {point} should be green, got {px:?}"
+        );
+    }
+    renderer.upload_chunk_meshes(&[quad_with_crops(0, 0, 0)]);
+    let full = renderer
+        .render_and_capture()
+        .map_err(|e| format!("full crop capture: {e}"))?;
+    for (x, y, point) in [
+        (full.width / 2 - full.width / 10, full.height / 2, "left"),
+        (full.width / 2, full.height / 2 - full.width / 10, "top"),
+    ] {
+        let px = pixel_at(&full, x, y);
+        assert!(
+            px[0] > 120 && px[1] < 80 && px[2] < 80,
+            "full crop {point} should be red, got {px:?}"
+        );
+    }
     // 7. The fallback atlas builder's block lookup used by callers.
     assert_eq!(tile_index_for_block("minecraft:stone"), TILE_STONE);
 
-    Ok(15)
+    Ok(17)
 }
 
 #[test]
@@ -365,7 +427,7 @@ fn terrain_atlas_fallback_custom_upload_and_uv_corner_sampling() {
         .run_app(&mut harness)
         .expect("test event loop must run");
     match harness.result {
-        Some(Ok(rendered_frames)) => assert_eq!(rendered_frames, 15),
+        Some(Ok(rendered_frames)) => assert_eq!(rendered_frames, 17),
         Some(Err(e)) => panic!("atlas scenario failed: {e}"),
         None => panic!("harness never ran its scenario"),
     }

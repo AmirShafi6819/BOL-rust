@@ -54,7 +54,8 @@ pub fn compile_wgsl(
 ///   `3..=4` `uv_corner`, `5..=8` `block_light`, `9..=12` `sky_light`)
 /// - `word2`: `r:8 | g:8 | b:8 | u_crop:4 | v_crop:4` (crop mode `0` = full tile,
 ///   `1` first half, `2` second half, `3` first quarter, `4` last quarter,
-///   `5` last three quarters, `6` first three quarters)
+///   `5` last three quarters, `6` first three quarters, `7` torch/lever glyph
+///   vertical crop `6..16`, `8` torch/lever glyph horizontal crop `7..9`)
 ///
 /// The face normal also selects a classic directional face shade (`Up` 1.0,
 /// horizontal 0.85, `Down` 0.55), and the camera uniform supplies the eye
@@ -141,6 +142,8 @@ fn crop_range(mode: u32) -> vec2<f32> {
         case 4u: { return vec2<f32>(0.75, 0.25); }
         case 5u: { return vec2<f32>(0.25, 0.75); }
         case 6u: { return vec2<f32>(0.0, 0.75); }
+        case 7u: { return vec2<f32>(0.375, 0.625); }
+        case 8u: { return vec2<f32>(0.4375, 0.125); }
         default: { return vec2<f32>(0.0, 1.0); }
     }
 }

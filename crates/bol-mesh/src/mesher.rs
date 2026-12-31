@@ -57,6 +57,7 @@ pub const MAX_MODEL_BOXES: usize = 6;
 pub struct BoxModel {
     boxes: [ModelBox; MAX_MODEL_BOXES],
     len: u8,
+    uv_crop: Option<(u8, u8)>,
 }
 
 impl Default for BoxModel {
@@ -64,6 +65,7 @@ impl Default for BoxModel {
         Self {
             boxes: [ModelBox::FULL; MAX_MODEL_BOXES],
             len: 0,
+            uv_crop: None,
         }
     }
 }
@@ -75,7 +77,26 @@ impl BoxModel {
         Self {
             boxes: [ModelBox::FULL; MAX_MODEL_BOXES],
             len: 0,
+            uv_crop: None,
         }
+    }
+
+    /// Overrides the per-face UV crop modes for every box in this model.
+    ///
+    /// Without an override, each box face derives quarter-step crop modes
+    /// from the box's own 1/16-block bounds. Glyph-tiled fixtures (torches,
+    /// levers) use fixed `(u_crop, v_crop)` modes instead because their
+    /// texture artwork occupies a small fixed region of the 16x16 tile.
+    #[must_use]
+    pub const fn with_uv_crop(mut self, u_crop: u8, v_crop: u8) -> Self {
+        self.uv_crop = Some((u_crop, v_crop));
+        self
+    }
+
+    /// Explicit `(u_crop, v_crop)` override applied to all boxes, if set.
+    #[must_use]
+    pub const fn uv_crop(&self) -> Option<(u8, u8)> {
+        self.uv_crop
     }
 
     /// Appends a box if capacity remains; returns `false` when full.
@@ -615,7 +636,9 @@ fn emit_non_cube(
                     let positions =
                         corners.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
                     let tint = info.tint_for_face(face);
-                    let (u_crop, v_crop) = box_face_uv_crops(face, *model_box);
+                    let (u_crop, v_crop) = model
+                        .uv_crop()
+                        .unwrap_or_else(|| box_face_uv_crops(face, *model_box));
                     emit_quad(
                         bucket,
                         positions,
@@ -1174,6 +1197,37 @@ mod tests {
         let carpet = ModelBox::from_bounds(0, 0, 0, 16, 1, 16);
         assert_eq!(box_face_uv_crops(Face::South, carpet), (0, 4));
         assert_eq!(box_face_uv_crops(Face::Up, carpet), (0, 0));
+    }
+
+    #[test]
+    fn box_model_uv_crop_override_applies_to_all_boxes_and_faces() {
+        let info = BlockRenderInfo {
+            shape: BlockShape::Boxes({
+                let mut model = BoxModel::new().with_uv_crop(8, 7);
+                assert!(model.push(ModelBox::from_bounds(7, 0, 7, 9, 10, 9)));
+                assert!(model.push(ModelBox::from_bounds(7, 4, 9, 9, 8, 11)));
+                model
+            }),
+            ..BlockRenderInfo::uniform(BlockRenderLayer::Cutout, 1, [255, 255, 255], false, 0)
+        };
+        let storage = single_block_storage(PaletteEntry::Runtime(1));
+        let mesh = mesh_subchunk(
+            &storage,
+            SubChunkNeighbors::default(),
+            |entry| match entry {
+                PaletteEntry::Runtime(1) => info,
+                _ => BlockRenderInfo::AIR,
+            },
+        );
+        assert_eq!(mesh.cutout.vertices.len(), 48);
+        for vertex in &mesh.cutout.vertices {
+            assert_eq!(
+                (vertex.u_crop(), vertex.v_crop()),
+                (8, 7),
+                "face {:?}",
+                vertex.face()
+            );
+        }
     }
 
     #[test]

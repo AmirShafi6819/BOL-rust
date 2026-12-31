@@ -483,6 +483,7 @@ fn is_passable(name: &str) -> bool {
             | "end_portal"
     ) || short == "torch"
         || short.ends_with("_torch")
+        || short.starts_with("colored_torch_")
         || short.ends_with("rail")
         || short.ends_with("_button")
         || short.ends_with("_sign")
@@ -1255,8 +1256,12 @@ mod tests {
     fn passable_names_do_not_swallow_solid_blocks() {
         for name in [
             "minecraft:torch",
+            "minecraft:colored_torch_blue",
             "minecraft:golden_rail",
             "minecraft:water",
+            "minecraft:oak_button",
+            "minecraft:ladder",
+            "minecraft:lever",
         ] {
             assert!(is_passable(name), "{name}");
         }
@@ -1265,6 +1270,8 @@ mod tests {
             "minecraft:glass",
             "minecraft:ice",
             "minecraft:trapdoor",
+            "minecraft:oak_fence_gate",
+            "minecraft:cobblestone_wall",
         ] {
             assert!(!is_passable(name), "{name}");
         }
