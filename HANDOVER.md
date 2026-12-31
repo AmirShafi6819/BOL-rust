@@ -1,9 +1,9 @@
-# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-007` (`M2-001`..`M2-007` merged)
+# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-007` (`M2-001`..`M2-007` merged); `M2-008` in review
 
 **Date:** 2026-12-31
-**Main verified at:** `9ca401e` (M2-007 merge; 11-stage `tools/verify.sh` passed on merged `main` in 118s, 468 tests; log `/tmp/verify-main-m2-007.log`)
+**Main verified at:** `9ca401e` (M2-007 merge; 11-stage `tools/verify.sh` passed on merged `main` in 118s, 468 tests; log `/tmp/verify-main-m2-007.log`; docs sync merged as `3d7bbcc`)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** none — `main` is green at `9ca401e`; next feature branch from `main` for TGA terrain texture decoding and non-cube fixtures.
+**Active branch:** `feat/m2-008-tga-textures` (M2-008: bounded TGA terrain texture decoding; in review).
 
 ## 1. What is done and verified
 
@@ -134,14 +134,22 @@
 - **Shader:** decodes the crop nibbles and maps `corner_u`/`corner_v` into the selected sub-rectangle before mip/tile sampling; real-window `renderer_atlas` adds a 4-quadrant tile checking full/u-first/v-first/u+v-first sampling (15 captures).
 - **Tests:** `bol-mesh` 19 (+2 crop roundtrip and box-face crop mapping; slab side crop assertions); `bol-render` real-window `renderer_atlas`; full 11-stage `tools/verify.sh` passed on branch (168s, 468 tests; log `/tmp/verify-m2-007.log`) and on merged `main` (118s, 468 tests; log `/tmp/verify-main-m2-007.log`).
 - **Docs/evidence:** `EV-066`, `M2-007` (`INTEGRATED`), parity `SYS-08`, `PROGRESS`.
-- **Limitations:** crop modes are quarter-step approximations (e.g. 1/16 carpet side uses last-quarter crop); no arbitrary UV rectangles yet; TGA terrain textures remain undecoded.
+- **Limitations:** crop modes are quarter-step approximations (e.g. 1/16 carpet side uses last-quarter crop); no arbitrary UV rectangles yet; TGA terrain textures are addressed by `M2-008`.
+
+### M2-008: Bounded TGA terrain texture decoding (branch `feat/m2-008-tga-textures`, in review)
+- **Decoder:** new `bol-assets::tga` bounded pure-Rust decoder (`MAX_TGA_BYTES` 8 MiB, `MAX_TGA_DIMENSION` 2048, `AssetError::Tga`): uncompressed/RLE true-color 16/24/32bpp and grayscale 8/16bpp, BGRA->RGBA conversion, descriptor alpha-bit handling, bottom-left/top-left and horizontal origin flips, ID-field skip, optional trailing footer; rejects colormapped/unsupported types or depths, zero/oversized dimensions, and truncated/overrunning RLE.
+- **Atlas loader:** `game_data` resolves terrain aliases within each layer in priority order, trying `.png` then `.tga` candidates per layer (extensionless, explicit `.png` with `.tga` fallback, explicit `.tga` with `.png` fallback), caching by first candidate; candidate slicing checks ASCII suffixes first so extensionless Unicode paths do not panic; local `1.21.51.1` atlas grows from 1,069 tiles/1,024x272 to 1,115 tiles/1,024x288 with no TGA decode failures among the 50 remaining fallback issues (4/2-bit or interlaced PNGs plus absent `cake`/`hanging_pale_moss` paths).
+- **Review hardening (Round 1):** fixed extensionless Unicode texture paths panicking during stem slicing and changed cross-format resolution to search candidates per layer in priority order (PNG-first only within a layer), so a higher-priority `.tga` overrides a lower-priority `.png`; added regression tests `extensionless_unicode_texture_paths_do_not_panic` and `higher_priority_tga_overrides_lower_priority_png`; re-ran full 11-stage verify (184s, 478 tests; log `/tmp/verify-m2-008-round1.log`).
+- **Tests:** `bol-assets` 53 lib (+10 TGA decoder/atlas/fallback tests; 1 ignored local); ignored local `bol-client` non-cube tile test resolves 40/40 including `minecraft:fern` and `minecraft:sugar_cane`; full 11-stage `tools/verify.sh` passed on branch (184s, 478 tests; log `/tmp/verify-m2-008-round1.log`).
+- **Docs/evidence:** `EV-067`, `M2-008`, parity `SYS-08`/`SYS-09`, `PROGRESS`.
+- **Limitations:** colormapped TGA rejected; no official-client visual comparison.
 
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
 | M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress (only M1-006 blocked)**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` merged (PR #67, security cookie + negative GUID); `M1-006` blocked on official BDS |
-| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas merged (PR #73); `M2-005` sky clear color, directional face shading, and linear distance fog merged (PR #75); `M2-006` sub-block vertex precision and non-cube block shapes (slabs/stairs/cross plants/carpets/snow layers/doors/trapdoors) merged (PR #77); `M2-007` partial-face UV cropping for non-cube box models merged (PR #79); next: TGA terrain texture decoding, fixture blocks (torches/buttons/levers/ladders) and connected fences/walls/panes, biome tint/lighting/fluids |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas merged (PR #73); `M2-005` sky clear color, directional face shading, and linear distance fog merged (PR #75); `M2-006` sub-block vertex precision and non-cube block shapes (slabs/stairs/cross plants/carpets/snow layers/doors/trapdoors) merged (PR #77); `M2-007` partial-face UV cropping for non-cube box models merged (PR #79); `M2-008` bounded TGA terrain texture decoding in review; next: PNG low-bit-depth/interlaced support, fixture blocks (torches/buttons/levers/ladders) and connected fences/walls/panes, biome tint/lighting/fluids |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
 | M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
@@ -160,11 +168,11 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
 - **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
 - **M2-003 remaining runtime medium risk (`RSK-010`)**: a dense streamed scene can reach 508 subchunks / 64 MiB under the mesh-byte budget, and scene completion uploads all meshes synchronously in one frame; user-visible hitch risk is unmeasured. Follow up with a completion-frame benchmark and per-frame upload bounds/incremental upload pacing if needed.
-- **M2 follow-ups**: `M2-006` non-cube shape limitations (partial-face UV stretch, fences/walls/panes/torches/buttons/levers still cube, approximate trapdoor open-edge orientation, undecoded TGA terrain textures such as fern/reeds), biome tint/lighting/fluids, dense-scene upload pacing, and the low-severity custom-definition truncation cap; live-BDS block-palette/chunk confirmation remains `M1-006`.
+- **M2 follow-ups**: `M2-006` non-cube shape limitations (fences/walls/panes/torches/buttons/levers still cube, approximate trapdoor open-edge orientation), PNG low-bit-depth (2/4-bit) and interlaced (Adam7) decoding plus absent `cake`/`hanging_pale_moss` vanilla references, biome tint/lighting/fluids, dense-scene upload pacing, and the low-severity custom-definition truncation cap; live-BDS block-palette/chunk confirmation remains `M1-006`.
 
 ## 4. Exact next task
 
-1. **Next M2 increment — TGA decoding + non-cube fixtures**: add TGA terrain texture decoding (resolves fern/reeds), fixture blocks (torches/buttons/levers/ladders/fence gates) and connected fences/walls/panes, followed by biome tint/lighting/fluids and optional dense-scene upload pacing (`RSK-010`).
+1. **Merge `M2-008` then next M2 increment — PNG edge cases + non-cube fixtures**: merge `feat/m2-008-tga-textures` after CI/review, then add PNG low-bit-depth/interlaced decoding and fixture blocks (torches/buttons/levers/ladders/fence gates) and connected fences/walls/panes, followed by biome tint/lighting/fluids and optional dense-scene upload pacing (`RSK-010`).
 2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; capture real `LevelChunk` payloads to confirm network framing/heightmap/sentinel semantics plus pack transfer/`StartGame`/persistence evidence (offline and online mode).
 3. **M1-005 live sign-in / `UNK-013`**: ask the user to complete Microsoft device-code sign-in with their legitimate account when needed; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate the third-party pack-chunk stall/auth1 disconnect without bypassing auth.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.

@@ -1360,8 +1360,8 @@ mod tests {
             ("minecraft:lily_of_the_valley", BTreeMap::new()),
             ("minecraft:dandelion", BTreeMap::new()),
             ("minecraft:short_grass", BTreeMap::new()),
-            // Fern and sugar cane reference TGA textures (`fern.tga`,
-            // `reeds.tga`) that the PNG-only atlas decoder does not decode yet.
+            ("minecraft:fern", BTreeMap::new()),
+            ("minecraft:sugar_cane", BTreeMap::new()),
             ("minecraft:oak_sapling", BTreeMap::new()),
             ("minecraft:spruce_sapling", BTreeMap::new()),
             ("minecraft:brown_mushroom", BTreeMap::new()),

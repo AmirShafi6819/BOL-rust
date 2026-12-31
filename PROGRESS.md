@@ -1,5 +1,15 @@
 # Progress Log
 
+## 2026-12-31 — M2-008: bounded TGA terrain texture decoding
+
+- **Decoder:** new `bol-assets::tga` bounded pure-Rust decoder (`MAX_TGA_BYTES` 8 MiB, `MAX_TGA_DIMENSION` 2048, `AssetError::Tga`): uncompressed/RLE true-color 16/24/32bpp and grayscale 8/16bpp, BGRA->RGBA, alpha-bit handling, bottom-left/top-left and horizontal origin flips, ID-field skip, optional trailing footer; rejects colormapped/unsupported types or depths, zero/oversized dimensions, and truncated/overrunning RLE.
+- **Atlas loader:** `game_data` tries `.png` then `.tga` candidates per layer in priority order for extensionless, explicit `.png` and explicit `.tga` aliases and caches by first candidate; candidate slicing checks ASCII suffixes first (extensionless Unicode paths safe); local `1.21.51.1` atlas grows to 1,115 tiles/1,024x288 (all 109 local TGA files are supported 32bpp type 2/10; no TGA decode failures remain among 50 fallback issues, which are 4/2-bit or interlaced PNGs plus absent `cake`/`hanging_pale_moss` paths).
+- **Tests:** `bol-assets` 53 lib (+10 TGA decoder/atlas/fallback tests; 1 ignored local); ignored local `bol-client` non-cube tile test resolves 40/40 including fern/sugar cane; full 11-stage `tools/verify.sh` pass on branch (`/tmp/verify-m2-008-round1.log`, 184s, 478 tests).
+- **Review hardening (PR #81 Round 1):** fixed Unicode extensionless path panic before suffix detection and changed fallback to resolve candidates within each layer in priority order (PNG-first only within a layer) so a higher-priority TGA overrides a lower-priority PNG; added two regression tests; re-ran full 11-stage verify (`/tmp/verify-m2-008-round1.log`, 184s, 478 tests).
+- **Docs/evidence:** `EV-067`, task `M2-008` (`READY_FOR_REVIEW`), parity `SYS-08`/`SYS-09`, HANDOVER/roadmap/PROGRESS/README.
+- **Limitations / next:** colormapped TGA rejected; no official-client visual comparison. Next: merge M2-008 after CI/review, then PNG low-bit-depth/interlaced support, fixture blocks/connected fences/walls/panes, biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`).
+
+
 ## 2026-12-31 — M2-007 merged + integration docs sync
 
 - **Merged:** PR #79 (`feat/m2-007-uv-crop`) merged as `9ca401e` with clean Round 1 review (one informational note triaged irrelevant); CI green.
