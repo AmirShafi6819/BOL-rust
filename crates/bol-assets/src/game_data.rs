@@ -6,8 +6,8 @@
 //! [`PackStack`] from the base `vanilla` resource pack plus every versioned
 //! `vanilla_<version>` overlay (highest version first), merges the layered
 //! `textures/terrain_texture.json` and root `blocks.json` metadata, and
-//! composes a dynamic `16x16`-tile terrain atlas from the PNGs referenced by
-//! the merged terrain map.
+//! composes a dynamic `16x16`-tile terrain atlas from the PNG and TGA textures
+//! referenced by the merged terrain map.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::png::{MAX_PNG_BYTES, PngImage, decode_png};
 use crate::terrain::{
     BlockTextureSet, BlocksTextureMap, MAX_ASSET_JSON_BYTES, TerrainTextureAtlasMap,
 };
+use crate::tga::{MAX_TGA_BYTES, decode_tga};
 use crate::{AssetError, Result};
 
 /// Environment variable that overrides game-data discovery when set to a
@@ -453,30 +454,38 @@ fn build_game_atlas(
     for (alias, paths) in sorted_aliases {
         let mut alias_tiles = Vec::with_capacity(paths.len());
         for raw_path in paths {
-            let png_path = if raw_path.to_ascii_lowercase().ends_with(".png") {
-                raw_path.clone()
-            } else {
-                format!("{raw_path}.png")
-            };
-            if let Err(error) = normalize_relative_asset_path(&png_path) {
+            let candidates = texture_path_candidates(raw_path);
+            let cache_key = candidates[0].clone();
+            let mut safe_candidates = Vec::with_capacity(candidates.len());
+            let mut unsafe_reason: Option<String> = None;
+            for candidate in &candidates {
+                match normalize_relative_asset_path(candidate) {
+                    Ok(_) => safe_candidates.push(candidate.clone()),
+                    Err(error) => {
+                        if unsafe_reason.is_none() {
+                            unsafe_reason = Some(format!("unsafe texture path: {error}"));
+                        }
+                    }
+                }
+            }
+            if safe_candidates.is_empty() {
                 missing_tile_fallbacks += 1;
                 push_issue(
                     &mut issues,
                     alias,
-                    &png_path,
-                    format!("unsafe texture path: {error}"),
+                    &cache_key,
+                    unsafe_reason.unwrap_or_else(|| "unsafe texture path".to_owned()),
                 );
-                alias_tiles.push(0);
                 continue;
             }
-            if let Some(&tile) = path_to_tile.get(&png_path) {
+            if let Some(&tile) = path_to_tile.get(&cache_key) {
                 alias_tiles.push(tile);
                 if tile == 0 {
                     missing_tile_fallbacks += 1;
                 }
                 continue;
             }
-            let tile_index = match load_texture_tile(stack, &png_path) {
+            let tile_index = match load_texture_tile(stack, &safe_candidates) {
                 Ok(tile) => {
                     if tiles.len() >= MAX_GAME_ATLAS_TILES {
                         return Err(AssetError::Json(format!(
@@ -491,11 +500,11 @@ fn build_game_atlas(
                 }
                 Err(reason) => {
                     missing_tile_fallbacks += 1;
-                    push_issue(&mut issues, alias, &png_path, reason);
+                    push_issue(&mut issues, alias, &cache_key, reason);
                     0
                 }
             };
-            path_to_tile.insert(png_path, tile_index);
+            path_to_tile.insert(cache_key, tile_index);
             alias_tiles.push(tile_index);
         }
         if !alias_tiles.is_empty() {
@@ -539,13 +548,49 @@ fn push_issue(issues: &mut Vec<GameAtlasIssue>, alias: &str, path: &str, reason:
     }
 }
 
-fn load_texture_tile(stack: &PackStack, png_path: &str) -> std::result::Result<Vec<u8>, String> {
-    let bytes = stack
-        .read_bounded(png_path, MAX_PNG_BYTES)
-        .map_err(|e| format!("read failed: {e}"))?
-        .ok_or_else(|| "file not found in any layer".to_owned())?;
-    let image = decode_png(&bytes).map_err(|e| format!("decode failed: {e}"))?;
-    Ok(resample_tile(&image))
+fn texture_path_candidates(raw_path: &str) -> Vec<String> {
+    let lower = raw_path.to_ascii_lowercase();
+    if raw_path.len() >= 4 {
+        let stem = &raw_path[..raw_path.len() - 4];
+        if lower.ends_with(".png") {
+            return vec![raw_path.to_owned(), format!("{stem}.tga")];
+        }
+        if lower.ends_with(".tga") {
+            return vec![raw_path.to_owned(), format!("{stem}.png")];
+        }
+    }
+    vec![format!("{raw_path}.png"), format!("{raw_path}.tga")]
+}
+
+fn load_texture_tile(
+    stack: &PackStack,
+    candidates: &[String],
+) -> std::result::Result<Vec<u8>, String> {
+    for path in candidates {
+        let is_tga = path.to_ascii_lowercase().ends_with(".tga");
+        let max_bytes = if is_tga { MAX_TGA_BYTES } else { MAX_PNG_BYTES };
+        let Some(bytes) = stack
+            .read_bounded(path, max_bytes)
+            .map_err(|e| format!("read failed: {e}"))?
+        else {
+            continue;
+        };
+        let image = if is_tga {
+            let tga = decode_tga(&bytes).map_err(|e| format!("decode failed: {e}"))?;
+            PngImage {
+                width: tga.width,
+                height: tga.height,
+                rgba: tga.rgba,
+            }
+        } else {
+            decode_png(&bytes).map_err(|e| format!("decode failed: {e}"))?
+        };
+        return Ok(resample_tile(&image));
+    }
+    Err(format!(
+        "file not found in any layer (tried {})",
+        candidates.join(", ")
+    ))
 }
 
 fn resample_tile(image: &PngImage) -> Vec<u8> {
@@ -663,6 +708,20 @@ mod tests {
         chunk(b"IDAT", &zlib);
         chunk(b"IEND", &[]);
         png
+    }
+
+    fn encode_solid_tga(width: u16, height: u16, color: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0u8; 18];
+        out[2] = 2;
+        out[12..14].copy_from_slice(&width.to_le_bytes());
+        out[14..16].copy_from_slice(&height.to_le_bytes());
+        out[16] = 32;
+        out[17] = 0x28;
+        let pixel = [color[2], color[1], color[0], color[3]];
+        for _ in 0..u32::from(width) * u32::from(height) {
+            out.extend_from_slice(&pixel);
+        }
+        out
     }
 
     fn crc32_continue(crc: u32, data: &[u8]) -> u32 {
@@ -855,6 +914,55 @@ mod tests {
     }
 
     #[test]
+    fn resolves_tga_textures_with_png_first_fallback_and_caches_paths() {
+        let root = TempData::new("tga");
+        let base = "resource_packs/vanilla";
+        root.write(
+            &format!("{base}/textures/terrain_texture.json"),
+            br#"{
+                "texture_data": {
+                    "fern": {"textures": "textures/blocks/fern"},
+                    "fern_dup": {"textures": "textures/blocks/fern"},
+                    "reeds": {"textures": "textures/blocks/reeds.png"},
+                    "tallgrass": {"textures": "textures/blocks/tallgrass.tga"}
+                }
+            }"#,
+        );
+        root.write(&format!("{base}/blocks.json"), b"{}");
+        root.write(
+            &format!("{base}/textures/blocks/fern.tga"),
+            &encode_solid_tga(16, 16, [20, 180, 40, 200]),
+        );
+        root.write(
+            &format!("{base}/textures/blocks/reeds.tga"),
+            &encode_solid_tga(16, 16, [120, 170, 30, 255]),
+        );
+        root.write(
+            &format!("{base}/textures/blocks/tallgrass.tga"),
+            &encode_solid_tga(16, 16, [60, 150, 50, 255]),
+        );
+
+        let assets = GameTerrainAssets::load(&root.root).expect("load TGA assets");
+        let atlas = &assets.atlas;
+        assert_eq!(atlas.missing_tile_fallbacks(), 0);
+        assert!(atlas.issues().is_empty());
+        assert_eq!(atlas.tile_count, 4);
+        let fern = atlas.tile_for_alias("fern", 0).unwrap();
+        assert_ne!(fern, 0);
+        assert_eq!(atlas.tile_for_alias("fern_dup", 0), Some(fern));
+        assert_eq!(atlas.tile_pixel(fern, 0, 0), Some([20, 180, 40, 200]));
+        let reeds = atlas.tile_for_alias("reeds", 0).unwrap();
+        assert_ne!(reeds, 0);
+        assert_ne!(reeds, fern);
+        assert_eq!(atlas.tile_pixel(reeds, 0, 0), Some([120, 170, 30, 255]));
+        let tallgrass = atlas.tile_for_alias("tallgrass", 0).unwrap();
+        assert_ne!(tallgrass, 0);
+        assert_ne!(tallgrass, fern);
+        assert_ne!(tallgrass, reeds);
+        assert_eq!(atlas.tile_pixel(tallgrass, 0, 0), Some([60, 150, 50, 255]));
+    }
+
+    #[test]
     fn higher_priority_layers_override_metadata_and_textures_in_dynamic_atlas() {
         let root = TempData::new("extra-layers");
         write_pack_files(&root);
@@ -984,6 +1092,14 @@ mod tests {
             assets.atlas.rgba.len(),
             (assets.atlas.width * assets.atlas.height * 4) as usize
         );
+        for alias in ["fern", "reeds"] {
+            let tile = assets
+                .atlas
+                .tile_for_alias(alias, 0)
+                .unwrap_or_else(|| panic!("expected {alias} tile"));
+            assert_ne!(tile, 0, "{alias} TGA should decode to a non-missing tile");
+            assert!(assets.atlas.tile_pixel(tile, 0, 0).is_some());
+        }
         for block in [
             "minecraft:stone",
             "minecraft:grass",

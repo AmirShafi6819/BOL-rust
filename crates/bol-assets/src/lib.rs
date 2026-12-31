@@ -13,6 +13,7 @@ pub mod pack_cache;
 pub mod pack_stack;
 pub mod png;
 pub mod terrain;
+pub mod tga;
 
 pub use archive::{
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_UNCOMPRESSED_BYTES, PackArchive,
@@ -39,6 +40,7 @@ pub use terrain::{
     BlockTextureSet, BlocksTextureMap, FlipbookEntry, TerrainTextureAtlasMap,
     parse_blocks_sound_map, strip_json_comments,
 };
+pub use tga::{MAX_TGA_BYTES, MAX_TGA_DIMENSION, TgaImage, decode_tga};
 
 use std::fmt;
 
@@ -56,6 +58,8 @@ pub enum AssetError {
     InvalidManifest(&'static str),
     /// Malformed, unsupported, or oversized PNG texture.
     Png(String),
+    /// Malformed, unsupported, or oversized TGA texture.
+    Tga(String),
     /// Filesystem I/O or pack-root validation error.
     Io(String),
     /// Malformed, oversized, encrypted, or unsupported resource-pack archive.
@@ -71,6 +75,7 @@ impl fmt::Display for AssetError {
             Self::UnsafePath(p) => write!(f, "unsafe asset path rejected: {p}"),
             Self::InvalidManifest(msg) => write!(f, "invalid pack manifest: {msg}"),
             Self::Png(msg) => write!(f, "PNG texture error: {msg}"),
+            Self::Tga(msg) => write!(f, "TGA texture error: {msg}"),
             Self::Io(msg) => write!(f, "asset I/O error: {msg}"),
             Self::Archive(msg) => write!(f, "asset archive error: {msg}"),
             Self::Cache(msg) => write!(f, "asset pack cache error: {msg}"),
