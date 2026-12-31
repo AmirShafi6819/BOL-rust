@@ -673,6 +673,9 @@ impl CraftingBook {
         recipe_id: u32,
         request_id: i32,
     ) -> Result<ItemStackRequestPacket, &'static str> {
+        if request_id >= 0 || request_id & 1 == 0 {
+            return Err("craft request ID must be negative and odd");
+        }
         if !self.recipes.iter().any(|r| r.network_id == recipe_id) {
             return Err("unknown recipe network id");
         }
@@ -1353,7 +1356,10 @@ mod tests {
                 repetitions: 1,
             }]
         );
-        assert!(book.craft_request(99, 1).is_err());
+        assert!(book.craft_request(99, -1).is_err());
+        for invalid in [0, 1, -2, i32::MIN] {
+            assert!(book.craft_request(8, invalid).is_err());
+        }
         let encoded = packet.encode().unwrap();
         assert_eq!(ItemStackRequestPacket::decode(&encoded).unwrap(), packet);
     }
