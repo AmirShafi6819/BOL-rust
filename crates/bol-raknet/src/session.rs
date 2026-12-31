@@ -87,6 +87,7 @@ pub struct ClientSession {
     mtu_index: usize,
     mtu_attempts: u8,
     negotiated_mtu: u16,
+    security_cookie: Option<u32>,
     next_send_seq: u32,
     next_reliable_idx: u32,
     next_order_idx: [u32; 32],
@@ -116,6 +117,7 @@ impl ClientSession {
             mtu_index: 0,
             mtu_attempts: 0,
             negotiated_mtu: SAFE_MTU_LADDER[0],
+            security_cookie: None,
             next_send_seq: 0,
             next_reliable_idx: 0,
             next_order_idx: [0; 32],
@@ -357,6 +359,7 @@ impl ClientSession {
             server_address: SystemAddress(self.server_addr),
             mtu: self.negotiated_mtu,
             client_guid: self.client_guid as u64,
+            cookie: self.security_cookie,
         };
         out.push(SessionEvent::SendDatagram(pkt.encode()));
     }
@@ -375,12 +378,18 @@ impl ClientSession {
         }
         match OfflinePacket::decode(datagram)? {
             OfflinePacket::OpenConnectionReply1 {
-                mtu, use_security, ..
+                mtu,
+                use_security,
+                cookie,
+                ..
             } if self.state == SessionState::OpenConn1 => {
-                if use_security {
-                    self.close_local("unsupported RakNet security flag", out);
-                    return Ok(());
-                }
+                // Modern Bedrock servers (RakNet v11 with security) return a
+                // per-connection cookie that must be echoed in Request2.
+                self.security_cookie = if use_security {
+                    Some(cookie.unwrap_or(0))
+                } else {
+                    None
+                };
                 self.negotiated_mtu = mtu.clamp(576, 1492);
                 self.state = SessionState::OpenConn2;
                 self.send_ocr2(now_ms, out);
@@ -703,6 +712,7 @@ mod tests {
         let or1 = OfflinePacket::OpenConnectionReply1 {
             server_guid: 99,
             use_security: false,
+            cookie: None,
             mtu: 1400,
         }
         .encode();
@@ -774,5 +784,48 @@ mod tests {
         client.start(0, &mut out);
         client.tick(MAX_HANDSHAKE_MS + 1, &mut out);
         assert_eq!(client.state(), SessionState::Disconnected);
+    }
+
+    #[test]
+    fn security_cookie_reply1_is_echoed_in_ocr2() {
+        let mut client = ClientSession::new("127.0.0.1:19132".parse().unwrap(), -42, 0);
+        let mut out = Vec::new();
+        client.start(0, &mut out);
+        out.clear();
+
+        let or1 = OfflinePacket::OpenConnectionReply1 {
+            server_guid: 99,
+            use_security: true,
+            cookie: Some(0x8EAD_DE1A),
+            mtu: 1228,
+        }
+        .encode();
+        client.handle_datagram(&or1, 10, &mut out).unwrap();
+        assert_eq!(client.state(), SessionState::OpenConn2);
+        assert_eq!(client.mtu(), 1228);
+        let sent = out
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::SendDatagram(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("OCR2 emitted");
+        match OfflinePacket::decode_ocr2(&sent, true).unwrap() {
+            OfflinePacket::OpenConnectionRequest2 {
+                mtu,
+                cookie,
+                client_guid,
+                ..
+            } => {
+                assert_eq!(mtu, 1228);
+                assert_eq!(cookie, Some(0x8EAD_DE1A));
+                assert_eq!(client_guid, (-42i64) as u64);
+            }
+            other => panic!("expected OCR2, got {other:?}"),
+        }
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, SessionEvent::Disconnected(_)))
+        );
     }
 }

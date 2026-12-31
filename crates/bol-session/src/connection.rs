@@ -49,11 +49,14 @@ fn random_client_guid() -> i64 {
     let bytes = *Uuid::new_v4().as_bytes();
     let mut guid_bytes = [0u8; 8];
     guid_bytes.copy_from_slice(&bytes[..8]);
-    let mut client_guid = i64::from_le_bytes(guid_bytes);
-    if client_guid == 0 {
-        client_guid = 1;
+    let raw = i64::from_le_bytes(guid_bytes);
+    // Vanilla Bedrock clients always send a negative GUID; servers built on
+    // go-raknet reject zero/positive GUIDs during OpenConnectionRequest2.
+    match raw {
+        0 | i64::MIN => -1,
+        value if value > 0 => -value,
+        value => value,
     }
-    client_guid
 }
 
 impl ConnectionConfig {
@@ -561,5 +564,17 @@ impl ClientConnection {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_client_guid_is_always_negative() {
+        for _ in 0..256 {
+            assert!(random_client_guid() < 0);
+        }
     }
 }
