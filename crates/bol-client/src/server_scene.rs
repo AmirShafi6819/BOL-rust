@@ -812,7 +812,20 @@ pub(crate) fn set_storage_runtime_block(
         Some(index) => index,
         None => {
             if storage.palette.len() >= SUBCHUNK_VOLUME {
-                return Err("palette is full");
+                // Exclude the replaced cell so even 4096 unique cells can change.
+                let mut used = [false; SUBCHUNK_VOLUME];
+                let target = yzx_index(x, y, z);
+                for (cell, &index) in storage.indices.iter().enumerate() {
+                    if cell != target {
+                        *used
+                            .get_mut(usize::from(index))
+                            .ok_or("invalid palette index")? = true;
+                    }
+                }
+                let free = used.iter().position(|v| !*v).ok_or("palette is full")?;
+                storage.palette[free] = PaletteEntry::Runtime(runtime_id);
+                storage.indices[target] = free as u16;
+                return Ok(());
             }
             storage.palette.push(PaletteEntry::Runtime(runtime_id));
             storage.palette.len() - 1
@@ -905,6 +918,20 @@ mod tests {
             )
             .unwrap();
         column
+    }
+
+    #[test]
+    fn full_palette_can_replace_one_unique_cell() {
+        let mut s = PalettedStorage {
+            bits_per_block: 16,
+            is_runtime: true,
+            palette: (0..4096).map(PaletteEntry::Runtime).collect(),
+            indices: (0..4096).collect(),
+        };
+        set_storage_runtime_block(&mut s, 1, 2, 3, 9999).unwrap();
+        assert_eq!(s.get(1, 2, 3), Some(&PaletteEntry::Runtime(9999)));
+        assert_eq!(s.palette.len(), 4096);
+        assert_eq!(s.get(0, 0, 0), Some(&PaletteEntry::Runtime(0)));
     }
 
     #[test]
