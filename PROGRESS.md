@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-006 merged + integration docs sync
+
+- **Merged:** PR #77 (`feat/m2-006-non-cube-block-models`) merged as `8373271` after two review rounds: Round 1 recognized all `double_cut_copper_slab` variants as full cubes and fixed closed-door edges to derive from facing with hinge-driven open rotation; Round 2 clean. CI green.
+- **Merged-main verification:** full 11-stage `tools/verify.sh` passed on `8373271` in 97s, 466 tests (`/tmp/verify-main-m2-006.log`).
+- **Docs sync (`docs/m2-006-integrated`):** task-registry `M2-006` -> `INTEGRATED` with merged PR #77; HANDOVER rewritten for M2 through `M2-006` (main verified at `8373271`); README/roadmap/PROGRESS updated; evidence `EV-065` current; parity `SYS-08` updated for non-cube shapes.
+- **Next:** M2 biome tint/lighting/fluids plus non-cube follow-ups (fence/wall/pane neighbor connections, torches/buttons/levers, partial-face UV crop, TGA texture decoding), optional dense-scene upload pacing (`RSK-010`); `M1-006` official BDS acceptance remains blocked; live Microsoft sign-in remains user-interactive.
+
+
 ## 2026-12-31 — M2-006: sub-block vertex precision and non-cube block shapes
 
 - **Vertex:** `PackedChunkVertex` stays 12 bytes (`3 x u32`) with `x:9|y:9|z:9|face:3|ao:2` in 1/16-block units (`0..=256`) and `uv_corner`/`block_light`/`sky_light` moved into the high `flags` word (`word1` bits 19..28); `pack` remains the block-corner wrapper, `pack_units`/`pos_units` expose sub-block precision; shader decodes coordinates `/16.0` and translucent centroid uses `pos_units()/16.0`.
