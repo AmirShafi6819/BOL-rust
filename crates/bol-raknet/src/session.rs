@@ -19,7 +19,7 @@ use crate::offline::OfflinePacket;
 use crate::split::{SplitLimits, SplitReassembler};
 use crate::{RakNetError, Result};
 use bol_codec::ByteWriter;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 
 /// Safe default Bedrock MTU probe ladder (IPv4 & IPv6 tunnel-safe ceiling `1400`).
@@ -35,6 +35,8 @@ const MAX_RTT_MS: u64 = 10_000;
 const MIN_RTO_MS: u64 = 100;
 /// Caps exponential retransmission backoff at `2^4` times the base timeout.
 const MAX_BACKOFF_SHIFT: u32 = 4;
+/// Bound on out-of-order reliable indices remembered for duplicate detection.
+const MAX_TRACKED_RELIABLE: usize = 4096;
 
 /// Computes the exact `OpenConnectionRequest1` (`0x05`) zero-padding byte count.
 ///
@@ -105,6 +107,10 @@ pub struct ClientSession {
     pending_acks: Vec<u32>,
     sent_reliable: HashMap<u32, SentDatagram>,
     reassembler: SplitReassembler,
+    /// Lowest reliable index not yet received.
+    recv_reliable_base: u32,
+    /// Reliable indices received ahead of `recv_reliable_base`.
+    recv_reliable_ahead: BTreeSet<u32>,
     last_recv_ms: u64,
     handshake_start_ms: u64,
     last_handshake_ms: u64,
@@ -135,6 +141,8 @@ impl ClientSession {
             pending_acks: Vec::new(),
             sent_reliable: HashMap::new(),
             reassembler: SplitReassembler::new(SplitLimits::default()),
+            recv_reliable_base: 0,
+            recv_reliable_ahead: BTreeSet::new(),
             last_recv_ms: now_ms,
             handshake_start_ms: now_ms,
             last_handshake_ms: 0,
@@ -431,6 +439,11 @@ impl ClientSession {
         now_ms: u64,
         out: &mut Vec<SessionEvent>,
     ) -> Result<()> {
+        if let Some(index) = frame.reliable_index
+            && !self.accept_reliable(index)
+        {
+            return Ok(());
+        }
         let payload = if let Some(split) = frame.split {
             match self.reassembler.push_at(split, frame.body, now_ms)? {
                 Some(full) => full,
@@ -477,6 +490,34 @@ impl ClientSession {
             return Ok(());
         }
         self.deliver_payload(payload, now_ms, out)
+    }
+
+    /// Records a reliable index, returning `false` if it was already seen.
+    ///
+    /// A retransmitted frame (lost ACK) must not be processed twice: split
+    /// fragments would otherwise open a reassembly that can never complete.
+    fn accept_reliable(&mut self, index: u32) -> bool {
+        if seq_diff_u24(index, self.recv_reliable_base) < 0
+            || !self.recv_reliable_ahead.insert(index)
+        {
+            return false;
+        }
+        while self.recv_reliable_ahead.remove(&self.recv_reliable_base) {
+            self.recv_reliable_base = self.recv_reliable_base.wrapping_add(1) & U24_MASK;
+        }
+        // A gap that is never filled must not grow the set without bound.
+        if self.recv_reliable_ahead.len() > MAX_TRACKED_RELIABLE {
+            let base = self.recv_reliable_base;
+            if let Some(next) = self
+                .recv_reliable_ahead
+                .iter()
+                .copied()
+                .min_by_key(|&i| seq_diff_u24(i, base))
+            {
+                self.recv_reliable_base = next;
+            }
+        }
+        true
     }
 
     fn deliver_payload(
@@ -869,5 +910,18 @@ mod tests {
         assert_eq!(resent(&mut session, MIN_RTO_MS * 2), 0);
         assert_eq!(resent(&mut session, MIN_RTO_MS * 3), 1);
         assert_eq!(session.rtt_ms, 1, "timeouts must not inflate the RTT");
+    }
+
+    #[test]
+    fn duplicate_reliable_indices_are_rejected_even_out_of_order() {
+        let addr: SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let mut session = ClientSession::new(addr, 1, 0);
+        assert!(session.accept_reliable(1));
+        assert!(!session.accept_reliable(1));
+        assert!(session.accept_reliable(0));
+        assert!(!session.accept_reliable(0));
+        assert!(!session.accept_reliable(1));
+        assert!(session.accept_reliable(2));
+        assert!(session.recv_reliable_ahead.is_empty());
     }
 }
