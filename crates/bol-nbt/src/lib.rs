@@ -571,6 +571,25 @@ mod tests {
     }
 
     #[test]
+    fn truncated_roots_never_decode_as_complete() {
+        for enc in [NbtEncoding::LittleEndian, NbtEncoding::NetworkLittleEndian] {
+            let mut w = ByteWriter::new();
+            write_named_root(&mut w, "world", &sample_compound(), enc).unwrap();
+            for n in 0..w.len() {
+                assert!(
+                    read_named_root(
+                        &mut ByteReader::new(&w.as_bytes()[..n]),
+                        enc,
+                        DEFAULT_MAX_DEPTH
+                    )
+                    .is_err(),
+                    "{enc:?} at {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn caller_cannot_disable_the_depth_budget() {
         let mut data = [10, 0, 0].repeat(DEFAULT_MAX_DEPTH + 1);
         data.extend(vec![0; DEFAULT_MAX_DEPTH + 1]);
