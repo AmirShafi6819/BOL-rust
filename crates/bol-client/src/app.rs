@@ -928,12 +928,15 @@ impl ClientApp {
             ];
             let camera_position = [camera.position.x, camera.position.y, camera.position.z];
             let scene_center_changed = self.server_scene_center != Some(camera_section);
+            let job_active = self.server_scene_job.is_some();
             let job_matches_center = self
                 .server_scene_job
                 .as_ref()
                 .is_some_and(|(_, center)| *center == camera_section);
+            let restart_for_center = job_active && !job_matches_center;
+            let start_job = !job_active && (self.server_scene_dirty || scene_center_changed);
             if !self.received_chunks.is_empty()
-                && (self.server_scene_dirty || (scene_center_changed && !job_matches_center))
+                && (restart_for_center || start_job)
                 && let Some(_visuals) = &self.block_visuals
             {
                 self.server_scene_job = Some((
@@ -988,7 +991,6 @@ impl ClientApp {
                 );
                 self.mesh_count = mesh_count;
                 self.subchunk_count = subchunk_count;
-                self.server_scene_dirty = false;
                 self.server_scene_center = Some(center);
             }
         } else if let Some(streamer) = self.streamer.as_mut()

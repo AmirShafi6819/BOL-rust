@@ -31,10 +31,6 @@ pub(crate) const MAX_SCENE_HORIZONTAL_RADIUS_CHUNKS: i32 = 4;
 pub(crate) const MAX_SCENE_VERTICAL_RADIUS_SECTIONS: i32 = 4;
 /// Maximum estimated CPU/GPU mesh bytes generated for one server scene upload.
 pub(crate) const MAX_SCENE_MESH_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum candidate subchunks scanned per scene rebuild.
-pub(crate) const MAX_SCENE_CANDIDATES: usize = 256;
-/// Maximum non-empty subchunks emitted per scene rebuild.
-pub(crate) const MAX_SCENE_SUBCHUNKS: usize = 64;
 
 /// Budgets applied while meshing a server scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +38,6 @@ pub(crate) struct SceneMeshLimits {
     pub(crate) horizontal_radius_chunks: i32,
     pub(crate) vertical_radius_sections: i32,
     pub(crate) max_mesh_bytes: usize,
-    pub(crate) max_candidates: usize,
-    pub(crate) max_subchunks: usize,
 }
 
 impl Default for SceneMeshLimits {
@@ -52,8 +46,6 @@ impl Default for SceneMeshLimits {
             horizontal_radius_chunks: MAX_SCENE_HORIZONTAL_RADIUS_CHUNKS,
             vertical_radius_sections: MAX_SCENE_VERTICAL_RADIUS_SECTIONS,
             max_mesh_bytes: MAX_SCENE_MESH_BYTES,
-            max_candidates: MAX_SCENE_CANDIDATES,
-            max_subchunks: MAX_SCENE_SUBCHUNKS,
         }
     }
 }
@@ -207,10 +199,9 @@ impl ServerChunkStore {
     ///
     /// Candidates are limited to `horizontal_radius_chunks` columns and
     /// `vertical_radius_sections` sections around the camera section and
-    /// visited nearest-first. Processing stops at `max_candidates`, at
-    /// `max_subchunks` emitted non-empty subchunks, or when the next mesh would
-    /// exceed `max_mesh_bytes`; the result marks truncation when a budget
-    /// stopped before the window finished.
+    /// visited nearest-first. All window candidates are processed unless the
+    /// next mesh would exceed `max_mesh_bytes`; the result marks truncation
+    /// when the byte budget stopped before the window finished.
     #[cfg(test)]
     pub(crate) fn mesh_scene(
         &self,
@@ -263,12 +254,6 @@ impl ServerChunkStore {
         let started = Instant::now();
         let mut processed_this_call = 0usize;
         while !job.is_done() {
-            if job.entries.len() >= job.limits.max_subchunks
-                || job.processed_candidates >= job.limits.max_candidates
-            {
-                job.truncated = job.next < job.candidates.len();
-                break;
-            }
             if processed_this_call > 0
                 && (started.elapsed() >= max_duration || processed_this_call >= max_candidates)
             {
@@ -610,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn progressive_scene_mesh_bounds_work_per_step_and_caps_candidates() {
+    fn progressive_scene_mesh_bounds_work_per_step_and_keeps_full_window() {
         let visuals = visuals();
         let mut store = ServerChunkStore::new();
         for cx in 0..4 {
@@ -619,34 +604,39 @@ mod tests {
                 column_with_storage(cx, 0, 4, storage_with_block(0, 0, 0, VANILLA_STONE)),
             );
         }
-        let limits = SceneMeshLimits {
-            max_candidates: 2,
-            max_subchunks: 64,
-            ..SceneMeshLimits::default()
-        };
-        let mut job = store.start_scene_mesh([0.0, 65.0, 0.0], limits);
+        let mut job = store.start_scene_mesh([0.0, 65.0, 0.0], SceneMeshLimits::default());
         assert!(!store.step_scene_mesh(&visuals, &mut job, 1, Duration::from_secs(60)));
         assert_eq!(job.processed_candidates, 1);
-        assert!(store.step_scene_mesh(&visuals, &mut job, 1, Duration::from_secs(60)));
+        assert!(!store.step_scene_mesh(&visuals, &mut job, 1, Duration::from_secs(60)));
         assert_eq!(job.processed_candidates, 2);
+        assert!(store.step_scene_mesh(&visuals, &mut job, 8, Duration::from_secs(60)));
         let scene = job.into_result();
-        assert!(scene.truncated);
+        assert!(!scene.truncated);
         assert_eq!(scene.candidate_subchunks, 4);
-        assert_eq!(scene.processed_candidates, 2);
-        assert_eq!(scene.entries.len(), 2);
+        assert_eq!(scene.processed_candidates, 4);
+        assert_eq!(scene.entries.len(), 4);
 
+        // Stepping to completion processes every candidate in the window.
+        let mut job = store.start_scene_mesh([0.0, 65.0, 0.0], SceneMeshLimits::default());
+        assert!(store.step_scene_mesh(&visuals, &mut job, 8, Duration::from_secs(60)));
+        let scene = job.into_result();
+        assert!(!scene.truncated);
+        assert_eq!(scene.processed_candidates, 4);
+        assert_eq!(scene.entries.len(), 4);
+
+        // Only the mesh-byte budget may truncate the window.
+        let single_bytes = scene.mesh_bytes / 4;
         let mut job = store.start_scene_mesh(
             [0.0, 65.0, 0.0],
             SceneMeshLimits {
-                max_candidates: 4,
-                max_subchunks: 1,
+                max_mesh_bytes: single_bytes,
                 ..SceneMeshLimits::default()
             },
         );
-        assert!(store.step_scene_mesh(&visuals, &mut job, 4, Duration::from_secs(60)));
+        assert!(store.step_scene_mesh(&visuals, &mut job, 8, Duration::from_secs(60)));
         let scene = job.into_result();
         assert!(scene.truncated);
         assert_eq!(scene.entries.len(), 1);
-        assert_eq!(scene.processed_candidates, 1);
+        assert_eq!(scene.processed_candidates, 2);
     }
 }
