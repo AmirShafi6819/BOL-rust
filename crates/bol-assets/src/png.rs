@@ -1,11 +1,16 @@
 //! Bounded pure-Rust PNG decoder for user-supplied resource-pack textures.
 //!
-//! Supports non-interlaced 8-bit PNGs with color types grayscale (`0`), RGB
-//! (`2`), indexed palette (`3`), grayscale+alpha (`4`), and RGBA (`6`), with
-//! all five standard row filters and `tRNS` transparency. No `unsafe`, no C
-//! dependencies (`flate2`'s pure-Rust `rust_backend`), and hard caps on input
-//! size and image dimensions so malformed or hostile pack files fail with an
-//! [`AssetError::Png`] instead of panicking or allocating without bound.
+//! Supports every valid PNG color-type/bit-depth combination useful for
+//! resource-pack textures: grayscale (`0`) at 1/2/4/8/16 bits, indexed palette
+//! (`3`) at 1/2/4/8 bits, RGB (`2`), grayscale+alpha (`4`), and RGBA (`6`) at
+//! 8/16 bits, with all five standard row filters, `tRNS` transparency, and
+//! Adam7 interlacing. 16-bit samples are reduced to RGBA8 using their high
+//! byte. No `unsafe`, no C dependencies (`flate2`'s pure-Rust `rust_backend`),
+//! and hard caps on input size, image dimensions, and decompressed scanline
+//! bytes so malformed or hostile pack files fail with an [`AssetError::Png`]
+//! instead of panicking or allocating without bound.
+
+use std::io::Read;
 
 use crate::{AssetError, Result};
 
@@ -13,6 +18,9 @@ use crate::{AssetError, Result};
 pub const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum accepted texture width or height in pixels.
 pub const MAX_PNG_DIMENSION: u32 = 2048;
+/// Maximum accepted decompressed scanline bytes (`64 MiB`, enough for a
+/// 2048x2048 16-bit RGBA image plus filter bytes and Adam7 pass overhead).
+pub const MAX_PNG_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decoded PNG as tightly-packed row-major RGBA8 pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +52,11 @@ impl PngImage {
 ///
 /// Returns [`AssetError::Png`] if the input exceeds [`MAX_PNG_BYTES`], is not
 /// a valid PNG (signature, chunk lengths, CRC32, required chunks), uses an
-/// unsupported feature (bit depth other than 8, interlacing, unknown critical
-/// chunks), exceeds [`MAX_PNG_DIMENSION`], has malformed compressed scanlines
-/// or filters, or contains out-of-range palette/gray/RGB transparency values.
+/// unsupported feature (invalid color-type/bit-depth combination, unknown
+/// interlace method, unknown critical chunks), exceeds
+/// [`MAX_PNG_DIMENSION`] or [`MAX_PNG_DECOMPRESSED_BYTES`], has malformed
+/// compressed scanlines or filters, or contains out-of-range palette/gray/RGB
+/// transparency values.
 pub fn decode_png(bytes: &[u8]) -> Result<PngImage> {
     const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
     if bytes.len() > MAX_PNG_BYTES {
@@ -196,29 +206,57 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage> {
         return Err(png_err("indexed PNG missing PLTE chunk"));
     }
 
-    let channels: usize = match header.color_type {
-        0 | 3 => 1,
-        4 => 2,
-        2 => 3,
-        6 => 4,
-        _ => return Err(png_err("unsupported color type")),
-    };
     let width = header.width as usize;
     let height = header.height as usize;
-    let row_bytes = width
-        .checked_mul(channels)
-        .ok_or_else(|| png_err("image row size overflow"))?;
-    let expected_raw = height
-        .checked_mul(row_bytes + 1)
-        .ok_or_else(|| png_err("image size overflow"))?;
-    let max_raw = MAX_PNG_DIMENSION as usize * MAX_PNG_DIMENSION as usize * 4;
-    if expected_raw > max_raw.saturating_add(MAX_PNG_DIMENSION as usize) {
-        return Err(png_err("decoded image exceeds dimension cap"));
+    let bits_per_pixel = header.bits_per_pixel();
+    let filter_bpp = header.filter_bytes_per_pixel();
+    let passes: Vec<Pass> = if header.interlace == 1 {
+        ADAM7_PASSES.to_vec()
+    } else {
+        vec![Pass {
+            x0: 0,
+            y0: 0,
+            dx: 1,
+            dy: 1,
+        }]
+    };
+    let mut active_passes = Vec::with_capacity(passes.len());
+    let mut expected_raw = 0usize;
+    for pass in passes {
+        let pass_width = pass.width(width);
+        let pass_height = pass.height(height);
+        if pass_width == 0 || pass_height == 0 {
+            continue;
+        }
+        let row_bytes = packed_row_bytes(pass_width, bits_per_pixel)?;
+        let pass_raw = pass_height
+            .checked_mul(
+                row_bytes
+                    .checked_add(1)
+                    .ok_or_else(|| png_err("image row size overflow"))?,
+            )
+            .ok_or_else(|| png_err("image size overflow"))?;
+        expected_raw = expected_raw
+            .checked_add(pass_raw)
+            .ok_or_else(|| png_err("decompressed size overflow"))?;
+        if expected_raw > MAX_PNG_DECOMPRESSED_BYTES {
+            return Err(png_err(format!(
+                "decompressed scanline data exceeds cap ({MAX_PNG_DECOMPRESSED_BYTES} bytes)"
+            )));
+        }
+        active_passes.push((pass, pass_width, pass_height, row_bytes));
     }
 
     let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
     let mut raw = Vec::with_capacity(expected_raw);
-    std::io::Read::read_to_end(&mut decoder, &mut raw)
+    decoder
+        .by_ref()
+        .take(
+            u64::try_from(expected_raw)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut raw)
         .map_err(|e| png_err(format!("invalid zlib stream: {e}")))?;
     if raw.len() != expected_raw {
         return Err(png_err(format!(
@@ -227,15 +265,35 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage> {
         )));
     }
 
-    let pixels = unfilter(&raw, height, row_bytes, channels)?;
-    let rgba = expand_to_rgba(
-        &header,
-        &pixels,
-        palette.as_deref(),
-        trns.as_deref(),
-        width,
-        height,
-    )?;
+    let pixel_bytes = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| png_err("pixel buffer size overflow"))?;
+    let mut rgba = vec![0u8; pixel_bytes];
+    let mut raw_offset = 0usize;
+    for (pass, pass_width, pass_height, row_bytes) in active_passes {
+        let pass_raw_len = pass_height
+            .checked_mul(row_bytes + 1)
+            .ok_or_else(|| png_err("image size overflow"))?;
+        let pass_raw = &raw[raw_offset..raw_offset + pass_raw_len];
+        raw_offset += pass_raw_len;
+        let packed = unfilter(pass_raw, pass_height, row_bytes, filter_bpp)?;
+        expand_pass_into_rgba(
+            &header,
+            &packed,
+            palette.as_deref(),
+            trns.as_deref(),
+            pass,
+            pass_width,
+            pass_height,
+            row_bytes,
+            width,
+            &mut rgba,
+        )?;
+    }
+    if raw_offset != raw.len() {
+        return Err(png_err("unexpected trailing scanline data"));
+    }
     Ok(PngImage {
         width: header.width,
         height: header.height,
@@ -247,8 +305,101 @@ pub fn decode_png(bytes: &[u8]) -> Result<PngImage> {
 struct Header {
     width: u32,
     height: u32,
+    bit_depth: u8,
     color_type: u8,
+    interlace: u8,
 }
+
+impl Header {
+    fn channels(self) -> usize {
+        match self.color_type {
+            0 | 3 => 1,
+            4 => 2,
+            2 => 3,
+            6 => 4,
+            _ => 0,
+        }
+    }
+
+    fn bits_per_pixel(self) -> usize {
+        self.channels() * usize::from(self.bit_depth)
+    }
+
+    fn filter_bytes_per_pixel(self) -> usize {
+        self.bits_per_pixel().div_ceil(8).max(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    x0: usize,
+    y0: usize,
+    dx: usize,
+    dy: usize,
+}
+
+impl Pass {
+    fn width(self, full_width: usize) -> usize {
+        if full_width <= self.x0 {
+            0
+        } else {
+            (full_width - self.x0).div_ceil(self.dx)
+        }
+    }
+
+    fn height(self, full_height: usize) -> usize {
+        if full_height <= self.y0 {
+            0
+        } else {
+            (full_height - self.y0).div_ceil(self.dy)
+        }
+    }
+}
+
+const ADAM7_PASSES: [Pass; 7] = [
+    Pass {
+        x0: 0,
+        y0: 0,
+        dx: 8,
+        dy: 8,
+    },
+    Pass {
+        x0: 4,
+        y0: 0,
+        dx: 8,
+        dy: 8,
+    },
+    Pass {
+        x0: 0,
+        y0: 4,
+        dx: 4,
+        dy: 8,
+    },
+    Pass {
+        x0: 2,
+        y0: 0,
+        dx: 4,
+        dy: 4,
+    },
+    Pass {
+        x0: 0,
+        y0: 2,
+        dx: 2,
+        dy: 4,
+    },
+    Pass {
+        x0: 1,
+        y0: 0,
+        dx: 2,
+        dy: 2,
+    },
+    Pass {
+        x0: 0,
+        y0: 1,
+        dx: 1,
+        dy: 2,
+    },
+];
 
 fn parse_header(data: &[u8]) -> Result<Header> {
     if data.len() != 13 {
@@ -266,13 +417,14 @@ fn parse_header(data: &[u8]) -> Result<Header> {
             "dimensions {width}x{height} out of supported range (1..={MAX_PNG_DIMENSION})"
         )));
     }
-    if bit_depth != 8 {
+    let supported_depth = matches!(
+        (color_type, bit_depth),
+        (0, 1 | 2 | 4 | 8 | 16) | (2, 8 | 16) | (3, 1 | 2 | 4 | 8) | (4, 8 | 16) | (6, 8 | 16)
+    );
+    if !supported_depth {
         return Err(png_err(format!(
-            "unsupported bit depth {bit_depth} (only 8 supported)"
+            "unsupported color type {color_type} with bit depth {bit_depth}"
         )));
-    }
-    if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
-        return Err(png_err(format!("unsupported color type {color_type}")));
     }
     if compression != 0 {
         return Err(png_err("unsupported compression method"));
@@ -280,17 +432,42 @@ fn parse_header(data: &[u8]) -> Result<Header> {
     if filter != 0 {
         return Err(png_err("unsupported filter method"));
     }
-    if interlace != 0 {
-        return Err(png_err("interlaced PNGs are not supported"));
+    if interlace > 1 {
+        return Err(png_err(format!("unsupported interlace method {interlace}")));
     }
     Ok(Header {
         width,
         height,
+        bit_depth,
         color_type,
+        interlace,
     })
 }
 
+fn packed_row_bytes(width: usize, bits_per_pixel: usize) -> Result<usize> {
+    let bits = width
+        .checked_mul(bits_per_pixel)
+        .ok_or_else(|| png_err("image row size overflow"))?;
+    Ok(bits.div_ceil(8))
+}
+
 fn unfilter(raw: &[u8], height: usize, row_bytes: usize, bpp: usize) -> Result<Vec<u8>> {
+    if bpp == 0 {
+        return Err(png_err("invalid filter byte stride"));
+    }
+    let expected = height
+        .checked_mul(
+            row_bytes
+                .checked_add(1)
+                .ok_or_else(|| png_err("image row size overflow"))?,
+        )
+        .ok_or_else(|| png_err("image size overflow"))?;
+    if raw.len() != expected {
+        return Err(png_err(format!(
+            "scanline data size mismatch: expected {expected}, got {}",
+            raw.len()
+        )));
+    }
     let mut out = Vec::with_capacity(height * row_bytes);
     let mut prev = vec![0u8; row_bytes];
     let mut cur = vec![0u8; row_bytes];
@@ -335,83 +512,148 @@ fn paeth_predictor(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
-fn expand_to_rgba(
+#[allow(clippy::too_many_arguments)]
+fn expand_pass_into_rgba(
     header: &Header,
-    pixels: &[u8],
+    packed: &[u8],
     palette: Option<&[[u8; 3]]>,
     trns: Option<&[u8]>,
-    width: usize,
-    height: usize,
-) -> Result<Vec<u8>> {
-    let pixel_count = width
-        .checked_mul(height)
-        .ok_or_else(|| png_err("pixel count overflow"))?;
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    match header.color_type {
-        0 => {
-            let transparent = match trns {
-                Some(t) => {
-                    let v = u16::from_be_bytes([t[0], t[1]]);
-                    if v > 255 {
-                        return Err(png_err("grayscale tRNS value exceeds 8-bit range"));
-                    }
-                    Some(v as u8)
+    pass: Pass,
+    pass_width: usize,
+    pass_height: usize,
+    row_bytes: usize,
+    full_width: usize,
+    rgba: &mut [u8],
+) -> Result<()> {
+    let bit_depth = header.bit_depth;
+    let max_sample = if bit_depth == 16 {
+        u16::MAX
+    } else {
+        (1u16 << bit_depth) - 1
+    };
+    let transparent_gray = match (header.color_type, trns) {
+        (0, Some(t)) => {
+            let value = u16::from_be_bytes([t[0], t[1]]);
+            if value > max_sample {
+                return Err(png_err("grayscale tRNS value exceeds bit depth range"));
+            }
+            Some(value)
+        }
+        _ => None,
+    };
+    let transparent_rgb = match (header.color_type, trns) {
+        (2, Some(t)) => {
+            let key = [
+                u16::from_be_bytes([t[0], t[1]]),
+                u16::from_be_bytes([t[2], t[3]]),
+                u16::from_be_bytes([t[4], t[5]]),
+            ];
+            if bit_depth == 8 && key.iter().any(|&value| value > 255) {
+                return Err(png_err("RGB tRNS value exceeds bit depth range"));
+            }
+            Some(key)
+        }
+        _ => None,
+    };
+
+    for y in 0..pass_height {
+        let row = &packed[y * row_bytes..(y + 1) * row_bytes];
+        let dest_y = pass.y0 + y * pass.dy;
+        for x in 0..pass_width {
+            let px = match header.color_type {
+                0 => {
+                    let raw = read_sample(row, x, bit_depth);
+                    let gray = scale_sample(raw, bit_depth);
+                    let alpha = if Some(raw) == transparent_gray {
+                        0
+                    } else {
+                        255
+                    };
+                    [gray, gray, gray, alpha]
                 }
-                None => None,
-            };
-            for &gray in pixels {
-                let alpha = if Some(gray) == transparent { 0 } else { 255 };
-                rgba.extend_from_slice(&[gray, gray, gray, alpha]);
-            }
-        }
-        2 => {
-            let transparent = match trns {
-                Some(t) => {
-                    let mut components = [0u8; 3];
-                    for (i, out) in components.iter_mut().enumerate() {
-                        let v = u16::from_be_bytes([t[i * 2], t[i * 2 + 1]]);
-                        if v > 255 {
-                            return Err(png_err("RGB tRNS value exceeds 8-bit range"));
-                        }
-                        *out = v as u8;
-                    }
-                    Some(components)
+                2 => {
+                    let base = x * 3;
+                    let r = read_sample(row, base, bit_depth);
+                    let g = read_sample(row, base + 1, bit_depth);
+                    let b = read_sample(row, base + 2, bit_depth);
+                    let alpha = if Some([r, g, b]) == transparent_rgb {
+                        0
+                    } else {
+                        255
+                    };
+                    [
+                        scale_sample(r, bit_depth),
+                        scale_sample(g, bit_depth),
+                        scale_sample(b, bit_depth),
+                        alpha,
+                    ]
                 }
-                None => None,
+                3 => {
+                    let index = usize::from(read_sample(row, x, bit_depth));
+                    let pal = palette.ok_or_else(|| png_err("indexed PNG missing PLTE chunk"))?;
+                    let entry = pal
+                        .get(index)
+                        .ok_or_else(|| png_err("palette index out of range"))?;
+                    let alpha = trns.and_then(|t| t.get(index).copied()).unwrap_or(255);
+                    [entry[0], entry[1], entry[2], alpha]
+                }
+                4 => {
+                    let base = x * 2;
+                    let gray = scale_sample(read_sample(row, base, bit_depth), bit_depth);
+                    let alpha = scale_sample(read_sample(row, base + 1, bit_depth), bit_depth);
+                    [gray, gray, gray, alpha]
+                }
+                6 => {
+                    let base = x * 4;
+                    [
+                        scale_sample(read_sample(row, base, bit_depth), bit_depth),
+                        scale_sample(read_sample(row, base + 1, bit_depth), bit_depth),
+                        scale_sample(read_sample(row, base + 2, bit_depth), bit_depth),
+                        scale_sample(read_sample(row, base + 3, bit_depth), bit_depth),
+                    ]
+                }
+                _ => return Err(png_err("unsupported color type")),
             };
-            for rgb in pixels.chunks_exact(3) {
-                let alpha = if Some([rgb[0], rgb[1], rgb[2]]) == transparent {
-                    0
-                } else {
-                    255
-                };
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
-            }
+            let dest_x = pass.x0 + x * pass.dx;
+            let offset = (dest_y * full_width + dest_x) * 4;
+            rgba[offset..offset + 4].copy_from_slice(&px);
         }
-        3 => {
-            let pal = palette.ok_or_else(|| png_err("indexed PNG missing PLTE chunk"))?;
-            for &index in pixels {
-                let entry = pal
-                    .get(usize::from(index))
-                    .ok_or_else(|| png_err("palette index out of range"))?;
-                let alpha = trns
-                    .and_then(|t| t.get(usize::from(index)).copied())
-                    .unwrap_or(255);
-                rgba.extend_from_slice(&[entry[0], entry[1], entry[2], alpha]);
-            }
-        }
-        4 => {
-            for px in pixels.chunks_exact(2) {
-                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-            }
-        }
-        6 => rgba.extend_from_slice(pixels),
-        _ => return Err(png_err("unsupported color type")),
     }
-    if rgba.len() != pixel_count * 4 {
-        return Err(png_err("decoded pixel buffer size mismatch"));
+    Ok(())
+}
+
+fn read_sample(row: &[u8], index: usize, bit_depth: u8) -> u16 {
+    match bit_depth {
+        16 => {
+            let byte = index * 2;
+            u16::from_be_bytes([row[byte], row[byte + 1]])
+        }
+        8 => u16::from(row[index]),
+        depth => {
+            let bit = index * usize::from(depth);
+            let byte = row[bit / 8];
+            let shift = 8 - usize::from(depth) - (bit % 8);
+            let mask = (1u16 << depth) - 1;
+            (u16::from(byte) >> shift) & mask
+        }
     }
-    Ok(rgba)
+}
+
+fn scale_sample(value: u16, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => {
+            if value == 0 {
+                0
+            } else {
+                255
+            }
+        }
+        2 => (value * 85) as u8,
+        4 => (value * 17) as u8,
+        8 => value as u8,
+        16 => (value >> 8) as u8,
+        _ => 0,
+    }
 }
 
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
@@ -493,10 +735,33 @@ mod tests {
         plte: Option<&[[u8; 3]]>,
         trns: Option<&[u8]>,
     ) -> Vec<u8> {
+        encode_png_full(
+            width,
+            height,
+            8,
+            color_type,
+            0,
+            filtered_scanlines,
+            plte,
+            trns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_png_full(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        color_type: u8,
+        interlace: u8,
+        filtered_scanlines: &[u8],
+        plte: Option<&[[u8; 3]]>,
+        trns: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, interlace]);
         let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
         out.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
         if let Some(pal) = plte {
@@ -650,14 +915,25 @@ mod tests {
         ancillary.splice(iend_pos..iend_pos, extra);
         assert_eq!(decode_png(&ancillary).unwrap().rgba, vec![1, 2, 3, 4]);
 
-        // Unsupported bit depth (16-bit IHDR).
-        let mut ihdr16 = valid.clone();
-        let ihdr_data_pos = 8 + 8;
-        ihdr16[ihdr_data_pos + 8] = 16;
-        // Recompute IHDR CRC so failure is due to bit depth, not CRC.
-        let crc = crc32(&ihdr16[12..12 + 4 + 13]);
-        ihdr16[12 + 4 + 13..12 + 4 + 13 + 4].copy_from_slice(&crc.to_be_bytes());
-        assert!(decode_png(&ihdr16).is_err());
+        // Invalid color-type/bit-depth combinations and interlace methods.
+        for (bit_depth, color_type, interlace) in
+            [(4, 2, 0), (16, 3, 0), (3, 0, 0), (4, 4, 0), (8, 6, 2)]
+        {
+            let invalid = encode_png_full(
+                1,
+                1,
+                bit_depth,
+                color_type,
+                interlace,
+                &[0, 0, 0],
+                None,
+                None,
+            );
+            assert!(
+                decode_png(&invalid).is_err(),
+                "expected rejection for depth={bit_depth} type={color_type} interlace={interlace}"
+            );
+        }
 
         // Oversized dimensions (2049x1).
         let mut wide_ihdr = Vec::with_capacity(13);
@@ -682,5 +958,198 @@ mod tests {
         let no_iend = encode_png(1, 1, 6, &[0, 1, 2, 3, 4], None, None);
         let truncated = &no_iend[..no_iend.len() - 12];
         assert!(decode_png(truncated).is_err());
+
+        // Extra decompressed scanline bytes are rejected too.
+        let extra = encode_png(1, 1, 6, &[0, 1, 2, 3, 4, 5], None, None);
+        assert!(decode_png(&extra).is_err());
+    }
+
+    #[test]
+    fn decodes_low_bit_depth_grayscale_and_palette() {
+        // 1-bit grayscale, 8 pixels in one byte, tRNS key 0.
+        let gray1 = encode_png_full(8, 1, 1, 0, 0, &[0, 0b1011_0001], None, Some(&[0, 0]));
+        let image = decode_png(&gray1).unwrap();
+        assert_eq!(
+            image.rgba,
+            vec![
+                255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255
+            ]
+        );
+
+        // 2-bit grayscale values 0, 1, 2, 3 scaled to 0/85/170/255.
+        let gray2 = encode_png_full(4, 1, 2, 0, 0, &[0, 0b00_01_10_11], None, None);
+        let image = decode_png(&gray2).unwrap();
+        assert_eq!(&image.rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&image.rgba[4..8], &[85, 85, 85, 255]);
+        assert_eq!(&image.rgba[8..12], &[170, 170, 170, 255]);
+        assert_eq!(&image.rgba[12..16], &[255, 255, 255, 255]);
+
+        // 4-bit grayscale with Sub filter (filter byte stride is 1).
+        let gray4 = encode_png_full(3, 1, 4, 0, 0, &[1, 0xA5, 0x4B], None, None);
+        let image = decode_png(&gray4).unwrap();
+        assert_eq!(&image.rgba[0..4], &[170, 170, 170, 255]);
+        assert_eq!(&image.rgba[4..8], &[85, 85, 85, 255]);
+        assert_eq!(&image.rgba[8..12], &[255, 255, 255, 255]);
+
+        // 1-bit indexed palette.
+        let pal1 = [[10, 20, 30], [40, 50, 60]];
+        let idx1 = encode_png_full(4, 1, 1, 3, 0, &[0, 0b0110_0000], Some(&pal1), None);
+        let image = decode_png(&idx1).unwrap();
+        assert_eq!(&image.rgba[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&image.rgba[4..8], &[40, 50, 60, 255]);
+        assert_eq!(&image.rgba[8..12], &[40, 50, 60, 255]);
+        assert_eq!(&image.rgba[12..16], &[10, 20, 30, 255]);
+
+        // 2-bit indexed palette with partial tRNS.
+        let pal2 = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]];
+        let idx2 = encode_png_full(
+            4,
+            1,
+            2,
+            3,
+            0,
+            &[0, 0b00_01_10_11],
+            Some(&pal2),
+            Some(&[255, 128]),
+        );
+        let image = decode_png(&idx2).unwrap();
+        assert_eq!(&image.rgba[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&image.rgba[4..8], &[4, 5, 6, 128]);
+        assert_eq!(&image.rgba[8..12], &[7, 8, 9, 255]);
+        assert_eq!(&image.rgba[12..16], &[10, 11, 12, 255]);
+
+        // 4-bit indexed palette with row padding bits after 3 pixels.
+        let pal4 = [[9, 9, 9], [8, 8, 8], [7, 7, 7], [6, 6, 6]];
+        let idx4 = encode_png_full(3, 1, 4, 3, 0, &[0, 0x12, 0x30], Some(&pal4), None);
+        let image = decode_png(&idx4).unwrap();
+        assert_eq!(&image.rgba[0..4], &[8, 8, 8, 255]);
+        assert_eq!(&image.rgba[4..8], &[7, 7, 7, 255]);
+        assert_eq!(&image.rgba[8..12], &[6, 6, 6, 255]);
+
+        // tRNS sample values must fit the declared bit depth.
+        let bad_trns = encode_png_full(1, 1, 2, 0, 0, &[0, 0], None, Some(&[0, 4]));
+        assert!(decode_png(&bad_trns).is_err());
+    }
+
+    #[test]
+    fn decodes_16_bit_images_and_trns() {
+        // 16-bit RGBA keeps the high byte of each sample.
+        let rgba = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let png = encode_png_full(1, 1, 16, 6, 0, &[0], None, None);
+        // encode_png_full takes already-encoded scanlines, so rebuild with data.
+        let _ = png;
+        let raw = [0u8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let png = encode_png_full(1, 1, 16, 6, 0, &raw, None, None);
+        let image = decode_png(&png).unwrap();
+        assert_eq!(image.rgba, vec![0x12, 0x56, 0x9A, 0xDE]);
+        assert_eq!(rgba.len(), 8);
+
+        // 16-bit RGB with exact 16-bit tRNS key.
+        let raw = [
+            0u8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0x12, 0x35, 0x56, 0x78, 0x9A, 0xBC,
+        ];
+        let trns = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let png = encode_png_full(2, 1, 16, 2, 0, &raw, None, Some(&trns));
+        let image = decode_png(&png).unwrap();
+        assert_eq!(&image.rgba[0..4], &[0x12, 0x56, 0x9A, 0]);
+        assert_eq!(&image.rgba[4..8], &[0x12, 0x56, 0x9A, 255]);
+
+        // 16-bit grayscale tRNS compares full precision, not just the high byte.
+        let raw = [0u8, 0xAB, 0xCD, 0xAB, 0xCE];
+        let png = encode_png_full(2, 1, 16, 0, 0, &raw, None, Some(&[0xAB, 0xCD]));
+        let image = decode_png(&png).unwrap();
+        assert_eq!(&image.rgba[0..4], &[0xAB, 0xAB, 0xAB, 0]);
+        assert_eq!(&image.rgba[4..8], &[0xAB, 0xAB, 0xAB, 255]);
+
+        // 16-bit grayscale+alpha.
+        let raw = [0u8, 0xFF, 0x00, 0x80, 0x00];
+        let png = encode_png_full(1, 1, 16, 4, 0, &raw, None, None);
+        let image = decode_png(&png).unwrap();
+        assert_eq!(image.rgba, vec![0xFF, 0xFF, 0xFF, 0x80]);
+
+        // 8-bit RGB tRNS values above 255 are invalid.
+        let raw = [0u8, 1, 2, 3];
+        let bad = encode_png_full(1, 1, 8, 2, 0, &raw, None, Some(&[1, 0, 2, 0, 3, 1]));
+        assert!(decode_png(&bad).is_err());
+    }
+
+    #[test]
+    fn decodes_adam7_interlaced_rgba_and_palette() {
+        let width = 9usize;
+        let height = 9usize;
+        let mut expected = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                expected.extend_from_slice(&[
+                    (x * 23 + 1) as u8,
+                    (y * 29 + 2) as u8,
+                    ((x + y) * 13) as u8,
+                    ((x * 7 + y * 11) % 255) as u8,
+                ]);
+            }
+        }
+        let mut raw = Vec::new();
+        for pass in ADAM7_PASSES {
+            let pw = pass.width(width);
+            let ph = pass.height(height);
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            for py in 0..ph {
+                raw.push(0);
+                let y = pass.y0 + py * pass.dy;
+                for px in 0..pw {
+                    let x = pass.x0 + px * pass.dx;
+                    let off = (y * width + x) * 4;
+                    raw.extend_from_slice(&expected[off..off + 4]);
+                }
+            }
+        }
+        let png = encode_png_full(9, 9, 8, 6, 1, &raw, None, None);
+        let image = decode_png(&png).unwrap();
+        assert_eq!(image.rgba, expected);
+
+        // Interlaced 2-bit indexed 5x3 image verifies sub-byte pass padding.
+        let palette = [[0, 0, 0], [255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        let indices: Vec<u8> = (0..15).map(|i| (i % 4) as u8).collect();
+        let mut raw = Vec::new();
+        for pass in ADAM7_PASSES {
+            let pw = pass.width(5);
+            let ph = pass.height(3);
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            for py in 0..ph {
+                raw.push(0);
+                let y = pass.y0 + py * pass.dy;
+                let mut byte = 0u8;
+                let mut shift = 6u8;
+                for px in 0..pw {
+                    let x = pass.x0 + px * pass.dx;
+                    byte |= indices[y * 5 + x] << shift;
+                    if shift == 0 {
+                        raw.push(byte);
+                        byte = 0;
+                        shift = 6;
+                    } else {
+                        shift -= 2;
+                    }
+                }
+                if pw % 4 != 0 {
+                    raw.push(byte);
+                }
+            }
+        }
+        let png = encode_png_full(5, 3, 2, 3, 1, &raw, Some(&palette), None);
+        let image = decode_png(&png).unwrap();
+        assert_eq!(image.rgba.len(), 15 * 4);
+        for (i, &idx) in indices.iter().enumerate() {
+            let entry = palette[idx as usize];
+            assert_eq!(
+                &image.rgba[i * 4..i * 4 + 4],
+                &[entry[0], entry[1], entry[2], 255]
+            );
+        }
     }
 }
