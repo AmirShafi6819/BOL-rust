@@ -365,3 +365,17 @@ fn review_hardening_and_golden_wire_bytes() {
         Err(ProtocolError::InvalidPacketPayload(_))
     ));
 }
+
+#[test]
+fn sound_rejects_nonfinite_playback_values() {
+    let mut sound = PlaySound {
+        sound_name: "example".into(),
+        scaled_position: UBlockPos::new(0, 0, 0),
+        volume: 1.,
+        pitch: f32::INFINITY,
+    };
+    assert!(sound.encode().is_err());
+    sound.pitch = 1.;
+    sound.volume = f32::NAN;
+    assert!(sound.encode().is_err());
+}

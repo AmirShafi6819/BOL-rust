@@ -270,6 +270,11 @@ impl PlaySound {
 
     /// Encodes this packet.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if !self.volume.is_finite() || !self.pitch.is_finite() {
+            return Err(ProtocolError::InvalidPacketPayload(
+                "non-finite audio playback parameters",
+            ));
+        }
         if self.sound_name.len() > MAX_IDENTIFIER_BYTES {
             return Err(ProtocolError::InvalidPacketPayload(
                 "PlaySound sound_name too long",
