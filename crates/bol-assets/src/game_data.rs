@@ -704,8 +704,8 @@ mod tests {
         data.write(
             &format!("{overlay}/blocks.json"),
             br#"{
-                "stone": {"textures": "stone"},
-                "pale_oak_planks": {"textures": "new_block"}
+                "minecraft:stone": {"textures": "stone"},
+                "minecraft:pale_oak_planks": {"textures": "new_block"}
             }"#,
         );
         data.write(

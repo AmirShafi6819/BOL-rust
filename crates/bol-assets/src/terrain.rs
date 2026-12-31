@@ -235,7 +235,8 @@ impl BlocksTextureMap {
                 continue;
             };
             if let Some(set) = BlockTextureSet::from_textures_value(textures) {
-                blocks.insert(block_name.clone(), set);
+                let key = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+                blocks.insert(key.to_owned(), set);
             }
         }
         Ok(Self { blocks })
@@ -420,7 +421,7 @@ mod tests {
 
         let mut merged = base;
         let overlay = BlocksTextureMap::parse_json(
-            r#"{"stone": {"textures": "stone_new"}, "pale_oak_planks": {"textures": "pale_oak_planks"}}"#,
+            r#"{"stone": {"textures": "stone_new"}, "minecraft:grass": {"textures": "grass_new"}, "pale_oak_planks": {"textures": "pale_oak_planks"}}"#,
         )
         .unwrap();
         merged.merge_higher(&overlay);
@@ -429,12 +430,20 @@ mod tests {
             Some("stone_new")
         );
         assert_eq!(
+            merged.resolve("minecraft:grass").unwrap().up.as_deref(),
+            Some("grass_new")
+        );
+        assert_eq!(
+            merged.blocks.get("grass").unwrap().up.as_deref(),
+            Some("grass_new")
+        );
+        assert_eq!(
             merged.resolve("pale_oak_planks").unwrap().down.as_deref(),
             Some("pale_oak_planks")
         );
         assert_eq!(
-            merged.resolve("grass").unwrap().up.as_deref(),
-            Some("grass_top")
+            merged.resolve("planks").unwrap().up.as_deref(),
+            Some("planks")
         );
     }
 }
