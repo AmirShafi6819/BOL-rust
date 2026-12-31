@@ -382,9 +382,12 @@ fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Builds a minimal protocol-766 network `LevelChunk` payload (one uniform
-/// air subchunk, 24 uniform biome sections, no block entities) using the
-/// real `bol-world` network encoder. Clean-room synthetic data only.
+/// Builds a synthetic protocol-766 network `LevelChunk` payload for chunk
+/// `[0, 0]`: one section-4 (`y = 64..80`) subchunk containing a grass floor,
+/// a small dirt/planks/leaves/water pillar ahead of spawn, 24 uniform biome
+/// sections, and no block entities, using the real `bol-world` network
+/// encoder and runtime palette IDs matching the fake server's `StartGame`
+/// block palette. Clean-room synthetic data only.
 fn synthetic_chunk_payload() -> Vec<u8> {
     let mut column = bol_world::ChunkColumn::new(
         bol_world::CHUNK_VERSION_1_21_40,
@@ -392,17 +395,39 @@ fn synthetic_chunk_payload() -> Vec<u8> {
         bol_core::DimensionId::Overworld,
     )
     .expect("valid chunk column");
+    let mut indices = vec![0u16; bol_world::SUBCHUNK_VOLUME];
+    let mut set = |x: usize, y: usize, z: usize, runtime_id: u16| {
+        indices[bol_world::yzx_index(x, y, z)] = runtime_id;
+    };
+    for x in 0..16 {
+        for z in 0..16 {
+            set(x, 0, z, 2);
+        }
+    }
+    for y in 1..=4 {
+        for x in 0..3 {
+            for z in 4..7 {
+                let runtime_id = match y {
+                    1 => 3,
+                    2 => 4,
+                    3 => 6,
+                    _ => 5,
+                };
+                set(x, y, z, runtime_id);
+            }
+        }
+    }
     let subchunk = bol_world::SubChunk {
         version: 8,
         subchunk_y: None,
         layers: vec![bol_world::PalettedStorage {
             is_runtime: true,
-            bits_per_block: 0,
-            palette: vec![bol_world::PaletteEntry::Runtime(0)],
-            indices: vec![0; bol_world::SUBCHUNK_VOLUME],
+            bits_per_block: 4,
+            palette: (0..10).map(bol_world::PaletteEntry::Runtime).collect(),
+            indices,
         }],
     };
-    column.set_subchunk(-4, subchunk).expect("section -4");
+    column.set_subchunk(4, subchunk).expect("section 4");
     column.data3d = Some(bol_world::Data3D {
         heightmap: [0; 256],
         sections: vec![bol_world::BiomeSection::uniform(1); bol_world::BIOME_SECTION_COUNT],
@@ -416,9 +441,10 @@ fn client_drains_and_decodes_streamed_server_chunks() {
         eprintln!("no display server available in this environment; skipping");
         return;
     }
-    let server = FakeBedrockServer::start_with_pack_and_chunk(
+    let server = FakeBedrockServer::start_with_pack_and_chunk_count(
         build_server_pack(),
         Some(synthetic_chunk_payload()),
+        9,
     )
     .expect("start fake loopback server");
     let server_address = server.address().to_string();
@@ -458,9 +484,11 @@ stderr={stderr}",
     );
     assert!(report.chunk_sent, "fake server must stream a chunk");
     for expected in [
+        "bol-client: block registry: 10 palette entries (hashed_ids=false; opaque=6 cutout=1 translucent=2 air=1;",
         "received 1 chunk packet(s)",
-        "bol-client: chunks: decoded 1 of 1 received (0 skipped sentinel, 0 failed; 1 subchunk(s), 0 block entity(ies)",
+        "bol-client: chunks: decoded 1 of 1 received (0 skipped sentinel, 0 failed; 9 subchunk(s), 0 block entity(ies)",
         "1 stored)",
+        "bol-client: server scene: 1 subchunk(s), 3 mesh bucket(s) (opaque=1 cutout=1 translucent=1)",
     ] {
         assert!(
             stdout.contains(expected),

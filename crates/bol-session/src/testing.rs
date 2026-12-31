@@ -16,14 +16,15 @@ use base64::engine::general_purpose::STANDARD;
 use bol_auth::{SessionKeyPair, sign_es384_jwt, verify_es384_jwt};
 use bol_codec::{ByteReader, ByteWriter, CompressionAlgorithm, PacketHeader};
 use bol_protocol::{
-    BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings, PlayStatus,
-    REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CHUNK_REQUEST_ID,
-    RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius, RequestNetworkSettings,
-    ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
-    ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SET_LOCAL_PLAYER_AS_INITIALIZED_ID, ServerToClientHandshake, SetLocalPlayerAsInitialized,
-    StartGame, TexturePackInfo, generator_type, resource_pack_type,
+    BatchCodec, BedrockCipher, BlockPaletteEntry, CLIENT_TO_SERVER_HANDSHAKE_ID,
+    ChunkRadiusUpdated, ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings,
+    PlayStatus, REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID,
+    RESOURCE_PACK_CHUNK_REQUEST_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
+    RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
+    ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
+    ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
+    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TexturePackInfo,
+    generator_type, resource_pack_type,
 };
 use bol_raknet::connected::unspecified_v4;
 use bol_raknet::{
@@ -117,6 +118,22 @@ impl FakeBedrockServer {
         pack_data: Vec<u8>,
         chunk_payload: Option<Vec<u8>>,
     ) -> io::Result<Self> {
+        Self::start_with_pack_and_chunk_count(pack_data, chunk_payload, 1)
+    }
+
+    /// Starts the fake server with an explicit `sub_chunk_count` for the
+    /// streamed `LevelChunk` packet (must match the subchunk records encoded
+    /// in `chunk_payload`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if binding the loopback socket fails or
+    /// `pack_data` is empty.
+    pub fn start_with_pack_and_chunk_count(
+        pack_data: Vec<u8>,
+        chunk_payload: Option<Vec<u8>>,
+        sub_chunk_count: u32,
+    ) -> io::Result<Self> {
         if pack_data.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -127,7 +144,13 @@ impl FakeBedrockServer {
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let address = socket.local_addr()?;
         let handle = std::thread::spawn(move || {
-            run_fake_server(socket, FAKE_SERVER_TIMEOUT, pack_data, chunk_payload)
+            run_fake_server(
+                socket,
+                FAKE_SERVER_TIMEOUT,
+                pack_data,
+                chunk_payload,
+                sub_chunk_count,
+            )
         });
         Ok(Self { address, handle })
     }
@@ -181,12 +204,13 @@ struct FakeServer {
     reassembler: SplitReassembler,
     pack_data: Vec<u8>,
     chunk_payload: Option<Vec<u8>>,
+    chunk_sub_chunk_count: u32,
     chunk_sent: bool,
     report: FakeServerReport,
 }
 
 impl FakeServer {
-    fn new(pack_data: Vec<u8>, chunk_payload: Option<Vec<u8>>) -> Self {
+    fn new(pack_data: Vec<u8>, chunk_payload: Option<Vec<u8>>, chunk_sub_chunk_count: u32) -> Self {
         Self {
             batch: BatchCodec::new(),
             keypair: SessionKeyPair::generate().expect("server P-384 key"),
@@ -197,6 +221,7 @@ impl FakeServer {
             reassembler: SplitReassembler::new(Default::default()),
             pack_data,
             chunk_payload,
+            chunk_sub_chunk_count,
             chunk_sent: false,
             report: FakeServerReport::default(),
         }
@@ -457,6 +482,7 @@ impl FakeServer {
                                 player_position: [0.0, 64.0, 0.0],
                                 pitch: 0.0,
                                 yaw: 0.0,
+                                block_palette: synthetic_block_palette(),
                                 level_settings: bol_protocol::LevelSettings {
                                     generator: generator_type::OVERWORLD,
                                     ..Default::default()
@@ -525,7 +551,7 @@ impl FakeServer {
                             let chunk = LevelChunk {
                                 position: [0, 0],
                                 dimension: 0,
-                                sub_chunk_count: 1,
+                                sub_chunk_count: self.chunk_sub_chunk_count,
                                 highest_sub_chunk: None,
                                 cache_enabled: false,
                                 blob_hashes: Vec::new(),
@@ -622,6 +648,30 @@ impl FakeServer {
     }
 }
 
+/// Synthetic clean-room `StartGame` block palette matching the runtime IDs
+/// used by the fake server's test chunk payload.
+#[must_use]
+pub fn synthetic_block_palette() -> Vec<BlockPaletteEntry> {
+    [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:grass",
+        "minecraft:dirt",
+        "minecraft:planks",
+        "minecraft:water",
+        "minecraft:leaves",
+        "minecraft:sand",
+        "minecraft:bedrock",
+        "minecraft:glass",
+    ]
+    .into_iter()
+    .map(|name| BlockPaletteEntry {
+        name: name.to_owned(),
+        states: std::collections::BTreeMap::new(),
+    })
+    .collect()
+}
+
 fn default_pack_data() -> Vec<u8> {
     let mut pack_data = Vec::with_capacity(PACK_DATA_LEN);
     pack_data.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0x80]);
@@ -634,9 +684,10 @@ fn run_fake_server(
     timeout: Duration,
     pack_data: Vec<u8>,
     chunk_payload: Option<Vec<u8>>,
+    chunk_sub_chunk_count: u32,
 ) -> Result<FakeServerReport, String> {
     let started = Instant::now();
-    let mut server = FakeServer::new(pack_data, chunk_payload);
+    let mut server = FakeServer::new(pack_data, chunk_payload, chunk_sub_chunk_count);
     let mut buffer = [0u8; 65_535];
     loop {
         if server.report.disconnect_notification_seen {

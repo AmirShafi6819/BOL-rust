@@ -115,6 +115,7 @@ fn live_udp_connection_reaches_playing_stays_connected_and_disconnects() {
         player_position: [0.0, 64.0, 0.0],
         pitch: 0.0,
         yaw: 0.0,
+        block_palette: bol_session::testing::synthetic_block_palette(),
         level_settings: bol_protocol::LevelSettings {
             generator: generator_type::OVERWORLD,
             ..Default::default()

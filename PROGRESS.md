@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-31 — M2-003: StartGame block registry + streamed server chunk rendering
+
+- **Block registry:** `bol-client::block_registry::BlockVisuals` maps `StartGame.block_palette` entries to `BlockRenderInfo` (indexed runtime IDs or canonical FNV-1a state hashes when `block_network_ids_are_hashes`), resolving faces from `GameTerrainAssets` with legacy alias candidates (`grass_block`->`grass`, `*_planks`->`planks`, `*_log`->`log`/`log2`, `*_leaves`->`leaves`/`leaves2`) and state-variant keys, falling back to clean-room tiles; classifies air/cutout/translucent and applies grass/leaves/water tints.
+- **Server scene:** moved `ServerChunkStore` into `server_scene.rs` (FIFO count/128 MiB byte caps) and added `mesh_scene` meshing all stored subchunks with six-direction neighbor culling at `[cx*16, sy*16, cz*16]` origins.
+- **Client wiring:** `--game-dir DIR` + `--server` auto-detect (`GameTerrainAssets::load`, dynamic atlas upload at startup; explicit failure is fatal, auto-detect failure falls back); `StartGame` builds visuals and applies spawn camera; server mode rebuilds/uploads the scene when chunks arrive and logs `bol-client: server scene: ...`; legacy pack-atlas upload deferred while dynamic game-data atlas is active.
+- **Tests:** `bol-client` 53 lib (5 block registry, 3 server scene), 5 `run_smoke`, 3 `server_smoke`; chunk smoke now streams a section-4 terrain chunk (9 subchunk records, grass floor + dirt/planks/leaves/water pillar) and asserts block registry + `server scene: 1 subchunk(s), 3 mesh bucket(s)`. Verified locally with the user's `1.21.51.1` game data (`game_data_tiles=9`) and with empty HOME/XDG dirs (fallback tiles); full 11-stage `tools/verify.sh` pass.
+- **Next:** server pack layering into the dynamic atlas, non-cube block models/states, biome tint/lighting/fluids/sky, then live-BDS capture (`M1-006`).
+
+
 ## 2026-12-31 — M2-002: runtime vanilla game-data loading + dynamic terrain atlas
 
 - **Discovery:** `bol-assets::game_data` finds the user's own Bedrock `data` dir (`BOL_GAME_DATA_DIR`, else XDG/HOME `bedrock-on-linux/games/uwp/<version>/data`, highest semantic version) and builds a lazy priority-ordered `PackStack`: versioned `vanilla_<version>` overlays descending, then base `vanilla` (non-versioned `vanilla_base`/`music`/`trial`/`vr` skipped). `MAX_PACK_LAYER_FILES` raised 4096 -> 32768 to index the 9,233-file vanilla pack.
