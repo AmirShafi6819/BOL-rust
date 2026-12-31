@@ -522,7 +522,8 @@ fn is_passable(name: &str) -> bool {
     ) || short == "torch"
         || short.ends_with("_torch")
         || short.starts_with("colored_torch_")
-        || short.ends_with("rail")
+        || short == "rail"
+        || short.ends_with("_rail")
         || short.ends_with("_button")
         || short.ends_with("_sign")
         || short.ends_with("_vines")
@@ -619,7 +620,9 @@ impl<'a> ServerWorldView<'a> {
             return false;
         };
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
-        short == "ladder" || short == "vine" || short == "scaffolding" || short.ends_with("_vine")
+        matches!(short, "ladder" | "vine" | "scaffolding")
+            || short.ends_with("_vine")
+            || short.ends_with("_vines")
     }
 
     /// Returns shape-accurate collision AABBs intersecting the broadphase box.
@@ -1569,6 +1572,8 @@ mod tests {
             "minecraft:water",
             "minecraft:oak_button",
             "minecraft:ladder",
+            "minecraft:twisting_vines",
+            "minecraft:rail",
             "minecraft:lever",
         ] {
             assert!(is_passable(name), "{name}");
@@ -1578,6 +1583,7 @@ mod tests {
             "minecraft:glass",
             "minecraft:ice",
             "minecraft:trapdoor",
+            "custom:trail",
             "minecraft:oak_fence_gate",
             "minecraft:cobblestone_wall",
             "minecraft:oak_fence",
