@@ -139,9 +139,6 @@ impl PlayerController {
         if !input.forward.is_finite() {
             input.forward = 0.0;
         }
-        if !input.yaw_deg.is_finite() {
-            input.yaw_deg = 0.0;
-        }
         if !input.ground_slipperiness.is_finite() {
             input.ground_slipperiness = 0.6;
         }
@@ -321,6 +318,29 @@ mod tests {
         fn is_climbable(&self, _position: Vec3f) -> bool {
             self.climbable
         }
+    }
+
+    #[test]
+    fn controller_and_replay_agree_on_invalid_look() {
+        let world = TestWorld {
+            water: false,
+            floor: false,
+            climbable: false,
+        };
+        let state = PlayerState {
+            yaw_deg: 90.0,
+            ..Default::default()
+        };
+        let input = StepInput {
+            forward: 1.0,
+            yaw_deg: f32::NAN,
+            ..Default::default()
+        };
+        let mut player = PlayerController::new(state);
+        assert_eq!(
+            player.step(input, &world).state,
+            step_player(state, input, &[])
+        );
     }
 
     #[test]
