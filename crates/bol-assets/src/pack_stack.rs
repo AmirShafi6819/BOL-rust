@@ -30,7 +30,7 @@ use crate::manifest::{MAX_MANIFEST_JSON_BYTES, PackManifest};
 use crate::{AssetError, Result};
 
 /// Maximum number of files indexed in one directory-backed pack layer.
-pub const MAX_PACK_LAYER_FILES: usize = 4096;
+pub const MAX_PACK_LAYER_FILES: usize = 32_768;
 /// Default per-file read cap for [`PackLayer::read`] / [`PackStack::read`]
 /// (`64 MiB`, matching the archive decompression cap).
 pub const MAX_PACK_FILE_BYTES: usize = 64 * 1024 * 1024;

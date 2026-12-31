@@ -6,6 +6,7 @@
 
 pub mod archive;
 pub mod fallback;
+pub mod game_data;
 pub mod manifest;
 pub mod pack_atlas;
 pub mod pack_cache;
@@ -17,6 +18,12 @@ pub use archive::{
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_UNCOMPRESSED_BYTES, PackArchive,
 };
 pub use fallback::{FALLBACK_TILE_SIZE, RgbaTile, generate_fallback_tile, missing_texture_tile};
+pub use game_data::{
+    GAME_ATLAS_COLUMNS, GAME_ATLAS_TILE_SIZE, GAME_DATA_DIR_ENV, GameAtlasIssue, GameTerrainAssets,
+    GameTerrainAtlas, MAX_GAME_ATLAS_ISSUES, MAX_GAME_ATLAS_TILES, MAX_GAME_PACK_LAYERS,
+    discover_game_data_dir, discover_game_data_dir_in, game_data_search_roots,
+    vanilla_resource_pack_stack,
+};
 pub use manifest::{PackHeader, PackManifest, PackModule};
 pub use pack_atlas::{
     PACK_ATLAS_BLOCK_ALIASES, PACK_ATLAS_HEIGHT, PACK_ATLAS_WIDTH, PackAtlas, PackAtlasFallback,
@@ -28,7 +35,10 @@ pub use pack_cache::{
 };
 pub use pack_stack::{MAX_PACK_LAYER_FILES, PackLayer, PackStack, normalize_relative_asset_path};
 pub use png::{MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImage, decode_png};
-pub use terrain::{FlipbookEntry, TerrainTextureAtlasMap, parse_blocks_sound_map};
+pub use terrain::{
+    BlockTextureSet, BlocksTextureMap, FlipbookEntry, TerrainTextureAtlasMap,
+    parse_blocks_sound_map, strip_json_comments,
+};
 
 use std::fmt;
 
