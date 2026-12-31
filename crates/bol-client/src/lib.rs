@@ -25,6 +25,7 @@
 //!   driven by verified protocol packets (`M4-002`, `M4-003`).
 
 pub mod app;
+mod biome_tint;
 mod block_registry;
 pub mod camera_controller;
 pub mod demo_scene;

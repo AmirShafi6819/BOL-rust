@@ -15,13 +15,15 @@ use std::time::{Duration, Instant};
 
 use bol_mesh::PackedChunkVertex;
 use bol_mesh::mesher::{
-    BlockRenderLayer, BlockShape, ModelBox, SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
+    BlockRenderLayer, BlockShape, ModelBox, SubChunkMesh, SubChunkNeighbors,
+    mesh_subchunk_with_tint,
 };
 use bol_protocol::{UBlockPos, UpdateBlock};
 use bol_render::renderer::PlacedSubChunk;
 use bol_world::ChunkColumn;
 use bol_world::subchunk::{PaletteEntry, PalettedStorage, SUBCHUNK_VOLUME, yzx_index};
 
+use crate::biome_tint::biome_colors;
 use crate::block_registry::BlockVisuals;
 
 /// Maximum decoded server chunk columns retained in memory.
@@ -448,7 +450,28 @@ impl ServerChunkStore {
                 .checked_add(1)
                 .and_then(|neighbor_x| self.storage_at(neighbor_x, cz, sy)),
         };
-        let mesh = mesh_subchunk(storage, neighbors, |entry| visuals.resolve(entry));
+        let data3d = self
+            .columns
+            .get(&[cx, cz])
+            .and_then(|column| column.data3d.as_ref());
+        let base_world_y = i32::from(sy) * 16;
+        let mesh = mesh_subchunk_with_tint(
+            storage,
+            neighbors,
+            |entry| visuals.resolve(entry),
+            |entry, local, base| {
+                let Some(biome) = data3d.and_then(|data| {
+                    data.biome(
+                        usize::from(local[0]),
+                        base_world_y + i32::from(local[1]),
+                        usize::from(local[2]),
+                    )
+                }) else {
+                    return base;
+                };
+                visuals.apply_biome_tint(entry, base, biome_colors(biome))
+            },
+        );
         if mesh.opaque.vertices.is_empty()
             && mesh.cutout.vertices.is_empty()
             && mesh.translucent.vertices.is_empty()
@@ -964,6 +987,104 @@ mod tests {
         let scene = air_store.mesh_scene(&visuals, [0.0, 65.0, 0.0]);
         assert!(scene.entries.is_empty());
         assert_eq!(scene.mesh_bytes, 0);
+    }
+
+    #[test]
+    fn server_scene_applies_biome_tint_from_chunk_data3d() {
+        use crate::biome_tint::biome_colors;
+        use crate::demo_scene::{GRASS_TINT_RGB, LEAVES_TINT_RGB, WATER_TINT_RGB};
+        use bol_mesh::vertex::Face;
+
+        let visuals = visuals();
+        let mesh_for = |runtime_id: i32, biome: Option<i32>| {
+            let mut column = column_with_storage(0, 0, 4, storage_with_block(0, 1, 0, runtime_id));
+            if let Some(biome) = biome {
+                // Section `sy = 4` covers world Y 64..79, which maps to
+                // Data3D section index 8 (world min Y -64). Keep every other
+                // section on plains so a wrong section offset would fall back
+                // to the default tint instead of the requested biome.
+                let mut sections =
+                    vec![bol_world::BiomeSection::uniform(1); bol_world::BIOME_SECTION_COUNT];
+                let section_index = (4 * 16 - bol_world::WORLD_MIN_Y) / 16;
+                sections[section_index as usize] = bol_world::BiomeSection::uniform(biome);
+                column.data3d = Some(
+                    bol_world::Data3D::from_network_sections(DimensionId::Overworld, sections)
+                        .unwrap(),
+                );
+            }
+            let mut store = ServerChunkStore::new();
+            store.insert([0, 0], column);
+            let scene = store.mesh_scene(&visuals, [0.0, 65.0, 0.0]);
+            assert_eq!(scene.entries.len(), 1);
+            scene.entries.into_iter().next().unwrap().mesh
+        };
+
+        // Grass: only the top face takes the desert biome swatch.
+        let desert = biome_colors(2);
+        let mesh = mesh_for(10_539, Some(2));
+        let top_faces: Vec<_> = mesh
+            .opaque
+            .vertices
+            .iter()
+            .filter(|v| v.face() == Face::Up)
+            .collect();
+        assert_eq!(top_faces.len(), 4);
+        assert!(top_faces.iter().all(|v| v.tint_rgb() == desert.grass));
+        let side = mesh
+            .opaque
+            .vertices
+            .iter()
+            .find(|v| v.face() == Face::North)
+            .unwrap();
+        assert_eq!(side.tint_rgb(), [255, 255, 255]);
+
+        // Leaves and water: every face takes the swamp biome swatch.
+        let swamp = biome_colors(6);
+        let leaves = mesh_for(VANILLA_LEAVES, Some(6));
+        assert_eq!(leaves.cutout.vertices.len(), 24);
+        assert!(
+            leaves
+                .cutout
+                .vertices
+                .iter()
+                .all(|v| v.tint_rgb() == swamp.foliage)
+        );
+        let water = mesh_for(VANILLA_WATER, Some(6));
+        assert_eq!(water.translucent.vertices.len(), 24);
+        assert!(
+            water
+                .translucent
+                .vertices
+                .iter()
+                .all(|v| v.tint_rgb() == swamp.water)
+        );
+
+        // Missing Data3D and unknown biome IDs fall back to IMPL-037 defaults.
+        let grass_default = mesh_for(10_539, None);
+        assert!(
+            grass_default
+                .opaque
+                .vertices
+                .iter()
+                .filter(|v| v.face() == Face::Up)
+                .all(|v| v.tint_rgb() == GRASS_TINT_RGB)
+        );
+        let leaves_unknown = mesh_for(VANILLA_LEAVES, Some(999));
+        assert!(
+            leaves_unknown
+                .cutout
+                .vertices
+                .iter()
+                .all(|v| v.tint_rgb() == LEAVES_TINT_RGB)
+        );
+        let water_unknown = mesh_for(VANILLA_WATER, Some(999));
+        assert!(
+            water_unknown
+                .translucent
+                .vertices
+                .iter()
+                .all(|v| v.tint_rgb() == WATER_TINT_RGB)
+        );
     }
 
     #[test]

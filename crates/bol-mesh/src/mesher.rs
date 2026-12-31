@@ -788,7 +788,24 @@ fn emit_non_cube(
 pub fn mesh_subchunk(
     storage: &PalettedStorage,
     neighbors: SubChunkNeighbors<'_>,
+    resolve: impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+) -> SubChunkMesh {
+    mesh_subchunk_with_tint(storage, neighbors, resolve, |_, _, info| info)
+}
+
+/// Meshes one `16x16x16` subchunk with a per-block tint hook.
+///
+/// `tint_at(entry, [x, y, z], info)` is called once for each non-air block in
+/// the center subchunk with its palette entry, local block coordinates
+/// (`0..16` on each axis), and palette-resolved descriptor. The returned
+/// descriptor is used for that block's emitted quads; neighbor lookups and
+/// face culling keep using `resolve`, so positional tints never affect
+/// visibility decisions.
+pub fn mesh_subchunk_with_tint(
+    storage: &PalettedStorage,
+    neighbors: SubChunkNeighbors<'_>,
     mut resolve: impl FnMut(&PaletteEntry) -> BlockRenderInfo,
+    mut tint_at: impl FnMut(&PaletteEntry, [u8; 3], BlockRenderInfo) -> BlockRenderInfo,
 ) -> SubChunkMesh {
     let mut mesh = SubChunkMesh::default();
     let palette_info: Vec<BlockRenderInfo> = storage.palette.iter().map(&mut resolve).collect();
@@ -814,12 +831,16 @@ pub fn mesh_subchunk(
                 let Some(&pal_idx) = storage.indices.get(idx) else {
                     continue;
                 };
-                let Some(&info) = palette_info.get(usize::from(pal_idx)) else {
+                let Some(&base_info) = palette_info.get(usize::from(pal_idx)) else {
                     continue;
                 };
-                if info.layer == BlockRenderLayer::Air {
+                if base_info.layer == BlockRenderLayer::Air {
                     continue;
                 }
+                let Some(entry) = storage.palette.get(usize::from(pal_idx)) else {
+                    continue;
+                };
+                let info = tint_at(entry, [x as u8, y as u8, z as u8], base_info);
                 let flags = layer_flags(info.layer);
                 let base_units = [
                     x as u16 * COORD_UNITS_PER_BLOCK,
@@ -1678,6 +1699,55 @@ mod tests {
                 .vertices
                 .iter()
                 .all(|v| v.pos_units()[0] >= 15 * 16)
+        );
+    }
+
+    #[test]
+    fn tint_hook_receives_local_position_and_tints_only_non_air_blocks() {
+        let mut indices = vec![0u16; SUBCHUNK_VOLUME];
+        indices[yzx_index(4, 5, 6)] = 1;
+        let storage = PalettedStorage {
+            is_runtime: true,
+            bits_per_block: 1,
+            palette: vec![PaletteEntry::Runtime(0), PaletteEntry::Runtime(1)],
+            indices,
+        };
+        let base = mesh_subchunk(&storage, SubChunkNeighbors::default(), test_resolver);
+        assert_eq!(base.quad_count(), 6);
+        assert!(
+            base.opaque
+                .vertices
+                .iter()
+                .all(|v| v.tint_rgb() == [255, 255, 255])
+        );
+
+        let mut calls = Vec::new();
+        let tinted = mesh_subchunk_with_tint(
+            &storage,
+            SubChunkNeighbors::default(),
+            test_resolver,
+            |_entry, local, mut info| {
+                calls.push(local);
+                info.tint_rgb = [local[0] * 16, local[1] * 16, local[2] * 16];
+                info.tinted = true;
+                info
+            },
+        );
+        assert_eq!(calls, vec![[4, 5, 6]]);
+        assert_eq!(tinted.quad_count(), 6);
+        assert!(
+            tinted
+                .opaque
+                .vertices
+                .iter()
+                .all(|v| v.tint_rgb() == [64, 80, 96])
+        );
+        assert!(
+            tinted
+                .opaque
+                .vertices
+                .iter()
+                .all(|v| v.flags() & FLAG_TINTED != 0)
         );
     }
 }
