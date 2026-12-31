@@ -641,15 +641,28 @@ impl CraftingBook {
     /// Finds a recipe matching an unordered ingredient list (shapeless).
     #[must_use]
     pub fn match_shapeless(&self, items: &[(i32, i32)]) -> Option<&CraftRecipe> {
-        let mut wanted: Vec<(i32, i32)> = items.to_vec();
-        wanted.sort_unstable();
+        let mut remaining = Vec::new();
         self.recipes.iter().find(|recipe| {
-            if recipe.grid.is_some() {
+            if recipe.grid.is_some() || recipe.ingredients.len() != items.len() {
                 return false;
             }
-            let mut have = recipe.ingredients.clone();
-            have.sort_unstable();
-            have == wanted
+            remaining.clear();
+            remaining.extend_from_slice(items);
+            for wildcard in [false, true] {
+                for &(id, meta) in &recipe.ingredients {
+                    if (meta == 0x7fff) != wildcard {
+                        continue;
+                    }
+                    let Some(index) = remaining
+                        .iter()
+                        .position(|&(actual, value)| id == actual && (wildcard || meta == value))
+                    else {
+                        return false;
+                    };
+                    remaining.swap_remove(index);
+                }
+            }
+            true
         })
     }
 
@@ -1103,6 +1116,19 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn shapeless_wildcards_consume_only_unreserved_items() {
+        let mut book = CraftingBook::default();
+        book.insert(CraftRecipe {
+            network_id: 4,
+            ingredients: vec![(5, 0x7fff), (5, 1)],
+            output: (8, 0, 1),
+            grid: None,
+        });
+        assert!(book.match_shapeless(&[(5, 1), (5, 2)]).is_some());
+        assert!(book.match_shapeless(&[(5, 2), (5, 2)]).is_none());
     }
 
     #[test]
