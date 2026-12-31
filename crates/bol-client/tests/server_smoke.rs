@@ -416,8 +416,11 @@ fn client_drains_and_decodes_streamed_server_chunks() {
         eprintln!("no display server available in this environment; skipping");
         return;
     }
-    let server = FakeBedrockServer::start_with_chunk(synthetic_chunk_payload())
-        .expect("start fake loopback server");
+    let server = FakeBedrockServer::start_with_pack_and_chunk(
+        build_server_pack(),
+        Some(synthetic_chunk_payload()),
+    )
+    .expect("start fake loopback server");
     let server_address = server.address().to_string();
     let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .args([

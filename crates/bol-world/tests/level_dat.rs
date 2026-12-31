@@ -267,12 +267,45 @@ fn level_dat_rejects_malformed_headers_and_payloads() {
 }
 
 #[test]
+fn duplicate_fields_fail_without_modifying_the_file() {
+    let dir = temp_dir("duplicate-fields");
+    let path = dir.join(LEVEL_DAT_FILE_NAME);
+    // Format 10, 14-byte payload, two Byte tags with the same name.
+    let bytes = [
+        10, 0, 0, 0, 14, 0, 0, 0, 10, 0, 0, 1, 1, 0, b'x', 1, 1, 1, 0, b'x', 2, 0,
+    ];
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        LevelDat::read_from_file(&path),
+        Err(LevelDatFileError::Codec(LevelDatError::Nbt(
+            NbtError::DuplicateCompoundKey
+        )))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn level_dat_encode_cap_and_atomic_write_preserves_existing_file() {
     let dir = temp_dir("atomic");
     let path = dir.join(LEVEL_DAT_FILE_NAME);
     let (golden, dat) = golden_level_dat();
     dat.write_to_file(&path).expect("write golden level.dat");
     assert_eq!(fs::read(&path).expect("read golden file"), golden);
+
+    let mut invalid = dat.clone();
+    invalid
+        .data
+        .insert("mixed".into(), Tag::List(vec![Tag::Int(1), Tag::Long(2)]));
+    assert!(matches!(
+        invalid.write_to_file(&path),
+        Err(LevelDatFileError::Codec(LevelDatError::Nbt(
+            NbtError::MixedList { index: 1, .. }
+        )))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), golden);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
     let mut huge_data = BTreeMap::new();
     huge_data.insert(
@@ -319,6 +352,36 @@ fn level_dat_encode_cap_and_atomic_write_preserves_existing_file() {
     assert_eq!(entries, vec![std::ffi::OsString::from(LEVEL_DAT_FILE_NAME)]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn atomic_write_is_private_and_rejects_non_regular_destinations() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = temp_dir("private-replacement");
+    let path = dir.join(LEVEL_DAT_FILE_NAME);
+    let (golden, dat) = golden_level_dat();
+    dat.write_to_file(&path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    let link = dir.join("link");
+    symlink(&path, &link).unwrap();
+    let dangling = dir.join("dangling");
+    symlink(dir.join("missing"), &dangling).unwrap();
+    let replacement = LevelDat {
+        format_version: LEVEL_DAT_VERSION_MODERN,
+        data: BTreeMap::new(),
+    };
+    for destination in [&link, &dangling, &dir] {
+        assert!(
+            matches!(replacement.write_to_file(destination), Err(LevelDatFileError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+    assert!(link.is_symlink() && dangling.is_symlink());
+    assert_eq!(fs::read(&path).unwrap(), golden);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    replacement.write_to_file(&path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    assert_eq!(LevelDat::read_from_file(&path).unwrap(), replacement);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

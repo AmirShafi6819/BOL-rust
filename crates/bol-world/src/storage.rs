@@ -10,20 +10,96 @@
 //! (no `tokio`, unlike the crate's `leveldb-tokio` host).
 
 use crate::actors::{
-    ActorDigest, ActorError, ActorRecord, ActorStorageKey, decode_actor_digest_version,
-    decode_legacy_actors, encode_actor_digest_version, encode_actor_storage_key,
-    encode_legacy_actors,
+    ACTOR_DIGEST_PREFIX, ACTOR_PREFIX, ActorDigest, ActorError, ActorRecord, ActorStorageKey,
+    decode_actor_digest_version, decode_actor_storage_key, decode_legacy_actors,
+    encode_actor_digest_version, encode_actor_storage_key, encode_legacy_actors,
 };
+use crate::chunk::{ChunkRecordError, ChunkRecordStore, ChunkRecordWrite};
 use crate::keys::{ChunkKeyTag, LevelDbKey, encode_chunk_key, encode_digp_key};
 use crate::level_dat::{
     LEVEL_DAT_FILE_NAME, LevelDat, LevelDatError, LevelDatFileError, WorldCreationOptions,
 };
 use bol_core::{ChunkPos, DimensionId};
-use leveldb::engine::{Engine, Input, OpId, Output, Request, Response, Time};
-use leveldb::{Error, ErrorKind, Options, ReadOptions, WriteOptions};
+use leveldb::cursor::Bounds;
+use leveldb::engine::{
+    Engine, Input, IterId, IterStep, OpId, Output, Request, Response, Snapshot, Time,
+};
+use leveldb::{Error, ErrorKind, Options, ReadOptions, WriteBatch, WriteOptions};
 use leveldb_files::{Files, Handles, MemFiles, StdFiles};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+fn read_options() -> ReadOptions {
+    ReadOptions::default().wait_for_pending_writes(true)
+}
+
+/// Default maximum entries returned by one bounded prefix scan.
+pub const DEFAULT_SCAN_MAX_ENTRIES: usize = 1_000_000;
+
+/// Default maximum total key+value bytes returned by one bounded prefix scan.
+pub const DEFAULT_SCAN_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// One scanned key/value pair returned by [`WorldStore::scan_prefix`].
+pub type ScanEntry = (Vec<u8>, Vec<u8>);
+
+/// Entry and byte caps applied to a bounded storage scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    /// Maximum number of entries inspected.
+    pub max_entries: usize,
+    /// Maximum total key and value bytes inspected.
+    pub max_bytes: usize,
+}
+
+impl ScanLimits {
+    /// Creates explicit entry and byte caps.
+    #[must_use]
+    pub const fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+        }
+    }
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self::new(DEFAULT_SCAN_MAX_ENTRIES, DEFAULT_SCAN_MAX_BYTES)
+    }
+}
+
+struct ScanBudget {
+    limits: ScanLimits,
+    entries: usize,
+    bytes: usize,
+}
+
+impl ScanBudget {
+    fn new(limits: ScanLimits) -> Self {
+        Self {
+            limits,
+            entries: 0,
+            bytes: 0,
+        }
+    }
+
+    fn account(&mut self, key_len: usize, value_len: usize) -> Result<(), StorageScanError> {
+        let limit = || StorageScanError::LimitExceeded {
+            max_entries: self.limits.max_entries,
+            max_bytes: self.limits.max_bytes,
+        };
+        let entry_bytes = key_len.checked_add(value_len).ok_or_else(limit)?;
+        let next_entries = self.entries.checked_add(1).ok_or_else(limit)?;
+        let next_bytes = self.bytes.checked_add(entry_bytes).ok_or_else(limit)?;
+        if next_entries > self.limits.max_entries || next_bytes > self.limits.max_bytes {
+            return Err(limit());
+        }
+        self.entries = next_entries;
+        self.bytes = next_bytes;
+        Ok(())
+    }
+}
 
 /// Subdirectory name for the Bedrock LevelDB database inside a world directory.
 pub const WORLD_DB_DIR_NAME: &str = "db";
@@ -54,6 +130,91 @@ impl From<Error> for StorageError {
     }
 }
 
+/// Errors from bounded prefix scans and actor orphan collection.
+#[derive(Debug)]
+pub enum StorageScanError {
+    /// Underlying LevelDB storage failure.
+    Storage(StorageError),
+    /// A `digp` digest value was malformed.
+    Actor(ActorError),
+    /// A scan exceeded its configured entry or byte cap. No partial result
+    /// is returned; for actor GC nothing is deleted.
+    LimitExceeded {
+        /// Configured maximum entries.
+        max_entries: usize,
+        /// Configured maximum total key+value bytes.
+        max_bytes: usize,
+    },
+}
+
+impl std::fmt::Display for StorageScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(e) => write!(f, "storage scan error: {e}"),
+            Self::Actor(e) => write!(f, "actor digest error during scan: {e}"),
+            Self::LimitExceeded {
+                max_entries,
+                max_bytes,
+            } => write!(
+                f,
+                "storage scan exceeded limit ({max_entries} entries / {max_bytes} bytes)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StorageScanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(e) => Some(e),
+            Self::Actor(e) => Some(e),
+            Self::LimitExceeded { .. } => None,
+        }
+    }
+}
+
+impl From<StorageError> for StorageScanError {
+    fn from(value: StorageError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+impl From<ActorError> for StorageScanError {
+    fn from(value: ActorError) -> Self {
+        Self::Actor(value)
+    }
+}
+
+/// One mutation in an atomic [`WorldStore::write_batch`] batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreWrite {
+    /// Write `value` at `key`, replacing any previous value.
+    Put {
+        /// Record key.
+        key: Vec<u8>,
+        /// Record value.
+        value: Vec<u8>,
+    },
+    /// Delete `key`, if present.
+    Delete {
+        /// Record key.
+        key: Vec<u8>,
+    },
+}
+
+/// Summary of one [`WorldStore::gc_orphan_actor_records`] pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActorGcReport {
+    /// Number of `digp` digests scanned.
+    pub scanned_digests: usize,
+    /// Number of `actorprefix` records scanned.
+    pub scanned_actor_records: usize,
+    /// Number of distinct storage keys referenced by digests.
+    pub referenced_keys: usize,
+    /// Orphan storage keys deleted by this pass, in ascending byte order.
+    pub deleted: Vec<ActorStorageKey>,
+}
+
 /// Errors from opening, creating, saving, or deleting a [`WorldDirectory`].
 #[derive(Debug)]
 pub enum WorldDirectoryError {
@@ -69,6 +230,13 @@ pub enum WorldDirectoryError {
     NotAWorld(PathBuf),
     /// Filesystem failure while creating, saving, or deleting the world layout.
     Io(std::io::Error),
+    /// Closing the database or cleaning up an unsuccessful creation also failed.
+    CreationCleanup {
+        /// Initial creation failure, including whether metadata was published.
+        original: Box<WorldDirectoryError>,
+        /// Failure during close or cleanup.
+        cleanup: Box<WorldDirectoryError>,
+    },
 }
 
 impl std::fmt::Display for WorldDirectoryError {
@@ -88,6 +256,9 @@ impl std::fmt::Display for WorldDirectoryError {
                 write!(f, "directory is not a Bedrock world: {}", path.display())
             }
             Self::Io(e) => write!(f, "world directory I/O error: {e}"),
+            Self::CreationCleanup { original, cleanup } => {
+                write!(f, "{original}; creation cleanup failed: {cleanup}")
+            }
         }
     }
 }
@@ -100,6 +271,7 @@ impl std::error::Error for WorldDirectoryError {
             Self::Metadata(e) => Some(e),
             Self::Io(e) => Some(e),
             Self::AlreadyExists(_) | Self::NotAWorld(_) => None,
+            Self::CreationCleanup { original, .. } => Some(original.as_ref()),
         }
     }
 }
@@ -226,8 +398,12 @@ impl<F: Files> WorldStore<F> {
     }
 
     /// Reads the value stored at `key`, or `None` if it is absent.
+    ///
+    /// Waits for writes submitted earlier through this store, so a read
+    /// observes its own preceding writes.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        match self.call(Request::get(key, None, ReadOptions::default()))? {
+        let options = read_options();
+        match self.call(Request::get(key, None, options))? {
             Response::Value(value) => Ok(value),
             _ => Err(StorageError::UnexpectedResponse),
         }
@@ -243,6 +419,141 @@ impl<F: Files> WorldStore<F> {
     pub fn delete(&mut self, key: &[u8]) -> Result<(), StorageError> {
         self.call(Request::delete(key, WriteOptions::default()))?;
         Ok(())
+    }
+
+    /// Applies every mutation in `writes`, in order, as one atomic LevelDB
+    /// `WriteBatch`.
+    ///
+    /// Either the whole batch becomes visible or, on error, none of it does.
+    /// An empty slice is a no-op. This guarantees atomic visibility, not
+    /// power-loss durability; call [`Self::flush`] when durability is needed.
+    pub fn write_batch(&mut self, writes: &[StoreWrite]) -> Result<(), StorageError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        for write in writes {
+            match write {
+                StoreWrite::Put { key, value } => batch.put(key, value),
+                StoreWrite::Delete { key } => batch.delete(key),
+            }
+        }
+        match self.call(Request::write(batch, WriteOptions::default()))? {
+            Response::Written => Ok(()),
+            _ => Err(StorageError::UnexpectedResponse),
+        }
+    }
+
+    /// Scans entries whose keys start with `prefix` from one consistent
+    /// snapshot, returning them in LevelDB key order.
+    ///
+    /// `limits` caps both the number of entries and their total key+value
+    /// bytes. Exceeding a cap returns [`StorageScanError::LimitExceeded`]
+    /// instead of a truncated result.
+    pub fn scan_prefix(
+        &mut self,
+        prefix: &[u8],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanEntry>, StorageScanError> {
+        let options = read_options();
+        let snapshot = match self.call(Request::snapshot(options))? {
+            Response::Snapshot(snapshot) => snapshot,
+            _ => return Err(StorageError::UnexpectedResponse.into()),
+        };
+        let mut budget = ScanBudget::new(limits);
+        let mut entries = Vec::new();
+        let scan = self.scan_prefix_at(snapshot, prefix, &mut budget, |key, value| {
+            entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        });
+        let released = self.release_snapshot(snapshot);
+        match (scan, released) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Ok(()), Ok(())) => Ok(entries),
+        }
+    }
+
+    fn scan_prefix_at(
+        &mut self,
+        snapshot: Snapshot,
+        prefix: &[u8],
+        budget: &mut ScanBudget,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), StorageScanError>,
+    ) -> Result<(), StorageScanError> {
+        let options = read_options();
+        let iterator = match self.call(Request::new_bounded_iterator(
+            Some(snapshot),
+            Bounds::prefix(prefix),
+            options,
+        ))? {
+            Response::Iterator(iterator) => iterator,
+            _ => return Err(StorageError::UnexpectedResponse.into()),
+        };
+        let result = self.scan_iterator(iterator, budget, &mut visit);
+        let closed = self.close_iterator(iterator);
+        match (result, closed) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    fn scan_iterator(
+        &mut self,
+        iterator: IterId,
+        budget: &mut ScanBudget,
+        visit: &mut impl FnMut(&[u8], &[u8]) -> Result<(), StorageScanError>,
+    ) -> Result<(), StorageScanError> {
+        let first = match self.call(Request::step(iterator, IterStep::SeekFirst))? {
+            Response::Entry(entry) => entry,
+            _ => return Err(StorageError::UnexpectedResponse.into()),
+        };
+        if let Some((key, value)) = first {
+            budget.account(key.len(), value.len())?;
+            visit(&key, &value)?;
+        } else {
+            return Ok(());
+        }
+        loop {
+            let page = match self.call(Request::step(
+                iterator,
+                IterStep::Next {
+                    max_entries: 64,
+                    max_bytes: 256 * 1024,
+                },
+            ))? {
+                Response::Entries(page) => page,
+                _ => return Err(StorageError::UnexpectedResponse.into()),
+            };
+            if page.is_empty() {
+                if page.exhausted {
+                    return Ok(());
+                }
+                return Err(StorageError::UnexpectedResponse.into());
+            }
+            for (key, value) in page.iter() {
+                budget.account(key.len(), value.len())?;
+                visit(key, value)?;
+            }
+            if page.exhausted {
+                return Ok(());
+            }
+        }
+    }
+
+    fn release_snapshot(&mut self, snapshot: Snapshot) -> Result<(), StorageError> {
+        match self.call(Request::ReleaseSnapshot(snapshot))? {
+            Response::Released => Ok(()),
+            _ => Err(StorageError::UnexpectedResponse),
+        }
+    }
+
+    fn close_iterator(&mut self, iterator: IterId) -> Result<(), StorageError> {
+        match self.call(Request::CloseIterator(iterator))? {
+            Response::Closed => Ok(()),
+            _ => Err(StorageError::UnexpectedResponse),
+        }
     }
 
     /// Flushes the active memtable to a table file.
@@ -409,12 +720,14 @@ impl<F: Files> WorldStore<F> {
         Ok(existed)
     }
 
-    /// Adds `record` under `key` and appends the key to the chunk's digest.
+    /// Adds `record` under `key` and appends the key to the chunk's digest
+    /// in one atomic LevelDB batch.
     ///
     /// Fails with [`ActorStoreError::AlreadyInChunk`] (without modifying the
-    /// record or digest) when the digest already lists `key`. The record is
-    /// written before the digest entry so a failure never leaves a digest
-    /// entry pointing at unwritten data.
+    /// record or digest) when the digest already lists `key`. Both the record
+    /// and digest encode and validate before the batch is submitted, so a
+    /// full digest or codec failure cannot leave an orphan record behind,
+    /// and a failed batch leaves neither change visible.
     pub fn add_actor(
         &mut self,
         chunk: ChunkPos,
@@ -431,21 +744,32 @@ impl<F: Files> WorldStore<F> {
             });
         }
         digest.insert(key);
-        // Validate the enlarged digest before writing the record so a full
-        // digest never leaves an orphan unindexed actor record behind.
+        // Validate both payloads before submitting the atomic batch so a full
+        // digest or bad record never leaves an orphan unindexed actor record.
         let digest_bytes = digest.encode()?;
-        self.save_actor_record(key, record)?;
+        let record_bytes = record.encode()?;
         let digest_key = encode_digp_key(chunk, dimension);
-        self.put(&digest_key, &digest_bytes)?;
+        let actor_key = encode_actor_storage_key(key);
+        self.write_batch(&[
+            StoreWrite::Put {
+                key: actor_key,
+                value: record_bytes,
+            },
+            StoreWrite::Put {
+                key: digest_key,
+                value: digest_bytes,
+            },
+        ])?;
         Ok(())
     }
 
     /// Removes `key` from the chunk digest and deletes its `actorprefix`
-    /// record, returning `false` (without touching the record) if the digest
-    /// did not reference it.
+    /// record in one atomic LevelDB batch, returning `false` (without
+    /// touching the record) if the digest did not reference it.
     ///
-    /// The updated digest is written before the record is deleted, so a
-    /// failure never leaves a digest entry pointing at a removed record.
+    /// Both changes commit together, so a failure never leaves a digest
+    /// entry pointing at a removed record or a record absent from a digest
+    /// that still lists it.
     pub fn remove_actor(
         &mut self,
         chunk: ChunkPos,
@@ -456,8 +780,16 @@ impl<F: Files> WorldStore<F> {
         if !digest.remove(&key) {
             return Ok(false);
         }
-        self.save_actor_digest(chunk, dimension, &digest)?;
-        self.delete_actor_record(key)?;
+        let digest_bytes = digest.encode()?;
+        let digest_key = encode_digp_key(chunk, dimension);
+        let actor_key = encode_actor_storage_key(key);
+        self.write_batch(&[
+            StoreWrite::Put {
+                key: digest_key,
+                value: digest_bytes,
+            },
+            StoreWrite::Delete { key: actor_key },
+        ])?;
         Ok(true)
     }
 
@@ -539,29 +871,146 @@ impl<F: Files> WorldStore<F> {
         self.put(&key, &encode_actor_digest_version(version))?;
         Ok(())
     }
+
+    /// Collects `actorprefix` storage keys that no `digp` digest references,
+    /// without modifying the database.
+    ///
+    /// Both prefixes are scanned as of one snapshot, and `limits` caps the
+    /// combined entries and key+value bytes inspected across both scans.
+    /// Malformed digest values and exceeded caps fail before returning any
+    /// key. Keys under `actorprefix` that are not exactly the 19-byte
+    /// `actorprefix` + 8-byte storage-key shape are ignored, and keys under
+    /// `digp` that are not canonical 12-byte Overworld or 16-byte
+    /// non-Overworld digest keys are ignored.
+    pub fn collect_orphan_actor_keys(
+        &mut self,
+        limits: ScanLimits,
+    ) -> Result<Vec<ActorStorageKey>, StorageScanError> {
+        Ok(self.scan_actor_storage(limits)?.orphans)
+    }
+
+    /// Deletes every `actorprefix` record not referenced by any `digp`
+    /// digest in one atomic batch.
+    ///
+    /// The scan uses one snapshot under `limits` (see
+    /// [`Self::collect_orphan_actor_keys`]). If the scan fails, including a
+    /// malformed digest or exceeded limit, nothing is deleted. Callers must
+    /// be the sole writer between the snapshot scan and this batch; a
+    /// concurrent writer could otherwise add a digest reference to a key
+    /// this pass deletes.
+    pub fn gc_orphan_actor_records(
+        &mut self,
+        limits: ScanLimits,
+    ) -> Result<ActorGcReport, StorageScanError> {
+        let scan = self.scan_actor_storage(limits)?;
+        let writes: Vec<StoreWrite> = scan
+            .orphans
+            .iter()
+            .map(|key| StoreWrite::Delete {
+                key: encode_actor_storage_key(*key),
+            })
+            .collect();
+        if !writes.is_empty() {
+            self.write_batch(&writes)?;
+        }
+        Ok(ActorGcReport {
+            scanned_digests: scan.scanned_digests,
+            scanned_actor_records: scan.scanned_actor_records,
+            referenced_keys: scan.referenced_keys,
+            deleted: scan.orphans,
+        })
+    }
+
+    fn scan_actor_storage(
+        &mut self,
+        limits: ScanLimits,
+    ) -> Result<ActorStorageScan, StorageScanError> {
+        let options = read_options();
+        let snapshot = match self.call(Request::snapshot(options))? {
+            Response::Snapshot(snapshot) => snapshot,
+            _ => return Err(StorageError::UnexpectedResponse.into()),
+        };
+        let mut budget = ScanBudget::new(limits);
+        let result = (|| -> Result<ActorStorageScan, StorageScanError> {
+            let mut referenced: BTreeSet<ActorStorageKey> = BTreeSet::new();
+            let mut scanned_digests = 0usize;
+            self.scan_prefix_at(snapshot, ACTOR_DIGEST_PREFIX, &mut budget, |key, value| {
+                if !is_canonical_digp_key(key) {
+                    return Ok(());
+                }
+                let digest = ActorDigest::decode(value)?;
+                scanned_digests += 1;
+                referenced.extend(digest.keys().iter().copied());
+                Ok(())
+            })?;
+            let mut scanned_actor_records = 0usize;
+            let mut orphans = Vec::new();
+            self.scan_prefix_at(snapshot, ACTOR_PREFIX, &mut budget, |key, _value| {
+                let Some(storage_key) = decode_actor_storage_key(key) else {
+                    return Ok(());
+                };
+                scanned_actor_records += 1;
+                if !referenced.contains(&storage_key) {
+                    orphans.push(storage_key);
+                }
+                Ok(())
+            })?;
+            Ok(ActorStorageScan {
+                scanned_digests,
+                scanned_actor_records,
+                referenced_keys: referenced.len(),
+                orphans,
+            })
+        })();
+        let released = self.release_snapshot(snapshot);
+        match (result, released) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Ok(scan), Ok(())) => Ok(scan),
+        }
+    }
 }
 
-impl<F: Files> crate::chunk::ChunkRecordStore for WorldStore<F> {
-    fn get_record(
-        &mut self,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, crate::chunk::ChunkRecordError> {
+struct ActorStorageScan {
+    scanned_digests: usize,
+    scanned_actor_records: usize,
+    referenced_keys: usize,
+    orphans: Vec<ActorStorageKey>,
+}
+
+fn is_canonical_digp_key(key: &[u8]) -> bool {
+    let Some(rest) = key.strip_prefix(ACTOR_DIGEST_PREFIX) else {
+        return false;
+    };
+    match rest.len() {
+        8 => true,
+        12 => {
+            let dimension = i32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
+            DimensionId::from_i32(dimension).is_some_and(|dim| dim != DimensionId::Overworld)
+        }
+        _ => false,
+    }
+}
+
+impl<F: Files> ChunkRecordStore for WorldStore<F> {
+    fn get_record(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ChunkRecordError> {
         self.get(key)
-            .map_err(|e| crate::chunk::ChunkRecordError::new(e.to_string()))
+            .map_err(|e| ChunkRecordError::new(e.to_string()))
     }
 
-    fn put_record(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), crate::chunk::ChunkRecordError> {
-        self.put(key, value)
-            .map_err(|e| crate::chunk::ChunkRecordError::new(e.to_string()))
-    }
-
-    fn delete_record(&mut self, key: &[u8]) -> Result<(), crate::chunk::ChunkRecordError> {
-        self.delete(key)
-            .map_err(|e| crate::chunk::ChunkRecordError::new(e.to_string()))
+    fn apply_chunk_writes(&mut self, writes: &[ChunkRecordWrite]) -> Result<(), ChunkRecordError> {
+        let batch: Vec<StoreWrite> = writes
+            .iter()
+            .map(|write| match write {
+                ChunkRecordWrite::Put { key, value } => StoreWrite::Put {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                ChunkRecordWrite::Delete { key } => StoreWrite::Delete { key: key.clone() },
+            })
+            .collect();
+        self.write_batch(&batch)
+            .map_err(|e| ChunkRecordError::new(e.to_string()))
     }
 }
 
@@ -612,16 +1061,24 @@ impl WorldDirectory {
     ///
     /// The target must be absent, an empty directory, or a directory with none
     /// of `level.dat` / `db`; otherwise [`WorldDirectoryError::AlreadyExists`]
-    /// is returned without modifying existing data. Partial directories created
-    /// here are rolled back if opening or writing metadata fails.
+    /// is returned without modifying existing data. Pre-publication failures
+    /// roll back newly created data. A directory sync failure after rename
+    /// leaves the complete layout in place for inspection and reopening.
     pub fn create(
         root: impl AsRef<Path>,
         options: &WorldCreationOptions,
     ) -> Result<Self, WorldDirectoryError> {
-        let root = root.as_ref().to_path_buf();
+        Self::create_with_sync(root.as_ref(), options, std::fs::File::sync_all)
+    }
+
+    fn create_with_sync(
+        root: &Path,
+        options: &WorldCreationOptions,
+        sync_directory: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> Result<Self, WorldDirectoryError> {
+        let root = root.to_path_buf();
         let db_dir = root.join(WORLD_DB_DIR_NAME);
-        let mut created_root = false;
-        match std::fs::symlink_metadata(&root) {
+        let created_root = match std::fs::symlink_metadata(&root) {
             Ok(meta) => {
                 if !meta.file_type().is_dir()
                     || root.join(LEVEL_DAT_FILE_NAME).exists()
@@ -632,34 +1089,59 @@ impl WorldDirectory {
                 if std::fs::read_dir(&root)?.next().is_some() {
                     return Err(WorldDirectoryError::AlreadyExists(root));
                 }
+                false
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(&root)?;
-                created_root = true;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(err) => return Err(WorldDirectoryError::Io(err)),
+        };
+        let bytes = LevelDat::new_world(options)
+            .encode()
+            .map_err(LevelDatFileError::Codec)?;
+        if created_root {
+            if let Some(parent) = root.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::create_dir(&root)?;
         }
 
-        std::fs::create_dir(&db_dir)?;
-        let rollback = || {
-            let _ = std::fs::remove_dir_all(&db_dir);
-            if created_root {
-                let _ = std::fs::remove_dir(&root);
+        let rollback = |original: WorldDirectoryError, remove_db: bool| {
+            let cleanup = || -> std::io::Result<()> {
+                if remove_db {
+                    std::fs::remove_dir_all(&db_dir)?;
+                }
+                if created_root {
+                    std::fs::remove_dir(&root)?;
+                }
+                Ok(())
+            };
+            match cleanup() {
+                Ok(()) => original,
+                Err(err) => WorldDirectoryError::CreationCleanup {
+                    original: Box::new(original),
+                    cleanup: Box::new(err.into()),
+                },
             }
         };
-
-        let store = match WorldStore::open_on_disk(&db_dir, true) {
-            Ok(store) => store,
-            Err(err) => {
-                rollback();
-                return Err(err.into());
+        std::fs::create_dir(&db_dir).map_err(|err| rollback(err.into(), false))?;
+        let store =
+            WorldStore::open_on_disk(&db_dir, true).map_err(|err| rollback(err.into(), true))?;
+        if let Err(err) = crate::level_dat::write_file_atomic(
+            &root.join(LEVEL_DAT_FILE_NAME),
+            &bytes,
+            sync_directory,
+        ) {
+            let published = matches!(err, LevelDatFileError::DirectorySync(_));
+            if let Err(close) = store.close(false) {
+                return Err(WorldDirectoryError::CreationCleanup {
+                    original: Box::new(err.into()),
+                    cleanup: Box::new(close.into()),
+                });
             }
-        };
-        let metadata = LevelDat::new_world(options);
-        if let Err(err) = metadata.write_to_file(root.join(LEVEL_DAT_FILE_NAME)) {
-            let _ = store.close(false);
-            rollback();
-            return Err(err.into());
+            return Err(if published {
+                err.into()
+            } else {
+                rollback(err.into(), true)
+            });
         }
         Ok(Self { root, store })
     }
@@ -681,8 +1163,13 @@ impl WorldDirectory {
     /// after validating required inline metadata.
     pub fn save(&mut self, dat: &LevelDat) -> Result<(), WorldDirectoryError> {
         dat.validate_world_metadata()?;
+        let bytes = dat.encode().map_err(LevelDatFileError::Codec)?;
         self.store.flush()?;
-        self.write_level_dat(dat)?;
+        crate::level_dat::write_file_atomic(
+            &self.level_dat_path(),
+            &bytes,
+            std::fs::File::sync_all,
+        )?;
         Ok(())
     }
 
@@ -1138,6 +1625,58 @@ mod tests {
         final_open.close(true).expect("close final open");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn creation_sync_error_preserves_published_database_and_metadata() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_world_root("sync-error");
+        let options = WorldCreationOptions::new("Sync failure", 47).with_last_played(100);
+        let expected = LevelDat::new_world(&options);
+        let result = WorldDirectory::create_with_sync(&root, &options, |directory| {
+            let actual = directory.metadata().unwrap();
+            let target = std::fs::metadata(&root).unwrap();
+            assert_eq!((actual.dev(), actual.ino()), (target.dev(), target.ino()));
+            assert_eq!(
+                LevelDat::read_from_file(root.join(LEVEL_DAT_FILE_NAME)).unwrap(),
+                expected
+            );
+            assert!(root.join(WORLD_DB_DIR_NAME).is_dir());
+            Err(std::io::Error::other("injected directory sync failure"))
+        });
+        assert!(matches!(
+            result,
+            Err(WorldDirectoryError::LevelDat(
+                LevelDatFileError::DirectorySync(_)
+            ))
+        ));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        let world = WorldDirectory::open_existing(&root).unwrap();
+        assert_eq!(world.read_level_dat().unwrap(), expected);
+        world.close(false).unwrap();
+        assert!(WorldDirectory::delete(&root).unwrap());
+    }
+
+    #[test]
+    fn invalid_metadata_creates_no_layout_and_preserves_empty_directory() {
+        let root = temp_world_root("preflight");
+        let options = WorldCreationOptions::new("x".repeat(bol_nbt::DEFAULT_MAX_STRING_LEN + 1), 1);
+        for exists in [false, true] {
+            if exists {
+                std::fs::create_dir(&root).unwrap();
+            }
+            assert!(matches!(
+                WorldDirectory::create(&root, &options),
+                Err(WorldDirectoryError::LevelDat(LevelDatFileError::Codec(
+                    LevelDatError::Nbt(_)
+                )))
+            ));
+            assert_eq!(root.exists(), exists);
+            if exists {
+                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+                std::fs::remove_dir(&root).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1974,5 +2513,247 @@ mod tests {
             reopened.close(true).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn actor_with_identifier(identifier: &str) -> ActorRecord {
+        let mut record = ActorRecord::new();
+        record.insert("Identifier", bol_nbt::Tag::String(identifier.to_owned()));
+        record
+    }
+
+    #[test]
+    fn atomic_write_batch_applies_in_order_and_persists() {
+        let mut store = WorldStore::open_in_memory().expect("open in-memory store");
+        store.put(b"existing", b"old").unwrap();
+        store
+            .write_batch(&[
+                StoreWrite::Put {
+                    key: b"a".to_vec(),
+                    value: b"1".to_vec(),
+                },
+                StoreWrite::Put {
+                    key: b"b".to_vec(),
+                    value: b"2".to_vec(),
+                },
+                StoreWrite::Put {
+                    key: b"b".to_vec(),
+                    value: b"3".to_vec(),
+                },
+                StoreWrite::Put {
+                    key: b"c".to_vec(),
+                    value: b"4".to_vec(),
+                },
+                StoreWrite::Delete { key: b"c".to_vec() },
+                StoreWrite::Delete {
+                    key: b"existing".to_vec(),
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(store.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(store.get(b"b").unwrap(), Some(b"3".to_vec()));
+        assert_eq!(store.get(b"c").unwrap(), None);
+        assert_eq!(store.get(b"existing").unwrap(), None);
+        store.write_batch(&[]).unwrap();
+
+        store.flush().unwrap();
+        let files = store.files.clone();
+        store.close(true).unwrap();
+        let mut reopened = WorldStore::reopen_in_memory(files).expect("reopen store");
+        assert_eq!(reopened.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(reopened.get(b"b").unwrap(), Some(b"3".to_vec()));
+        assert_eq!(reopened.get(b"c").unwrap(), None);
+        reopened.close(true).unwrap();
+    }
+
+    #[test]
+    fn bounded_prefix_scan_returns_sorted_entries_and_enforces_caps() {
+        let mut store = WorldStore::open_in_memory().expect("open in-memory store");
+        store.put(b"digpB", b"2").unwrap();
+        store.put(b"digpA", b"1").unwrap();
+        store.put(b"other", b"x").unwrap();
+
+        let entries = store
+            .scan_prefix(b"digp", ScanLimits::new(10, 1024))
+            .expect("scan digp prefix");
+        assert_eq!(
+            entries,
+            vec![
+                (b"digpA".to_vec(), b"1".to_vec()),
+                (b"digpB".to_vec(), b"2".to_vec()),
+            ]
+        );
+
+        // A scan with no matching keys succeeds even with a zero budget.
+        assert!(
+            store
+                .scan_prefix(b"absent", ScanLimits::new(0, 0))
+                .expect("empty scan")
+                .is_empty()
+        );
+        // Both caps reject a would-be truncated scan rather than returning partial data.
+        assert!(matches!(
+            store.scan_prefix(b"digp", ScanLimits::new(1, 1024)),
+            Err(StorageScanError::LimitExceeded {
+                max_entries: 1,
+                max_bytes: 1024
+            })
+        ));
+        assert!(matches!(
+            store.scan_prefix(b"digp", ScanLimits::new(10, 8)),
+            Err(StorageScanError::LimitExceeded {
+                max_entries: 10,
+                max_bytes: 8
+            })
+        ));
+        // Exact byte boundary (2 * (5-byte key + 1-byte value)) succeeds.
+        assert_eq!(
+            store
+                .scan_prefix(b"digp", ScanLimits::new(2, 12))
+                .expect("boundary scan")
+                .len(),
+            2
+        );
+        store.close(true).unwrap();
+    }
+
+    #[test]
+    fn add_actor_rejects_unencodable_record_without_touching_digest() {
+        let mut store = WorldStore::open_in_memory().expect("open in-memory store");
+        let chunk = ChunkPos::new(0, 0);
+        let key = ActorStorageKey::from_bytes([7; 8]);
+        let mut record = ActorRecord::new();
+        record.insert(
+            "blob",
+            bol_nbt::Tag::String("x".repeat(crate::actors::MAX_ACTOR_RECORD_BYTES)),
+        );
+
+        // The oversized string is rejected during record encoding (either the
+        // string length cap or the record byte cap) before any batch write.
+        let error = store
+            .add_actor(chunk, DimensionId::Overworld, key, &record)
+            .expect_err("oversized actor record must be rejected");
+        assert!(
+            matches!(error, ActorStoreError::Codec(_)),
+            "unexpected: {error:?}"
+        );
+        assert_eq!(
+            store
+                .load_actor_digest(chunk, DimensionId::Overworld)
+                .expect("digest"),
+            ActorDigest::new()
+        );
+        assert_eq!(store.load_actor_record(key).expect("record"), None);
+        store.close(true).unwrap();
+    }
+
+    #[test]
+    fn actor_orphan_gc_deletes_only_unreferenced_records_after_clean_scan() {
+        let mut store = WorldStore::open_in_memory().expect("open in-memory store");
+        let zombie_key = ActorStorageKey::from_bytes([1; 8]);
+        let painting_key = ActorStorageKey::from_bytes([2; 8]);
+        let orphan_key = ActorStorageKey::from_bytes([3; 8]);
+        let zombie = actor_with_identifier("minecraft:zombie");
+        let painting = actor_with_identifier("minecraft:painting");
+        let orphan = actor_with_identifier("minecraft:cow");
+
+        let overworld = (ChunkPos::new(0, 0), DimensionId::Overworld);
+        let nether = (ChunkPos::new(1, -2), DimensionId::Nether);
+        store
+            .add_actor(overworld.0, overworld.1, zombie_key, &zombie)
+            .unwrap();
+        store
+            .add_actor(overworld.0, overworld.1, painting_key, &painting)
+            .unwrap();
+        // The same storage key referenced by a second chunk digest still counts once.
+        store
+            .add_actor(nether.0, nether.1, zombie_key, &zombie)
+            .unwrap();
+        store.save_actor_record(orphan_key, &orphan).unwrap();
+
+        // Malformed prefix keys are preserved and ignored for actor accounting.
+        store.put(b"actorprefix", b"keep").unwrap();
+        store.put(b"actorprefixshort", b"keep").unwrap();
+        store.put(b"digp-not-canonical", b"not-json").unwrap();
+        store.put(b"~local_player", b"player").unwrap();
+
+        assert_eq!(
+            store
+                .collect_orphan_actor_keys(ScanLimits::default())
+                .expect("collect orphans"),
+            vec![orphan_key]
+        );
+
+        // A malformed canonical digest aborts GC without deleting anything.
+        let bad_chunk = ChunkPos::new(9, 9);
+        store
+            .put(
+                &encode_digp_key(bad_chunk, DimensionId::Overworld),
+                &[1, 2, 3],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.gc_orphan_actor_records(ScanLimits::default()),
+            Err(StorageScanError::Actor(
+                ActorError::DigestLengthNotMultipleOfEight { len: 3 }
+            ))
+        ));
+        assert_eq!(
+            store.load_actor_record(orphan_key).expect("orphan kept"),
+            Some(orphan.clone())
+        );
+        store
+            .delete(&encode_digp_key(bad_chunk, DimensionId::Overworld))
+            .unwrap();
+
+        // Exceeding the cap also aborts without deleting anything.
+        assert!(matches!(
+            store.gc_orphan_actor_records(ScanLimits::new(1, 1024 * 1024)),
+            Err(StorageScanError::LimitExceeded { .. })
+        ));
+        assert_eq!(
+            store.load_actor_record(orphan_key).expect("orphan kept"),
+            Some(orphan)
+        );
+
+        let report = store
+            .gc_orphan_actor_records(ScanLimits::default())
+            .expect("gc orphans");
+        assert_eq!(report.scanned_digests, 2);
+        assert_eq!(report.scanned_actor_records, 3);
+        assert_eq!(report.referenced_keys, 2);
+        assert_eq!(report.deleted, vec![orphan_key]);
+
+        assert_eq!(store.load_actor_record(orphan_key).unwrap(), None);
+        assert_eq!(
+            store.load_actor_record(zombie_key).unwrap(),
+            Some(zombie.clone())
+        );
+        assert_eq!(
+            store.load_actor_record(painting_key).unwrap(),
+            Some(painting)
+        );
+        assert_eq!(store.get(b"actorprefix").unwrap(), Some(b"keep".to_vec()));
+        assert_eq!(
+            store.get(b"actorprefixshort").unwrap(),
+            Some(b"keep".to_vec())
+        );
+        assert_eq!(
+            store.get(b"digp-not-canonical").unwrap(),
+            Some(b"not-json".to_vec())
+        );
+        assert_eq!(
+            store.get(b"~local_player").unwrap(),
+            Some(b"player".to_vec())
+        );
+
+        let second = store
+            .gc_orphan_actor_records(ScanLimits::default())
+            .expect("second gc");
+        assert!(second.deleted.is_empty());
+        assert_eq!(second.scanned_digests, 2);
+        assert_eq!(second.scanned_actor_records, 2);
+        assert_eq!(second.referenced_keys, 2);
+        store.close(true).unwrap();
     }
 }

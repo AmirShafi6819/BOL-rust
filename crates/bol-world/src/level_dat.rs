@@ -16,11 +16,14 @@
 
 use bol_codec::{ByteReader, ByteWriter, CodecError};
 use bol_core::{PROTOCOL_VERSION_766, TargetVersion};
-use bol_nbt::{DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_named_root};
+use bol_nbt::{
+    DEFAULT_MAX_DEPTH, NbtEncoding, NbtError, Tag, read_named_root, write_disk_compound,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -279,6 +282,16 @@ impl std::error::Error for LevelDatError {}
 pub enum LevelDatFileError {
     /// Filesystem I/O error.
     Io(io::Error),
+    /// The rename succeeded but syncing the containing directory failed.
+    /// The new file is visible. Its persistence across a crash is uncertain.
+    DirectorySync(io::Error),
+    /// A failed write also left a temporary file that could not be removed.
+    Cleanup {
+        /// Failure of the original write or rename.
+        operation: io::Error,
+        /// Failure removing the unpublished file.
+        cleanup: io::Error,
+    },
     /// Bounded `level.dat` codec error.
     Codec(LevelDatError),
     /// File on disk exceeds [`MAX_LEVEL_DAT_FILE_BYTES`].
@@ -294,6 +307,13 @@ impl fmt::Display for LevelDatFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "level.dat I/O error: {e}"),
+            Self::DirectorySync(e) => {
+                write!(f, "level.dat was replaced but directory sync failed: {e}")
+            }
+            Self::Cleanup { operation, cleanup } => write!(
+                f,
+                "level.dat write failed: {operation}; temporary file cleanup failed: {cleanup}"
+            ),
             Self::Codec(e) => write!(f, "level.dat codec error: {e}"),
             Self::TooLarge { len, limit } => {
                 write!(f, "level.dat file too large: {len} bytes (limit {limit})")
@@ -305,7 +325,8 @@ impl fmt::Display for LevelDatFileError {
 impl std::error::Error for LevelDatFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(e) => Some(e),
+            Self::Io(e) | Self::DirectorySync(e) => Some(e),
+            Self::Cleanup { operation, .. } => Some(operation),
             Self::Codec(e) => Some(e),
             Self::TooLarge { .. } => None,
         }
@@ -376,18 +397,14 @@ impl LevelDat {
     /// Encodes this `level.dat` file with its bounded 8-byte LE header.
     pub fn encode(&self) -> Result<Vec<u8>, LevelDatError> {
         let mut nbt = ByteWriter::new();
-        write_named_root(
-            &mut nbt,
-            "",
-            &Tag::Compound(self.data.clone()),
-            NbtEncoding::LittleEndian,
-        );
-        if nbt.len() > MAX_LEVEL_DAT_BYTES {
-            return Err(LevelDatError::PayloadTooLarge {
-                len: nbt.len(),
-                limit: MAX_LEVEL_DAT_BYTES,
-            });
-        }
+        write_disk_compound(&mut nbt, &self.data, MAX_LEVEL_DAT_BYTES).map_err(
+            |err| match err {
+                NbtError::OutputTooLarge { len, limit } => {
+                    LevelDatError::PayloadTooLarge { len, limit }
+                }
+                other => LevelDatError::Nbt(other),
+            },
+        )?;
         let nbt_len = i32::try_from(nbt.len()).map_err(|_| LevelDatError::PayloadTooLarge {
             len: nbt.len(),
             limit: MAX_LEVEL_DAT_BYTES,
@@ -423,11 +440,13 @@ impl LevelDat {
         Self::decode(&bytes).map_err(LevelDatFileError::Codec)
     }
 
-    /// Encodes and atomically writes this `level.dat` (same-directory temp file + rename).
+    /// Syncs a private temporary file, atomically replaces the destination and
+    /// syncs its parent. Only [`LevelDatFileError::DirectorySync`] means that
+    /// the new metadata is already visible despite an error. Use a trusted
+    /// directory with a single writer. Existing symlinks are rejected.
     pub fn write_to_file(&self, path: impl AsRef<Path>) -> Result<(), LevelDatFileError> {
         let bytes = self.encode()?;
-        write_file_atomic(path.as_ref(), &bytes)?;
-        Ok(())
+        write_file_atomic(path.as_ref(), &bytes, File::sync_all)
     }
 
     /// Builds a new modern-world metadata root matching pinned PMMP
@@ -677,7 +696,11 @@ impl LevelDat {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_file_atomic(
+    path: &Path,
+    bytes: &[u8],
+    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), LevelDatFileError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -689,8 +712,22 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         )
     })?;
 
-    let mut temp_path = None;
-    let mut temp_file = None;
+    // Open before publication so an inaccessible directory fails early.
+    let directory = File::open(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "level.dat destination must be a regular file",
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut temporary = None;
     for _ in 0..16 {
         let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut name = std::ffi::OsString::from(".");
@@ -700,33 +737,32 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&candidate)
         {
             Ok(file) => {
-                temp_path = Some(candidate);
-                temp_file = Some(file);
+                temporary = Some((candidate, file));
                 break;
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
     }
-    let (Some(temp), Some(mut file)) = (temp_path, temp_file) else {
+    let Some((temp, mut file)) = temporary else {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "could not allocate a temporary level.dat file",
-        ));
+        )
+        .into());
     };
 
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
+    if let Err(operation) = write_result.and_then(|()| fs::rename(&temp, path)) {
+        return match fs::remove_file(&temp) {
+            Ok(()) => Err(operation.into()),
+            Err(cleanup) => Err(LevelDatFileError::Cleanup { operation, cleanup }),
+        };
     }
-    if let Err(err) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
-    }
-    Ok(())
+    sync_directory(&directory).map_err(LevelDatFileError::DirectorySync)
 }

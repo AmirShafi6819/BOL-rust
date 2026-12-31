@@ -1293,8 +1293,9 @@ mod tests {
         assert_eq!(client.pending_chunks(), 0);
         assert_eq!(client.pending_chunk_bytes(), MAX_PENDING_CHUNK_BYTES - 1);
         client.chunk_bytes = 0;
+        let s9 = server_batch.encode_batch(&[&overflow.encode()]).unwrap();
         let accepted = client
-            .handle_game_payload_events(&s8, 1_700_000_008)
+            .handle_game_payload_events(&s9, 1_700_000_008)
             .unwrap();
         assert!(accepted.events.is_empty());
         assert_eq!(client.pending_chunks(), 1);
