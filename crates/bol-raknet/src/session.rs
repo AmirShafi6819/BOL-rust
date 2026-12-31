@@ -30,6 +30,11 @@ const MAX_PENDING_ACKS: usize = 4096;
 const MAX_RECV_ORDER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HANDSHAKE_MS: u64 = 10_000;
 const MAX_RTT_MS: u64 = 10_000;
+/// Floor for the retransmission timeout, so a sub-millisecond LAN round trip
+/// cannot cause every unacknowledged datagram to be resent on the next tick.
+const MIN_RTO_MS: u64 = 100;
+/// Caps exponential retransmission backoff at `2^4` times the base timeout.
+const MAX_BACKOFF_SHIFT: u32 = 4;
 
 /// Computes the exact `OpenConnectionRequest1` (`0x05`) zero-padding byte count.
 ///
@@ -76,6 +81,8 @@ pub enum SessionEvent {
 struct SentDatagram {
     frames: Vec<Frame>,
     sent_ms: u64,
+    /// Number of times these frames have already been retransmitted.
+    attempts: u32,
 }
 
 /// Sans-I/O RakNet v11 client session.
@@ -252,7 +259,11 @@ impl ClientSession {
             self.last_recv_ms = now_ms;
             for range in ack.ranges {
                 for seq in range.min..=range.max {
-                    if let Some(sent) = self.sent_reliable.remove(&seq) {
+                    // Karn's algorithm: an ACK for retransmitted data is
+                    // ambiguous and must not feed the RTT estimate.
+                    if let Some(sent) = self.sent_reliable.remove(&seq)
+                        && sent.attempts == 0
+                    {
                         let sample = now_ms.saturating_sub(sent.sent_ms).clamp(1, MAX_RTT_MS);
                         self.rtt_ms = (self.rtt_ms.saturating_mul(3).saturating_add(sample) / 4)
                             .clamp(1, MAX_RTT_MS);
@@ -274,12 +285,12 @@ impl ClientSession {
                         .get(&seq)
                         .is_some_and(|s| now_ms.saturating_sub(s.sent_ms) >= min_cooldown);
                     if eligible && let Some(sent) = self.sent_reliable.remove(&seq) {
-                        to_resend.push(sent.frames);
+                        to_resend.push((sent.frames, sent.attempts));
                     }
                 }
             }
-            for frames in to_resend {
-                let _ = self.send_frames(frames, now_ms, out);
+            for (frames, attempts) in to_resend {
+                let _ = self.resend_frames(frames, attempts.saturating_add(1), now_ms, out);
             }
             return Ok(());
         }
@@ -601,6 +612,16 @@ impl ClientSession {
         now_ms: u64,
         out: &mut Vec<SessionEvent>,
     ) -> Result<()> {
+        self.resend_frames(frames, 0, now_ms, out)
+    }
+
+    fn resend_frames(
+        &mut self,
+        frames: Vec<Frame>,
+        attempts: u32,
+        now_ms: u64,
+        out: &mut Vec<SessionEvent>,
+    ) -> Result<()> {
         let seq = self.next_send_seq;
         let fs = FrameSet {
             header: DATAGRAM_HEADER_SEND,
@@ -617,6 +638,7 @@ impl ClientSession {
                 SentDatagram {
                     frames,
                     sent_ms: now_ms,
+                    attempts,
                 },
             );
         }
@@ -668,23 +690,22 @@ impl ClientSession {
     }
 
     fn retransmit_overdue(&mut self, now_ms: u64, out: &mut Vec<SessionEvent>) {
-        let threshold = self.rtt_ms.saturating_add(self.rtt_ms / 2);
+        let base = self.rtt_ms.saturating_add(self.rtt_ms / 2).max(MIN_RTO_MS);
         let overdue_seqs: Vec<u32> = self
             .sent_reliable
             .iter()
-            .filter(|(_, s)| now_ms.saturating_sub(s.sent_ms) >= threshold)
+            .filter(|(_, s)| {
+                let timeout = base
+                    .saturating_mul(1 << s.attempts.min(MAX_BACKOFF_SHIFT))
+                    .min(MAX_RTT_MS);
+                now_ms.saturating_sub(s.sent_ms) >= timeout
+            })
             .map(|(&seq, _)| seq)
             .collect();
         for seq in overdue_seqs {
             if let Some(sent) = self.sent_reliable.remove(&seq) {
-                let elapsed = now_ms.saturating_sub(sent.sent_ms).clamp(1, MAX_RTT_MS);
-                self.rtt_ms = (self
-                    .rtt_ms
-                    .saturating_mul(3)
-                    .saturating_add(elapsed.saturating_mul(2))
-                    / 4)
-                .clamp(1, MAX_RTT_MS);
-                let _ = self.send_frames(sent.frames, now_ms, out);
+                let attempts = sent.attempts.saturating_add(1);
+                let _ = self.resend_frames(sent.frames, attempts, now_ms, out);
             }
         }
     }
@@ -827,5 +848,26 @@ mod tests {
             !out.iter()
                 .any(|e| matches!(e, SessionEvent::Disconnected(_)))
         );
+    }
+
+    #[test]
+    fn retransmission_has_a_floor_and_backs_off() {
+        let addr: SocketAddr = "127.0.0.1:19132".parse().unwrap();
+        let mut session = ClientSession::new(addr, 1, 0);
+        session.rtt_ms = 1;
+        let mut out = Vec::new();
+        session
+            .queue_reliable_ordered(0, vec![0xFE], 0, &mut out)
+            .unwrap();
+        let resent = |session: &mut ClientSession, now| {
+            let mut out = Vec::new();
+            session.retransmit_overdue(now, &mut out);
+            out.len()
+        };
+        assert_eq!(resent(&mut session, MIN_RTO_MS - 1), 0);
+        assert_eq!(resent(&mut session, MIN_RTO_MS), 1);
+        assert_eq!(resent(&mut session, MIN_RTO_MS * 2), 0);
+        assert_eq!(resent(&mut session, MIN_RTO_MS * 3), 1);
+        assert_eq!(session.rtt_ms, 1, "timeouts must not inflate the RTT");
     }
 }
