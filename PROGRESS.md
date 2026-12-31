@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-31 — M2-002: runtime vanilla game-data loading + dynamic terrain atlas
+
+- **Discovery:** `bol-assets::game_data` finds the user's own Bedrock `data` dir (`BOL_GAME_DATA_DIR`, else XDG/HOME `bedrock-on-linux/games/uwp/<version>/data`, highest semantic version) and builds a lazy priority-ordered `PackStack`: versioned `vanilla_<version>` overlays descending, then base `vanilla` (non-versioned `vanilla_base`/`music`/`trial`/`vr` skipped). `MAX_PACK_LAYER_FILES` raised 4096 -> 32768 to index the 9,233-file vanilla pack.
+- **Metadata:** comment-tolerant JSON stripping (`//`, `/* */` outside strings) for `blocks.json` and `terrain_texture.json`; layered merge of both maps (higher layers override matching keys); `BlocksTextureMap` per-face aliases (uniform string or `up`/`down`/`side`/cardinal object), normalizing `minecraft:`-prefixed block keys so namespaced entries resolve and override unprefixed base entries.
+- **Atlas:** dynamic 64-column `16x16`-tile terrain atlas from all merged aliases (missing tile 0, PNG decode + nearest resample, alias variant lists, 4,096-tile/128-issue caps, recorded fallbacks); `GameTerrainAssets::block_face_tiles` resolves block faces with direct-alias fallback.
+- **Local execution against user's `1.21.51.1` game data:** 42 layers, 1,214 aliases, 1,099 block entries, 1,069 tiles, 1,024x272 RGBA atlas, 96 missing-texture fallbacks in 3.8s. `bol-assets` 42 lib tests pass (+1 ignored local-data test run manually); clippy clean; full 11-stage `tools/verify.sh` pass.
+- **Next:** wire `GameTerrainAssets` into `bol-client` (`--game-dir`/auto-detect), StartGame block registry, and mesh/render streamed server chunks.
+
+
 ## 2026-12-31 — M2-001 merged (PR #53) and integration docs sync
 
 - **Merged:** PR #53 (`arena/ada16544-bol-rust`) merged as `8e55baf` after three review rounds (Round 3 clean, all findings resolved/irrelevant). PR #67 (`M1-008`, `8fc9f02`) and PR #66 (`IMPL-034`..`036`, `6f1fff6`) were already merged; docs sync marks `M1-008`, `IMPL-034`, `IMPL-035`, `IMPL-036`, and `M2-001` `INTEGRATED`.
