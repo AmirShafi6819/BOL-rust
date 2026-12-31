@@ -517,15 +517,22 @@ impl InventoryState {
         }
     }
 
+    fn packet_window(&mut self, id: u32) -> Result<&mut WindowState, &'static str> {
+        // Open and close use byte IDs, while slot/content carry a VarUInt.
+        if self.windows.len() >= 256 && !self.windows.contains_key(&id) {
+            return Err("too many inventory windows");
+        }
+        Ok(self
+            .windows
+            .entry(id)
+            .or_insert_with(|| WindowState::new(id)))
+    }
     /// Applies `InventoryContent`, replacing the full slot array.
     pub fn apply_content(&mut self, packet: &InventoryContent) -> Result<(), &'static str> {
         if packet.items.len() > MAX_WINDOW_SLOTS {
             return Err("inventory content exceeds slot limit");
         }
-        let window = self
-            .windows
-            .entry(packet.window_id)
-            .or_insert_with(|| WindowState::new(packet.window_id));
+        let window = self.packet_window(packet.window_id)?;
         window.container = packet.container_name;
         window.slots = packet
             .items
@@ -541,10 +548,7 @@ impl InventoryState {
         if slot >= MAX_WINDOW_SLOTS {
             return Err("slot index exceeds limit");
         }
-        let window = self
-            .windows
-            .entry(packet.window_id)
-            .or_insert_with(|| WindowState::new(packet.window_id));
+        let window = self.packet_window(packet.window_id)?;
         window.container = packet.container_name;
         if window.slots.len() <= slot {
             window.slots.resize(slot + 1, None);
@@ -1124,6 +1128,17 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn window_budget_preserves_updates_to_existing_windows() {
+        let mut state = InventoryState::default();
+        for id in 1..256 {
+            state.packet_window(id).unwrap();
+        }
+        assert!(state.packet_window(u32::MAX).is_err());
+        assert!(state.packet_window(0).is_ok());
+        assert_eq!(state.windows().len(), 256);
     }
 
     #[test]
