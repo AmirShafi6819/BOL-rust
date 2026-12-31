@@ -54,7 +54,8 @@ pub struct ChunkPipeline {
     pub cutout: wgpu::RenderPipeline,
     /// Translucent terrain pipeline (`fs_main`, `ALPHA_BLENDING`, no depth write).
     pub translucent: wgpu::RenderPipeline,
-    /// Group 0: a single `view_proj` uniform buffer binding.
+    /// Group 0: the camera/sky uniform buffer binding (`view_proj`, eye
+    /// position, and fog parameters).
     pub camera_bind_group_layout: wgpu::BindGroupLayout,
     /// Group 1: a texture + sampler binding pair (the block/terrain atlas).
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -166,7 +167,7 @@ impl ChunkPipeline {
                 label: Some("bol-render camera bind group layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,

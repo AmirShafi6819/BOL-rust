@@ -53,6 +53,10 @@ fn client_binary_renders_frames_on_real_window_and_exits() {
         "expected renderer adapter log in stdout, got:\n{stdout}"
     );
     assert!(
+        stdout.contains("bol-client: sky: clear=(0.47, 0.65, 0.91) fog=48..160 blocks"),
+        "expected sky/fog configuration log in stdout, got:\n{stdout}"
+    );
+    assert!(
         stdout.contains("meshes=27"),
         "expected 9 placed subchunks x 3 pass buckets = 27 meshes, got:\n{stdout}"
     );

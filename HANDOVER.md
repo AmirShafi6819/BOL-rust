@@ -1,9 +1,9 @@
 # HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-004` (`M2-001`..`M2-004` merged)
 
 **Date:** 2026-12-31
-**Main verified at:** `51bd055` (M2-004 merge; 11-stage `tools/verify.sh` passed on merged `main` in 94s, 455 tests; log `/tmp/verify-main-m2-004.log`)
+**Main verified at:** `51bd055` (M2-004 merge; 11-stage `tools/verify.sh` passed on merged `main` in 94s, 455 tests; log `/tmp/verify-main-m2-004.log`; docs sync merged as `faa8659`)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `docs/m2-004-integrated` (docs sync: M2-004 -> `INTEGRATED`; next M2 increment non-cube block models/states on a feature branch).
+**Active branch:** `feat/m2-005-sky-shading-fog` (M2-005: sky clear color, directional face shading, and linear distance fog; in review).
 
 ## 1. What is done and verified
 
@@ -108,12 +108,20 @@
 - **Docs/evidence:** `EV-063`, `M2-004`, parity `SYS-08`/`SYS-09`, `PROGRESS`.
 - **Limitations:** live BDS/server pack transfer still pending `M1-006`; encrypted packs remain skipped; non-cube block models, biome tint/lighting/fluids/sky, and dense-scene upload pacing remain follow-ups.
 
+### M2-005: Sky clear color, directional face shading, and linear distance fog (branch `feat/m2-005-sky-shading-fog`, in review)
+- **Renderer:** `SkySettings` (`clear_color`, `fog_color`, `fog_start`, `fog_end`, `fog_enabled`) with `Renderer::sky_settings`/`set_sky_settings`; scene/blit passes clear with the configured color (default remains black `CLEAR_COLOR` for deterministic tests) and `SKY_CLEAR_COLOR` provides client daylight `(0.47, 0.65, 0.91)`. `CameraUniform` now carries world-space eye position + fog color/range (`set_fog` validates finite positive spans; invalid spans disable fog).
+- **Shader:** decodes the existing face-normal bits for classic directional shading (Up 1.0, horizontal 0.85, Down 0.55) and blends lit color toward fog color by linear distance between `fog_start`/`fog_end`.
+- **Client:** enables daylight sky + fog `48..160` blocks at startup and logs `bol-client: sky: clear=(0.47, 0.65, 0.91) fog=48..160 blocks`.
+- **Tests:** camera-uniform eye/fog unit test + real-window `renderer_api` captures for sky clear color, Up-vs-South face shading, and full-strength red fog; client smoke asserts the sky log. Full 11-stage `tools/verify.sh` passed on branch (191s, 456 tests; log `/tmp/verify-m2-005.log`).
+- **Docs/evidence:** `EV-064`, `M2-005`, parity `SYS-08`, `PROGRESS`.
+- **Limitations:** clean-room daylight sky/fog only (no weather/time-of-day/biome sky blending yet); non-cube block models/states, biome tint/lighting/fluids, and dense-scene upload pacing remain follow-ups.
+
 ## 2. Milestone status
 
 | Milestone | Status |
 | :--- | :--- |
 | M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress (only M1-006 blocked)**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` merged (PR #67, security cookie + negative GUID); `M1-006` blocked on official BDS |
-| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas merged (PR #73); next: non-cube block models/states, biome tint/lighting/fluids/sky |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas merged (PR #73); `M2-005` sky clear color, directional face shading, and linear distance fog in review; next: non-cube block models/states, biome tint/lighting/fluids |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
 | M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
@@ -132,11 +140,11 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 - **M1-003 unknowns**: encrypted pack (`content_key`) decryption/format unverified; only synthetic pack bytes tested; no live BDS pack transfer capture yet (`M1-006`).
 - **M1-007 limitations**: encrypted packs (`content_key` non-empty) are not decrypted and are skipped for cache/atlas; cache applies to server packs only when `--pack-cache-dir` is passed; live official BDS acceptance still `M1-006`.
 - **M2-003 remaining runtime medium risk (`RSK-010`)**: a dense streamed scene can reach 508 subchunks / 64 MiB under the mesh-byte budget, and scene completion uploads all meshes synchronously in one frame; user-visible hitch risk is unmeasured. Follow up with a completion-frame benchmark and per-frame upload bounds/incremental upload pacing if needed.
-- **M2 follow-ups**: non-cube block models/states, biome tint/lighting/fluids/sky, dense-scene upload pacing, and the low-severity custom-definition truncation cap; live-BDS block-palette/chunk confirmation remains `M1-006`.
+- **M2 follow-ups**: non-cube block models/states, biome tint/lighting/fluids, dense-scene upload pacing, and the low-severity custom-definition truncation cap; `M2-005` (sky/shading/fog) is in review; live-BDS block-palette/chunk confirmation remains `M1-006`.
 
 ## 4. Exact next task
 
-1. **M2 next increment — non-cube block models/states**: add non-cube block models/states (stairs/slabs/doors/etc.) with per-state render descriptors; follow with biome tint/lighting/fluids/sky and optional dense-scene upload pacing (`RSK-010`).
+1. **Merge `M2-005` then next M2 increment — non-cube block models/states**: merge `feat/m2-005-sky-shading-fog` after CI/review, then add non-cube block models/states (stairs/slabs/doors/etc.) with per-state render descriptors (requires sub-block vertex precision); follow with biome tint/lighting/fluids and optional dense-scene upload pacing (`RSK-010`).
 2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; capture real `LevelChunk` payloads to confirm network framing/heightmap/sentinel semantics plus pack transfer/`StartGame`/persistence evidence (offline and online mode).
 3. **M1-005 live sign-in / `UNK-013`**: ask the user to complete Microsoft device-code sign-in with their legitimate account when needed; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate the third-party pack-chunk stall/auth1 disconnect without bypassing auth.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.

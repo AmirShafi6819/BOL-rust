@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bol_mesh::mesher::MeshBuffer;
 use bol_mesh::vertex::{Face, PackedChunkVertex};
-use bol_render::renderer::{CapturedFrame, Renderer};
+use bol_render::renderer::{CapturedFrame, Renderer, SkySettings};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -43,6 +43,34 @@ fn smoke_quad() -> MeshBuffer {
         vertices: vec![v(4, 4, 0), v(12, 4, 1), v(12, 12, 2), v(4, 12, 3)],
         indices: vec![0, 1, 2, 2, 3, 0],
     }
+}
+
+fn top_quad() -> MeshBuffer {
+    let v = |x: u8, z: u8, uv_corner: u8| {
+        PackedChunkVertex::pack(
+            x,
+            8,
+            z,
+            Face::Up,
+            3,
+            uv_corner,
+            15,
+            15,
+            bol_render::atlas::TILE_STONE,
+            0,
+            [255, 255, 255],
+        )
+    };
+    MeshBuffer {
+        vertices: vec![v(4, 4, 0), v(4, 12, 1), v(12, 12, 2), v(12, 4, 3)],
+        indices: vec![0, 1, 2, 2, 3, 0],
+    }
+}
+
+fn pixel_at(frame: &CapturedFrame, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * frame.width + x) * 4) as usize;
+    let px = &frame.pixels[idx..idx + 4];
+    [px[0], px[1], px[2], px[3]]
 }
 
 fn center_brightness(frame: &CapturedFrame) -> u32 {
@@ -124,6 +152,28 @@ fn drive_renderer(renderer: &mut Renderer) -> Result<Vec<CapturedFrame>, String>
         center_brightness(&lit),
         corner_brightness(&lit)
     );
+    let south_brightness = center_brightness(&lit);
+
+    // 1b. Directional face shading: the same stone tile on an Up face must
+    //     render brighter than on the South face.
+    assert_eq!(renderer.upload_chunk_meshes(&[top_quad()]), 1);
+    camera.position = Vec3::new(8.0, 24.0, 8.0);
+    camera.yaw = 0.0;
+    camera.pitch = -std::f32::consts::FRAC_PI_2;
+    renderer.update_camera(&camera);
+    let top = renderer
+        .render_and_capture()
+        .map_err(|e| format!("top-face capture: {e}"))?;
+    assert!(
+        center_brightness(&top) > south_brightness,
+        "expected Up face brighter than South face: up={} south={south_brightness}",
+        center_brightness(&top)
+    );
+    camera.position = Vec3::new(8.0, 8.0, 24.0);
+    camera.yaw = 0.0;
+    camera.pitch = 0.0;
+    renderer.update_camera(&camera);
+    assert_eq!(renderer.upload_chunk_meshes(&[smoke_quad()]), 1);
 
     // 2. Turning around uses the updated camera uniform and shows background.
     camera.yaw = std::f32::consts::PI;
@@ -179,6 +229,45 @@ fn drive_renderer(renderer: &mut Renderer) -> Result<Vec<CapturedFrame>, String>
         .map_err(|e| format!("cleared capture: {e}"))?;
     assert_eq!(center_brightness(&cleared), corner_brightness(&cleared));
 
+    // 5b. Configurable sky clear color renders behind empty scenes.
+    let sky_color = wgpu::Color {
+        r: 0.25,
+        g: 0.5,
+        b: 0.75,
+        a: 1.0,
+    };
+    renderer.set_sky_settings(SkySettings::new(sky_color, sky_color, 10.0, 100.0));
+    assert!(renderer.sky_settings().fog_enabled());
+    let sky = renderer
+        .render_and_capture()
+        .map_err(|e| format!("sky clear capture: {e}"))?;
+    let sky_px = pixel_at(&sky, 0, 0);
+    assert!(
+        sky_px[2] > sky_px[0] + 20 && sky_px[2] > 40,
+        "expected blue sky clear color, got {sky_px:?}"
+    );
+
+    // 5c. Linear distance fog blends the lit quad toward the fog color at full
+    //     strength when the camera is beyond the fog end.
+    assert_eq!(renderer.upload_chunk_meshes(&[smoke_quad()]), 1);
+    let fog_color = wgpu::Color {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    renderer.set_sky_settings(SkySettings::new(sky_color, fog_color, 0.0, 1.0));
+    let fogged = renderer
+        .render_and_capture()
+        .map_err(|e| format!("fog capture: {e}"))?;
+    let fog_px = pixel_at(&fogged, fogged.width / 2, fogged.height / 2);
+    assert!(
+        fog_px[0] > 150 && fog_px[1] < 80 && fog_px[2] < 80,
+        "expected full red fog over the quad, got {fog_px:?}"
+    );
+    renderer.set_sky_settings(SkySettings::default());
+    assert!(!renderer.sky_settings().fog_enabled());
+
     // 6. Empty MeshBuffers inside the input slice are skipped, and multiple
     //    non-empty meshes are all uploaded.
     let empty = MeshBuffer {
@@ -198,7 +287,7 @@ fn drive_renderer(renderer: &mut Renderer) -> Result<Vec<CapturedFrame>, String>
         "expected at least one lit quad when two overlapping meshes are drawn"
     );
 
-    Ok(vec![lit, away, resized, cleared, multi])
+    Ok(vec![lit, top, away, resized, cleared, sky, fogged, multi])
 }
 
 #[test]
@@ -229,5 +318,5 @@ fn renderer_public_api_drives_camera_meshes_resize_and_capture() {
         Some(Err(e)) => panic!("renderer scenario failed: {e}"),
         None => panic!("harness never ran its scenario"),
     };
-    assert_eq!(frames.len(), 5);
+    assert_eq!(frames.len(), 8);
 }
