@@ -54,6 +54,35 @@ fn constant_corner_quad(tile: u16, uv_corner: u8) -> MeshBuffer {
     quad_with_corners(tile, [uv_corner; 4])
 }
 
+fn quad_with_crops(tile: u16, u_crop: u8, v_crop: u8) -> MeshBuffer {
+    let coords = [(64u16, 64u16), (192, 64), (192, 192), (64, 192)];
+    let vertices = coords
+        .into_iter()
+        .enumerate()
+        .map(|(corner, (x, y))| {
+            PackedChunkVertex::pack_units_with_uv(
+                x,
+                y,
+                128,
+                Face::South,
+                3,
+                corner as u8,
+                15,
+                15,
+                tile,
+                0,
+                [255, 255, 255],
+                u_crop,
+                v_crop,
+            )
+        })
+        .collect();
+    MeshBuffer {
+        vertices,
+        indices: vec![0, 1, 2, 2, 3, 0],
+    }
+}
+
 fn center_pixel(frame: &CapturedFrame) -> [u8; 4] {
     let idx = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
     [
@@ -261,10 +290,55 @@ fn drive_atlas_scenarios(renderer: &mut Renderer) -> Result<usize, String> {
         }
     }
 
-    // 6. The fallback atlas builder's block lookup used by callers.
+    // 6. UV crop modes sample the selected sub-rectangle of a tile: a
+    //    4-quadrant tile (TL red, TR green, BL blue, BR white) proves u/v
+    //    crop modes 1 (first half) and 0 (full) select the right quadrants.
+    let mut quadrant_tile = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let color = match (x < 8, y < 8) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 255, 255],
+            };
+            let off = (y * 16 + x) * 4;
+            quadrant_tile[off..off + 4].copy_from_slice(&color);
+        }
+    }
+    renderer
+        .upload_terrain_atlas(16, 16, &quadrant_tile)
+        .map_err(|e| format!("quadrant atlas upload: {e}"))?;
+    for (u_crop, v_crop, name, channels) in [
+        (0u8, 0u8, "full BR white", [true, true, true]),
+        (1, 0, "u-first BL blue", [false, false, true]),
+        (0, 1, "v-first TR green", [false, true, false]),
+        (1, 1, "u+v-first TL red", [true, false, false]),
+    ] {
+        renderer.upload_chunk_meshes(&[quad_with_crops(0, u_crop, v_crop)]);
+        let frame = renderer
+            .render_and_capture()
+            .map_err(|e| format!("uv crop {name} capture: {e}"))?;
+        let px = center_pixel(&frame);
+        for (channel, expected_high) in channels.into_iter().enumerate() {
+            if expected_high {
+                assert!(
+                    px[channel] > 150,
+                    "uv crop {name} channel {channel} should be high, got {px:?}"
+                );
+            } else {
+                assert!(
+                    px[channel] < 80,
+                    "uv crop {name} channel {channel} should be low, got {px:?}"
+                );
+            }
+        }
+    }
+
+    // 7. The fallback atlas builder's block lookup used by callers.
     assert_eq!(tile_index_for_block("minecraft:stone"), TILE_STONE);
 
-    Ok(11)
+    Ok(15)
 }
 
 #[test]
@@ -291,7 +365,7 @@ fn terrain_atlas_fallback_custom_upload_and_uv_corner_sampling() {
         .run_app(&mut harness)
         .expect("test event loop must run");
     match harness.result {
-        Some(Ok(rendered_frames)) => assert_eq!(rendered_frames, 11),
+        Some(Ok(rendered_frames)) => assert_eq!(rendered_frames, 15),
         Some(Err(e)) => panic!("atlas scenario failed: {e}"),
         None => panic!("harness never ran its scenario"),
     }

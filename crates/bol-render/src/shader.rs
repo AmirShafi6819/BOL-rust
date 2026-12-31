@@ -52,7 +52,9 @@ pub fn compile_wgsl(
 /// - `word0`: `x:9 | y:9 | z:9 | normal:3 | ao:2` (coordinates in 1/16-block units)
 /// - `word1`: `texture_layer_id:16 | flags:16` (`flags` bits `0..=2` pass/tint,
 ///   `3..=4` `uv_corner`, `5..=8` `block_light`, `9..=12` `sky_light`)
-/// - `word2`: `r:8 | g:8 | b:8 | spare:8`
+/// - `word2`: `r:8 | g:8 | b:8 | u_crop:4 | v_crop:4` (crop mode `0` = full tile,
+///   `1` first half, `2` second half, `3` first quarter, `4` last quarter,
+///   `5` last three quarters, `6` first three quarters)
 ///
 /// The face normal also selects a classic directional face shade (`Up` 1.0,
 /// horizontal 0.85, `Down` 0.55), and the camera uniform supplies the eye
@@ -131,6 +133,18 @@ fn ao_factor(ao_level: u32) -> f32 {
     return 0.5 + 0.5 * (f32(ao_level) / 3.0);
 }
 
+fn crop_range(mode: u32) -> vec2<f32> {
+    switch mode {
+        case 1u: { return vec2<f32>(0.0, 0.5); }
+        case 2u: { return vec2<f32>(0.5, 0.5); }
+        case 3u: { return vec2<f32>(0.0, 0.25); }
+        case 4u: { return vec2<f32>(0.75, 0.25); }
+        case 5u: { return vec2<f32>(0.25, 0.75); }
+        case 6u: { return vec2<f32>(0.0, 0.75); }
+        default: { return vec2<f32>(0.0, 1.0); }
+    }
+}
+
 @vertex
 fn vs_main(model: VertexInput) -> VertexOutput {
     let x = f32(model.word0 & 0x1FFu) / 16.0;
@@ -146,6 +160,8 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let r = f32(model.word2 & 0xFFu) / 255.0;
     let g = f32((model.word2 >> 8u) & 0xFFu) / 255.0;
     let b = f32((model.word2 >> 16u) & 0xFFu) / 255.0;
+    let u_range = crop_range((model.word2 >> 24u) & 0x0Fu);
+    let v_range = crop_range((model.word2 >> 28u) & 0x0Fu);
 
     let world_pos = vec3<f32>(x, y, z) + model.chunk_origin;
     // Classic directional face shade: Up 1.0, horizontal 0.85, Down 0.55.
@@ -169,7 +185,10 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     out.tint = vec3<f32>(r, g, b);
     out.light = ao_factor(ao) * max(block_light, sky_light) / 15.0 * face_shade;
     out.fog = select(0.0, fog_amount, fog_span > 0.0);
-    out.tile_uv = vec2<f32>(corner_u, corner_v);
+    out.tile_uv = vec2<f32>(
+        u_range.x + corner_u * u_range.y,
+        v_range.x + corner_v * v_range.y,
+    );
     out.tile_index = model.word1 & 0xFFFFu;
     return out;
 }

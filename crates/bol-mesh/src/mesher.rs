@@ -411,6 +411,53 @@ fn box_face_on_boundary(face: Face, model_box: ModelBox) -> bool {
     }
 }
 
+/// Picks the closest packed UV crop mode for an axis range `[lo, hi]` in
+/// 1/16-block units. `inverted` mirrors the texture axis (e.g. `v = 1 - y/16`
+/// on vertical faces). Modes: `0` full, `1` first half, `2` second half,
+/// `3` first quarter, `4` last quarter, `5` last three quarters, `6` first
+/// three quarters.
+fn uv_crop_for_axis(lo: u8, hi: u8, inverted: bool) -> u8 {
+    let span = hi.saturating_sub(lo);
+    if span == 0 {
+        return 0;
+    }
+    let start = if inverted { 16 - hi } else { lo };
+    const MODES: [(u8, u8, u8); 7] = [
+        (0, 0, 16),
+        (1, 0, 8),
+        (2, 8, 8),
+        (3, 0, 4),
+        (4, 12, 4),
+        (5, 4, 12),
+        (6, 0, 12),
+    ];
+    let mut best_mode = 0;
+    let mut best_error = u16::MAX;
+    for (mode, mode_start, mode_span) in MODES {
+        let error = u16::from(start.abs_diff(mode_start)) + u16::from(span.abs_diff(mode_span));
+        if error < best_error {
+            best_error = error;
+            best_mode = mode;
+        }
+    }
+    best_mode
+}
+
+fn box_face_uv_crops(face: Face, model_box: ModelBox) -> (u8, u8) {
+    let (u_axis, u_inverted, v_axis, v_inverted) = match face {
+        Face::Up => (2, false, 0, true),
+        Face::Down => (2, true, 0, true),
+        Face::North => (0, true, 1, true),
+        Face::South => (0, false, 1, true),
+        Face::West => (2, false, 1, true),
+        Face::East => (2, true, 1, true),
+    };
+    (
+        uv_crop_for_axis(model_box.min[u_axis], model_box.max[u_axis], u_inverted),
+        uv_crop_for_axis(model_box.min[v_axis], model_box.max[v_axis], v_inverted),
+    )
+}
+
 fn neighbor_is_opaque_cube(
     storage: &PalettedStorage,
     neighbors: SubChunkNeighbors<'_>,
@@ -433,6 +480,8 @@ fn emit_quad(
     texture_layer: u16,
     flags: u16,
     tint: FaceTintSpec,
+    u_crop: u8,
+    v_crop: u8,
     reverse_winding: bool,
     flip_diagonal: bool,
 ) {
@@ -442,7 +491,7 @@ fn emit_quad(
         face_flags |= FLAG_TINTED;
     }
     for i in 0..4 {
-        bucket.vertices.push(PackedChunkVertex::pack_units(
+        bucket.vertices.push(PackedChunkVertex::pack_units_with_uv(
             positions[i][0],
             positions[i][1],
             positions[i][2],
@@ -454,6 +503,8 @@ fn emit_quad(
             texture_layer,
             face_flags,
             tint.tint_rgb,
+            u_crop,
+            v_crop,
         ));
     }
     if reverse_winding {
@@ -522,6 +573,8 @@ fn emit_non_cube(
                     texture_layer,
                     flags,
                     tint,
+                    0,
+                    0,
                     false,
                     false,
                 );
@@ -535,6 +588,8 @@ fn emit_non_cube(
                     texture_layer,
                     flags,
                     tint,
+                    0,
+                    0,
                     true,
                     false,
                 );
@@ -560,6 +615,7 @@ fn emit_non_cube(
                     let positions =
                         corners.map(|p| [base[0] + p[0], base[1] + p[1], base[2] + p[2]]);
                     let tint = info.tint_for_face(face);
+                    let (u_crop, v_crop) = box_face_uv_crops(face, *model_box);
                     emit_quad(
                         bucket,
                         positions,
@@ -570,6 +626,8 @@ fn emit_non_cube(
                         info.texture_layer_for_face(face),
                         flags,
                         tint,
+                        u_crop,
+                        v_crop,
                         false,
                         false,
                     );
@@ -720,6 +778,8 @@ pub fn mesh_subchunk(
                         info.texture_layer_for_face(face),
                         flags,
                         tint,
+                        0,
+                        0,
                         false,
                         aos[0] + aos[2] > aos[1] + aos[3],
                     );
@@ -1071,6 +1131,49 @@ mod tests {
                 "face {face:?}"
             );
         }
+        // Side faces sample the lower half of the texture (v crop = second half).
+        for v in mesh.opaque.vertices.iter().filter(|v| {
+            matches!(
+                v.face(),
+                Face::North | Face::South | Face::West | Face::East
+            )
+        }) {
+            assert_eq!((v.u_crop(), v.v_crop()), (0, 2));
+        }
+        for v in mesh
+            .opaque
+            .vertices
+            .iter()
+            .filter(|v| matches!(v.face(), Face::Up | Face::Down))
+        {
+            assert_eq!((v.u_crop(), v.v_crop()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn box_face_uv_crops_match_partial_faces() {
+        let bottom_slab = ModelBox::from_bounds(0, 0, 0, 16, 8, 16);
+        for face in [Face::North, Face::South, Face::West, Face::East] {
+            assert_eq!(box_face_uv_crops(face, bottom_slab), (0, 2), "{face:?}");
+        }
+        assert_eq!(box_face_uv_crops(Face::Up, bottom_slab), (0, 0));
+        assert_eq!(box_face_uv_crops(Face::Down, bottom_slab), (0, 0));
+
+        let top_slab = ModelBox::from_bounds(0, 8, 0, 16, 16, 16);
+        for face in [Face::North, Face::South, Face::West, Face::East] {
+            assert_eq!(box_face_uv_crops(face, top_slab), (0, 1), "{face:?}");
+        }
+
+        let step = ModelBox::from_bounds(8, 8, 0, 16, 16, 16);
+        assert_eq!(box_face_uv_crops(Face::South, step), (2, 1));
+        assert_eq!(box_face_uv_crops(Face::North, step), (1, 1));
+        assert_eq!(box_face_uv_crops(Face::West, step), (0, 1));
+        assert_eq!(box_face_uv_crops(Face::Up, step), (0, 1));
+        assert_eq!(box_face_uv_crops(Face::Down, step), (0, 1));
+
+        let carpet = ModelBox::from_bounds(0, 0, 0, 16, 1, 16);
+        assert_eq!(box_face_uv_crops(Face::South, carpet), (0, 4));
+        assert_eq!(box_face_uv_crops(Face::Up, carpet), (0, 0));
     }
 
     #[test]
