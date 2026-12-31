@@ -199,15 +199,14 @@ impl PlayerController {
         self.state = step_player(self.state, effective, &colliders);
 
         if let Some(target) = controlled_vertical {
+            // Gravity already changed the velocity after collision resolution.
+            // Use the contact flag, independent of the direction of gravity.
+            self.state.vel.y = if self.state.vertical_collision {
+                0.0
+            } else {
+                target
+            };
             if self.climbing {
-                // Climbable contact overrides gravity and horizontal pose
-                // switching; retain the commanded climb speed unless blocked.
-                self.state.vel.y =
-                    if self.state.vertical_collision && target * self.state.vel.y <= 0.0 {
-                        0.0
-                    } else {
-                        target
-                    };
                 self.state.pose = if input.sneak {
                     PlayerPose::Sneaking
                 } else {
@@ -217,12 +216,6 @@ impl PlayerController {
                 // `step_player` already applied horizontal drag once; only
                 // restore the controlled vertical velocity (avoid double drag).
                 self.state.pose = PlayerPose::Swimming;
-                self.state.vel.y =
-                    if self.state.vertical_collision && target * self.state.vel.y <= 0.0 {
-                        0.0
-                    } else {
-                        target
-                    };
             }
         }
 
@@ -317,6 +310,27 @@ mod tests {
 
         fn is_climbable(&self, _position: Vec3f) -> bool {
             self.climbable
+        }
+    }
+
+    #[test]
+    fn controlled_descent_does_not_build_velocity_into_floor() {
+        for water in [true, false] {
+            let world = TestWorld {
+                water,
+                climbable: !water,
+                floor: true,
+            };
+            let mut c = PlayerController::new(PlayerState::default());
+            let step = c.step(
+                StepInput {
+                    sneak: true,
+                    ..Default::default()
+                },
+                &world,
+            );
+            assert!(step.state.vertical_collision);
+            assert_eq!(step.state.vel.y, 0.0);
         }
     }
 
