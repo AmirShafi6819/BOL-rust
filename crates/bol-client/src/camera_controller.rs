@@ -155,9 +155,12 @@ impl CameraController {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return;
         }
-        camera.yaw += (delta_x as f32) * self.mouse_sensitivity;
+        let yaw = camera.yaw + (delta_x as f32) * self.mouse_sensitivity;
         let pitch = camera.pitch - (delta_y as f32) * self.mouse_sensitivity;
-        camera.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        if yaw.is_finite() && pitch.is_finite() {
+            camera.yaw = yaw;
+            camera.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        }
     }
 
     /// Advances `camera.position` by the currently held movement keys for
@@ -230,6 +233,16 @@ mod tests {
             (actual - expected).length() < 1e-4,
             "expected {expected:?}, got {actual:?}"
         );
+    }
+
+    #[test]
+    fn large_finite_mouse_events_do_not_poison_view() {
+        let mut c = CameraController::new();
+        let mut camera = test_camera();
+        let before = (camera.yaw, camera.pitch);
+        c.apply_mouse_delta(&mut camera, f64::MAX, 1.0);
+        c.apply_mouse_delta(&mut camera, 1.0, f64::MAX);
+        assert_eq!((camera.yaw, camera.pitch), before);
     }
 
     #[test]
