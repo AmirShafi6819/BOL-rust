@@ -397,10 +397,16 @@ pub fn classify_form_json(json: &str) -> FormKind {
             }
         }
         Some("form") => match value.get("buttons").and_then(serde_json::Value::as_array) {
-            Some(buttons) => FormKind::Menu {
-                button_count: buttons.len(),
-            },
-            None => FormKind::Unknown,
+            Some(buttons)
+                if buttons
+                    .iter()
+                    .all(|b| b.get("text").is_some_and(serde_json::Value::is_string)) =>
+            {
+                FormKind::Menu {
+                    button_count: buttons.len(),
+                }
+            }
+            _ => FormKind::Unknown,
         },
         Some("custom_form") => match value.get("content").and_then(serde_json::Value::as_array) {
             Some(content) => FormKind::Custom {
@@ -1128,6 +1134,14 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn malformed_menu_entries_are_not_selectable() {
+        assert_eq!(
+            classify_form_json(r#"{"type":"form","buttons":[{"text":1}]}"#),
+            FormKind::Unknown
+        );
     }
 
     #[test]
