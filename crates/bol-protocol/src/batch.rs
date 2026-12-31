@@ -68,6 +68,22 @@ impl BatchCodec {
 
     /// Encodes one or more serialized packets into a RakNet game payload (`0xFE...`).
     pub fn encode_batch(&mut self, packets: &[&[u8]]) -> Result<Vec<u8>> {
+        if packets.len() > DEFAULT_MAX_BATCH_PACKETS {
+            return Err(bol_codec::CodecError::LengthLimitExceeded {
+                actual: packets.len(),
+                limit: DEFAULT_MAX_BATCH_PACKETS,
+            }
+            .into());
+        }
+        for packet in packets {
+            if packet.len() > DEFAULT_MAX_PACKET_BYTES {
+                return Err(bol_codec::CodecError::LengthLimitExceeded {
+                    actual: packet.len(),
+                    limit: DEFAULT_MAX_PACKET_BYTES,
+                }
+                .into());
+            }
+        }
         let raw_batch = encode_raw_batch(packets);
         let payload = if let Some((alg, threshold)) = self.compression {
             let (chosen, bytes) = compress_batch(alg, threshold, &raw_batch)?;
@@ -131,6 +147,22 @@ mod tests {
     use super::*;
     use crate::packets::{ClientToServerHandshake, Login, NetworkSettings, RequestNetworkSettings};
     use zeroize::Zeroizing;
+
+    #[test]
+    fn sender_and_receiver_share_packet_limits() {
+        let mut c = BatchCodec::new();
+        let packets = vec![&[1][..]; DEFAULT_MAX_BATCH_PACKETS + 1];
+        assert!(c.encode_batch(&packets).is_err());
+        let valid = c.encode_batch(&packets[1..]).unwrap();
+        assert_eq!(
+            c.decode_batch(&valid).unwrap().len(),
+            DEFAULT_MAX_BATCH_PACKETS
+        );
+        assert!(
+            c.encode_batch(&[&vec![0; DEFAULT_MAX_PACKET_BYTES + 1]])
+                .is_err()
+        );
+    }
 
     #[test]
     fn full_protocol_state_transition_pipeline() {
