@@ -183,7 +183,7 @@ impl PackArchive {
             let local_end = local
                 .checked_add(LOCAL_HEADER_LEN)
                 .ok_or_else(|| archive_err("local header offset overflow"))?;
-            if local_end > bytes.len() {
+            if local_end > cd_start {
                 return Err(archive_err(format!(
                     "truncated local header for entry {name}"
                 )));
@@ -225,7 +225,7 @@ impl PackArchive {
             let data_end = data_start
                 .checked_add(compressed_len)
                 .ok_or_else(|| archive_err("compressed data range overflow"))?;
-            if data_end > bytes.len() {
+            if data_end > cd_start {
                 return Err(archive_err(format!("truncated data for entry {name}")));
             }
             let compressed = &bytes[data_start..data_end];
@@ -471,6 +471,18 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out
+    }
+
+    #[test]
+    fn entry_cannot_read_the_central_header_as_data() {
+        let mut bytes = build_zip(&[("a", b"1", false)]);
+        let e = find_eocd(&bytes).unwrap();
+        let cd = u32_le(&bytes, e + 16).unwrap() as usize;
+        bytes[28..30].copy_from_slice(&1u16.to_le_bytes());
+        let hash = crc32(&bytes[cd..cd + 1]);
+        bytes[14..18].copy_from_slice(&hash.to_le_bytes());
+        bytes[cd + 16..cd + 20].copy_from_slice(&hash.to_le_bytes());
+        assert!(PackArchive::parse(&bytes).is_err());
     }
 
     #[test]
