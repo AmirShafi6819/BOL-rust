@@ -133,6 +133,11 @@ pub struct ResourcePacksInfo {
 impl ResourcePacksInfo {
     /// Encodes this packet.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.texture_packs.len() > MAX_PACK_COUNT {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "texture pack count limit exceeded",
+            ));
+        }
         let count = u16::try_from(self.texture_packs.len())
             .map_err(|_| ProtocolError::InvalidLoginPayload("too many texture packs"))?;
         let mut w = write_header(RESOURCE_PACKS_INFO_ID);
@@ -185,6 +190,11 @@ impl ResourcePacksInfo {
                 rtx_enabled: r.read_bool()?,
                 download_url: r.read_string_var(MAX_STRING_BYTES)?.to_owned(),
             });
+        }
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ResourcePacksInfo",
+            ));
         }
         Ok(Self {
             texture_pack_required,
@@ -311,14 +321,21 @@ impl ResourcePackStack {
                 enabled: r.read_bool()?,
             });
         }
+        let experiments_previously_toggled = r.read_bool()?;
+        let include_editor_packs = r.read_bool()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ResourcePackStack",
+            ));
+        }
         Ok(Self {
             texture_pack_required,
             behaviour_packs,
             texture_packs,
             base_game_version,
             experiments,
-            experiments_previously_toggled: r.read_bool()?,
-            include_editor_packs: r.read_bool()?,
+            experiments_previously_toggled,
+            include_editor_packs,
         })
     }
 }
@@ -371,6 +388,11 @@ pub struct ResourcePackClientResponse {
 impl ResourcePackClientResponse {
     /// Encodes this packet.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.packs_to_download.len() > MAX_PACK_COUNT {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "pack request count exceeded",
+            ));
+        }
         let count = u16::try_from(self.packs_to_download.len())
             .map_err(|_| ProtocolError::InvalidLoginPayload("too many pack requests"))?;
         let mut w = write_header(RESOURCE_PACK_CLIENT_RESPONSE_ID);
@@ -405,6 +427,11 @@ impl ResourcePackClientResponse {
         let mut packs_to_download = Vec::with_capacity(count.min(16));
         for _ in 0..count {
             packs_to_download.push(r.read_string_var(MAX_STRING_BYTES)?.to_owned());
+        }
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ResourcePackClientResponse",
+            ));
         }
         Ok(Self {
             response,
@@ -622,9 +649,16 @@ impl RequestChunkRadius {
     /// Decodes this packet.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, REQUEST_CHUNK_RADIUS_ID)?;
+        let chunk_radius = r.read_var_i32()?;
+        let max_chunk_radius = r.read_u8()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in RequestChunkRadius",
+            ));
+        }
         Ok(Self {
-            chunk_radius: r.read_var_i32()?,
-            max_chunk_radius: r.read_u8()?,
+            chunk_radius,
+            max_chunk_radius,
         })
     }
 }
@@ -648,9 +682,13 @@ impl ChunkRadiusUpdated {
     /// Decodes this packet.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, CHUNK_RADIUS_UPDATED_ID)?;
-        Ok(Self {
-            chunk_radius: r.read_var_i32()?,
-        })
+        let chunk_radius = r.read_var_i32()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in ChunkRadiusUpdated",
+            ));
+        }
+        Ok(Self { chunk_radius })
     }
 }
 
@@ -673,9 +711,13 @@ impl SetLocalPlayerAsInitialized {
     /// Decodes this packet.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = read_expected_header(bytes, SET_LOCAL_PLAYER_AS_INITIALIZED_ID)?;
-        Ok(Self {
-            entity_runtime_id: r.read_var_u64()?,
-        })
+        let entity_runtime_id = r.read_var_u64()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in SetLocalPlayerAsInitialized",
+            ));
+        }
+        Ok(Self { entity_runtime_id })
     }
 }
 
@@ -721,6 +763,11 @@ impl NetworkChunkPublisherUpdate {
         let mut saved_chunks = Vec::with_capacity(count.min(64));
         for _ in 0..count {
             saved_chunks.push([r.read_var_i32()?, r.read_var_i32()?]);
+        }
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in NetworkChunkPublisherUpdate",
+            ));
         }
         Ok(Self {
             position,
@@ -805,6 +852,11 @@ impl LevelChunk {
             ));
         }
         let raw_payload = r.read_slice(payload_len)?.to_vec();
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in LevelChunk",
+            ));
+        }
         Ok(Self {
             position,
             dimension,
@@ -902,14 +954,21 @@ impl CorrectPlayerMovePrediction {
         } else {
             (None, None)
         };
+        let on_ground = r.read_bool()?;
+        let tick = r.read_var_u64()?;
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidLoginPayload(
+                "trailing bytes in CorrectPlayerMovePrediction",
+            ));
+        }
         Ok(Self {
             prediction_type,
             position,
             delta,
             vehicle_rotation,
             vehicle_angular_velocity,
-            on_ground: r.read_bool()?,
-            tick: r.read_var_u64()?,
+            on_ground,
+            tick,
         })
     }
 }
@@ -1271,5 +1330,132 @@ mod tests {
             .encode(),
             Err(ProtocolError::InvalidLoginPayload(_))
         ));
+    }
+
+    #[test]
+    fn post_login_encoders_enforce_limits_and_decoders_reject_trailing_bytes() {
+        let pack = TexturePackInfo {
+            uuid: [0u8; 16],
+            version: String::new(),
+            size: 0,
+            content_key: String::new(),
+            sub_pack_name: String::new(),
+            content_identity: String::new(),
+            has_scripts: false,
+            addon_pack: false,
+            rtx_enabled: false,
+            download_url: String::new(),
+        };
+        let too_many_packs = ResourcePacksInfo {
+            texture_pack_required: false,
+            has_addons: false,
+            has_scripts: false,
+            world_template_uuid: [0u8; 16],
+            world_template_version: String::new(),
+            texture_packs: vec![pack; MAX_PACK_COUNT + 1],
+        };
+        assert_eq!(
+            too_many_packs.encode(),
+            Err(ProtocolError::InvalidLoginPayload(
+                "texture pack count limit exceeded"
+            ))
+        );
+        let too_many_requests = ResourcePackClientResponse {
+            response: ResourcePackResponseStatus::SendPacks,
+            packs_to_download: vec![String::new(); MAX_PACK_COUNT + 1],
+        };
+        assert_eq!(
+            too_many_requests.encode(),
+            Err(ProtocolError::InvalidLoginPayload(
+                "pack request count exceeded"
+            ))
+        );
+
+        let rpi = ResourcePacksInfo {
+            texture_pack_required: false,
+            has_addons: false,
+            has_scripts: false,
+            world_template_uuid: [0u8; 16],
+            world_template_version: String::new(),
+            texture_packs: Vec::new(),
+        };
+        let mut bytes = rpi.encode().unwrap();
+        bytes.push(0);
+        assert!(ResourcePacksInfo::decode(&bytes).is_err());
+
+        let rps = ResourcePackStack {
+            texture_pack_required: false,
+            behaviour_packs: Vec::new(),
+            texture_packs: Vec::new(),
+            base_game_version: "1.21.50".into(),
+            experiments: Vec::new(),
+            experiments_previously_toggled: false,
+            include_editor_packs: false,
+        };
+        let mut bytes = rps.encode();
+        bytes.push(0);
+        assert!(ResourcePackStack::decode(&bytes).is_err());
+
+        let resp = ResourcePackClientResponse {
+            response: ResourcePackResponseStatus::Completed,
+            packs_to_download: Vec::new(),
+        };
+        let mut bytes = resp.encode().unwrap();
+        bytes.push(0);
+        assert!(ResourcePackClientResponse::decode(&bytes).is_err());
+
+        let mut bytes = RequestChunkRadius {
+            chunk_radius: 8,
+            max_chunk_radius: 16,
+        }
+        .encode();
+        bytes.push(0);
+        assert!(RequestChunkRadius::decode(&bytes).is_err());
+
+        let mut bytes = ChunkRadiusUpdated { chunk_radius: 8 }.encode();
+        bytes.push(0);
+        assert!(ChunkRadiusUpdated::decode(&bytes).is_err());
+
+        let mut bytes = SetLocalPlayerAsInitialized {
+            entity_runtime_id: 1,
+        }
+        .encode();
+        bytes.push(0);
+        assert!(SetLocalPlayerAsInitialized::decode(&bytes).is_err());
+
+        let mut bytes = NetworkChunkPublisherUpdate {
+            position: [0, 64, 0],
+            radius: 1,
+            saved_chunks: Vec::new(),
+        }
+        .encode();
+        bytes.push(0);
+        assert!(NetworkChunkPublisherUpdate::decode(&bytes).is_err());
+
+        let mut bytes = LevelChunk {
+            position: [0, 0],
+            dimension: 0,
+            sub_chunk_count: 0,
+            highest_sub_chunk: None,
+            cache_enabled: false,
+            blob_hashes: Vec::new(),
+            raw_payload: vec![1],
+        }
+        .encode();
+        bytes.push(0);
+        assert!(LevelChunk::decode(&bytes).is_err());
+
+        let mut bytes = CorrectPlayerMovePrediction {
+            prediction_type: 0,
+            position: [0.0; 3],
+            delta: [0.0; 3],
+            vehicle_rotation: None,
+            vehicle_angular_velocity: None,
+            on_ground: true,
+            tick: 1,
+        }
+        .encode();
+        bytes.push(0);
+        assert!(CorrectPlayerMovePrediction::decode(&bytes).is_err());
     }
 }

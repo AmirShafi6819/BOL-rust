@@ -155,9 +155,29 @@ impl CameraController {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return;
         }
-        camera.yaw += (delta_x as f32) * self.mouse_sensitivity;
-        let pitch = camera.pitch - (delta_y as f32) * self.mouse_sensitivity;
-        camera.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        let delta_x = delta_x as f32;
+        let delta_y = delta_y as f32;
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return;
+        }
+        if !camera.yaw.is_finite() {
+            camera.yaw = 0.0;
+        }
+        let yaw = camera.yaw + delta_x * self.mouse_sensitivity;
+        if yaw.is_finite() {
+            camera.yaw = yaw;
+        }
+        if !camera.pitch.is_finite() {
+            camera.pitch = 0.0;
+        }
+        let pitch = camera.pitch - delta_y * self.mouse_sensitivity;
+        camera.pitch = if pitch.is_finite() {
+            pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT)
+        } else if pitch.is_sign_negative() {
+            -PITCH_LIMIT
+        } else {
+            PITCH_LIMIT
+        };
     }
 
     /// Advances `camera.position` by the currently held movement keys for
@@ -171,6 +191,12 @@ impl CameraController {
     pub fn apply_movement(&mut self, camera: &mut Camera, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
+        }
+        if !camera.position.is_finite() {
+            return;
+        }
+        if !camera.yaw.is_finite() {
+            camera.yaw = 0.0;
         }
         let dt = dt.min(MAX_MOVEMENT_STEP_SECONDS);
 
@@ -420,6 +446,34 @@ mod tests {
         controller.apply_mouse_delta(&mut camera, 0.0, f64::INFINITY);
         assert_eq!(camera.yaw, 0.0);
         assert_eq!(camera.pitch, 0.0);
+
+        controller.apply_mouse_delta(&mut camera, f64::MAX, f64::MIN);
+        assert_eq!(camera.yaw, 0.0);
+        assert_eq!(camera.pitch, 0.0);
+
+        camera.yaw = f32::NAN;
+        camera.pitch = f32::NAN;
+        controller.apply_mouse_delta(&mut camera, 100.0, 100.0);
+        assert!(camera.yaw.is_finite());
+        assert!(camera.pitch.is_finite());
+    }
+
+    #[test]
+    fn non_finite_camera_orientation_does_not_corrupt_movement() {
+        let mut controller = CameraController::new();
+        controller.set_key(KeyCode::KeyW, true);
+        let mut camera = test_camera();
+        camera.yaw = f32::NAN;
+        controller.apply_movement(&mut camera, 0.1);
+        assert!(camera.yaw.is_finite());
+        assert!(camera.position.is_finite());
+
+        camera.position = Vec3::new(f32::NAN, 0.0, 0.0);
+        let previous = camera.position;
+        controller.apply_movement(&mut camera, 0.1);
+        assert_eq!(camera.position.x.to_bits(), previous.x.to_bits());
+        assert_eq!(camera.position.y.to_bits(), previous.y.to_bits());
+        assert_eq!(camera.position.z.to_bits(), previous.z.to_bits());
     }
 
     #[test]

@@ -40,8 +40,12 @@ impl PngImage {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let offset = ((y * self.width + x) * 4) as usize;
-        let px = self.rgba.get(offset..offset + 4)?;
+        let offset = usize::try_from(y)
+            .ok()?
+            .checked_mul(usize::try_from(self.width).ok()?)?
+            .checked_add(usize::try_from(x).ok()?)?
+            .checked_mul(4)?;
+        let px = self.rgba.get(offset..offset.checked_add(4)?)?;
         Some([px[0], px[1], px[2], px[3]])
     }
 }
@@ -1151,5 +1155,16 @@ mod tests {
                 &[entry[0], entry[1], entry[2], 255]
             );
         }
+    }
+
+    #[test]
+    fn pixel_lookup_handles_huge_declared_dimensions_without_overflow() {
+        let image = PngImage {
+            width: u32::MAX,
+            height: 2,
+            rgba: Vec::new(),
+        };
+        assert_eq!(image.pixel(0, 0), None);
+        assert_eq!(image.pixel(1, 1), None);
     }
 }

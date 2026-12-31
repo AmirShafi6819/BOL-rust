@@ -105,7 +105,7 @@ impl BoxModel {
         if index >= MAX_MODEL_BOXES {
             return false;
         }
-        self.boxes[index] = model_box;
+        self.boxes[index] = ModelBox::new(model_box.min, model_box.max);
         self.len += 1;
         true
     }
@@ -445,6 +445,8 @@ fn box_face_on_boundary(face: Face, model_box: ModelBox) -> bool {
 /// `3` first quarter, `4` last quarter, `5` last three quarters, `6` first
 /// three quarters.
 fn uv_crop_for_axis(lo: u8, hi: u8, inverted: bool) -> u8 {
+    let lo = lo.min(16);
+    let hi = hi.min(16);
     let span = hi.saturating_sub(lo);
     if span == 0 {
         return 0;
@@ -1924,5 +1926,20 @@ mod tests {
         // keeps its side because the shorter neighbor does not reach its top
         // -> 11 quads.
         assert_eq!(stepped.translucent.indices.len() / 6, 11);
+    }
+
+    #[test]
+    fn oversized_model_boxes_are_clamped_before_uv_cropping() {
+        let mut model = BoxModel::new();
+        assert!(model.push(ModelBox {
+            min: [0, 0, 0],
+            max: [16, 200, 16],
+        }));
+        assert_eq!(model.boxes()[0], ModelBox::FULL);
+        for inverted in [false, true] {
+            let _ = uv_crop_for_axis(0, 200, inverted);
+            let _ = uv_crop_for_axis(200, 200, inverted);
+            let _ = uv_crop_for_axis(20, 5, inverted);
+        }
     }
 }

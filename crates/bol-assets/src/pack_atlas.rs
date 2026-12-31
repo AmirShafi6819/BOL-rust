@@ -129,8 +129,12 @@ impl PackAtlas {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let offset = ((y * self.width + x) * 4) as usize;
-        let px = self.rgba.get(offset..offset + 4)?;
+        let offset = usize::try_from(y)
+            .ok()?
+            .checked_mul(usize::try_from(self.width).ok()?)?
+            .checked_add(usize::try_from(x).ok()?)?
+            .checked_mul(4)?;
+        let px = self.rgba.get(offset..offset.checked_add(4)?)?;
         Some([px[0], px[1], px[2], px[3]])
     }
 
@@ -759,5 +763,18 @@ mod tests {
         for slot in 13..=15 {
             assert_eq!(atlas.tile_pixel(slot, 0, 0), missing.pixel(0, 0));
         }
+    }
+
+    #[test]
+    fn pixel_lookup_handles_huge_declared_dimensions_without_overflow() {
+        let atlas = PackAtlas {
+            width: u32::MAX,
+            height: 2,
+            rgba: Vec::new(),
+            pack_blocks: Vec::new(),
+            fallbacks: Vec::new(),
+        };
+        assert_eq!(atlas.pixel(0, 0), None);
+        assert_eq!(atlas.pixel(1, 1), None);
     }
 }

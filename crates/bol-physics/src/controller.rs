@@ -130,7 +130,7 @@ impl PlayerController {
         ]
     }
 
-    fn sanitize_input(mut input: StepInput) -> StepInput {
+    fn sanitize_input(&self, mut input: StepInput) -> StepInput {
         if !input.strafe.is_finite() {
             input.strafe = 0.0;
         }
@@ -138,7 +138,11 @@ impl PlayerController {
             input.forward = 0.0;
         }
         if !input.yaw_deg.is_finite() {
-            input.yaw_deg = 0.0;
+            input.yaw_deg = if self.state.yaw_deg.is_finite() {
+                self.state.yaw_deg
+            } else {
+                0.0
+            };
         }
         if !input.ground_slipperiness.is_finite() {
             input.ground_slipperiness = 0.6;
@@ -148,7 +152,7 @@ impl PlayerController {
 
     /// Advances the player by one 20-TPS tick against `world`.
     pub fn step(&mut self, input: StepInput, world: &impl BlockWorld) -> ControllerStep {
-        let input = Self::sanitize_input(input);
+        let input = self.sanitize_input(input);
         let feet = self.state.pos;
         let height = self.state.pose.height();
         let samples = Self::body_sample_points(feet, height);
@@ -264,6 +268,13 @@ impl PlayerController {
     /// Resets the prediction to a spawn position/orientation, clearing
     /// velocity and cached liquid/climb state.
     pub fn reset_to_spawn(&mut self, position: [f32; 3], yaw_deg: f32, pitch_deg: f32) {
+        let position = position.map(|coordinate| {
+            if coordinate.is_finite() {
+                coordinate
+            } else {
+                0.0
+            }
+        });
         let yaw_deg = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
         let pitch_deg = if pitch_deg.is_finite() {
             pitch_deg
@@ -501,5 +512,41 @@ mod tests {
         assert_eq!(controller.state().pos, Vec3f::new(10.0, 70.0, -5.0));
         assert_eq!(controller.state().yaw_deg, 90.0);
         assert_eq!(controller.pitch_deg(), -15.0);
+    }
+
+    #[test]
+    fn non_finite_controller_inputs_are_sanitized_without_losing_yaw() {
+        let world = TestWorld {
+            floor: true,
+            water: false,
+            climbable: false,
+        };
+        let state = PlayerState {
+            yaw_deg: 45.0,
+            on_ground: true,
+            ..PlayerState::default()
+        };
+        let mut controller = PlayerController::new(state);
+        let stepped = controller.step(
+            StepInput {
+                forward: 1.0,
+                yaw_deg: f32::NAN,
+                ..Default::default()
+            },
+            &world,
+        );
+        assert_eq!(stepped.state.yaw_deg, 45.0);
+        assert!(stepped.state.pos.x.is_finite());
+        assert!(stepped.state.pos.z.is_finite());
+
+        controller.reset_to_spawn(
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            f32::NAN,
+            f32::INFINITY,
+        );
+        let reset = controller.state();
+        assert_eq!(reset.pos, Vec3f::new(0.0, 0.0, 0.0));
+        assert_eq!(reset.yaw_deg, 0.0);
+        assert_eq!(controller.pitch_deg(), 0.0);
     }
 }

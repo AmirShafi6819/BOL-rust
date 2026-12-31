@@ -101,6 +101,8 @@ pub struct StepInput {
 pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb]) -> PlayerState {
     if input.yaw_deg.is_finite() {
         state.yaw_deg = input.yaw_deg;
+    } else if !state.yaw_deg.is_finite() {
+        state.yaw_deg = 0.0;
     }
     if state.pose != PlayerPose::Swimming {
         state.pose = if input.sneak {
@@ -149,7 +151,7 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
         let norm = mag_sq.sqrt().max(1.0);
         let sx = strafe / norm * accel;
         let fz = forward / norm * accel;
-        let rad = input.yaw_deg.to_radians();
+        let rad = state.yaw_deg.to_radians();
         let sin_y = rad.sin();
         let cos_y = rad.cos();
         state.vel.x += sx * cos_y - fz * sin_y;
@@ -216,5 +218,49 @@ mod tests {
         }
         assert!(s.on_ground);
         assert!(s.pos.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn non_finite_input_yaw_uses_previous_yaw_for_movement() {
+        let floor = [Aabb::new(
+            Vec3f::new(-10.0, -1.0, -10.0),
+            Vec3f::new(10.0, 0.0, 10.0),
+        )];
+        let state = PlayerState {
+            yaw_deg: 45.0,
+            ..PlayerState::default()
+        };
+        let input = StepInput {
+            forward: 1.0,
+            yaw_deg: f32::NAN,
+            ..Default::default()
+        };
+        let stepped = step_player(state, input, &floor);
+        assert_eq!(stepped.yaw_deg, 45.0);
+        assert!(stepped.pos.x.is_finite());
+        assert!(stepped.pos.y.is_finite());
+        assert!(stepped.pos.z.is_finite());
+        assert!(stepped.vel.x.is_finite());
+        assert!(stepped.vel.z.is_finite());
+
+        let expected = step_player(
+            state,
+            StepInput {
+                forward: 1.0,
+                yaw_deg: 45.0,
+                ..Default::default()
+            },
+            &floor,
+        );
+        assert_eq!(stepped.pos, expected.pos);
+        assert_eq!(stepped.vel, expected.vel);
+
+        let invalid_state = PlayerState {
+            yaw_deg: f32::INFINITY,
+            ..PlayerState::default()
+        };
+        let stepped = step_player(invalid_state, input, &floor);
+        assert_eq!(stepped.yaw_deg, 0.0);
+        assert!(stepped.pos.x.is_finite() && stepped.pos.z.is_finite());
     }
 }

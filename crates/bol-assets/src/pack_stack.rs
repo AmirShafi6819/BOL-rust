@@ -340,49 +340,52 @@ impl PackLayer {
 }
 
 fn index_directory(root: &Path, relative: &Path, files: &mut HashSet<PathBuf>) -> Result<()> {
-    let dir_path = if relative.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(relative)
-    };
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&dir_path).map_err(|e| {
-        AssetError::Io(format!(
-            "cannot read resource pack directory {}: {e}",
-            dir_path.display()
-        ))
-    })? {
-        let entry = entry.map_err(|e| {
+    let mut pending = vec![relative.to_path_buf()];
+    while let Some(relative) = pending.pop() {
+        let dir_path = if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&relative)
+        };
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&dir_path).map_err(|e| {
             AssetError::Io(format!(
-                "cannot read resource pack directory entry in {}: {e}",
+                "cannot read resource pack directory {}: {e}",
                 dir_path.display()
             ))
-        })?;
-        entries.push(entry);
-    }
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let rel = relative.join(entry.file_name());
-        let rel_str = rel
-            .to_str()
-            .ok_or_else(|| AssetError::UnsafePath(rel.to_string_lossy().into_owned()))?;
-        let normalized = normalize_relative_asset_path(rel_str)?;
-        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|e| {
-            AssetError::Io(format!(
-                "cannot stat resource pack entry {}: {e}",
-                entry.path().display()
-            ))
-        })?;
-        if metadata.is_dir() {
-            index_directory(root, &rel, files)?;
-        } else {
-            if files.len() >= MAX_PACK_LAYER_FILES {
-                return Err(AssetError::Io(format!(
-                    "resource pack {} exceeds file count cap ({MAX_PACK_LAYER_FILES})",
-                    root.display()
-                )));
+        })? {
+            let entry = entry.map_err(|e| {
+                AssetError::Io(format!(
+                    "cannot read resource pack directory entry in {}: {e}",
+                    dir_path.display()
+                ))
+            })?;
+            entries.push(entry);
+        }
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let rel = relative.join(entry.file_name());
+            let rel_str = rel
+                .to_str()
+                .ok_or_else(|| AssetError::UnsafePath(rel.to_string_lossy().into_owned()))?;
+            let normalized = normalize_relative_asset_path(rel_str)?;
+            let metadata = std::fs::symlink_metadata(entry.path()).map_err(|e| {
+                AssetError::Io(format!(
+                    "cannot stat resource pack entry {}: {e}",
+                    entry.path().display()
+                ))
+            })?;
+            if metadata.is_dir() {
+                pending.push(rel);
+            } else {
+                if files.len() >= MAX_PACK_LAYER_FILES {
+                    return Err(AssetError::Io(format!(
+                        "resource pack {} exceeds file count cap ({MAX_PACK_LAYER_FILES})",
+                        root.display()
+                    )));
+                }
+                files.insert(normalized);
             }
-            files.insert(normalized);
         }
     }
     Ok(())
@@ -393,7 +396,7 @@ fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         .map_err(|e| AssetError::Io(format!("cannot open pack file {}: {e}", path.display())))?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    file.take(limit + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| AssetError::Io(format!("cannot read pack file {}: {e}", path.display())))?;
     if bytes.len() > max_bytes {
@@ -633,6 +636,20 @@ mod tests {
             Some("base")
         );
         assert_eq!(stack.resolve("missing.png").unwrap(), None);
+    }
+
+    #[test]
+    fn directory_layer_read_bounded_accepts_max_limit() {
+        let pack = TempDir::new("maxcap");
+        pack.write("textures/blocks/stone.png", b"stone-bytes");
+        let layer = PackLayer::from_dir("maxcap", &pack.root).unwrap();
+        assert_eq!(
+            layer
+                .read_bounded("textures/blocks/stone.png", usize::MAX)
+                .unwrap()
+                .as_deref(),
+            Some(&b"stone-bytes"[..])
+        );
     }
 
     #[test]

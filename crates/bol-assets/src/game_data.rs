@@ -114,8 +114,12 @@ impl GameTerrainAtlas {
         let row = slot / GAME_ATLAS_COLUMNS;
         let x = col * GAME_ATLAS_TILE_SIZE + tx;
         let y = row * GAME_ATLAS_TILE_SIZE + ty;
-        let offset = ((y * self.width + x) * 4) as usize;
-        let px = self.rgba.get(offset..offset + 4)?;
+        let offset = usize::try_from(y)
+            .ok()?
+            .checked_mul(usize::try_from(self.width).ok()?)?
+            .checked_add(usize::try_from(x).ok()?)?
+            .checked_mul(4)?;
+        let px = self.rgba.get(offset..offset.checked_add(4)?)?;
         Some([px[0], px[1], px[2], px[3]])
     }
 }
@@ -1155,5 +1159,20 @@ mod tests {
             assert_ne!(faces[1], 0, "{block} should resolve a non-missing tile");
             assert!(assets.atlas.tile_pixel(faces[1], 0, 0).is_some());
         }
+    }
+
+    #[test]
+    fn tile_pixel_lookup_handles_huge_declared_dimensions_without_overflow() {
+        let atlas = GameTerrainAtlas {
+            width: u32::MAX,
+            height: 64,
+            rgba: Vec::new(),
+            tile_count: 5,
+            aliases: HashMap::new(),
+            issues: Vec::new(),
+            missing_tile_fallbacks: 0,
+        };
+        assert_eq!(atlas.tile_pixel(0, 0, 0), None);
+        assert_eq!(atlas.tile_pixel(4, 0, 0), None);
     }
 }

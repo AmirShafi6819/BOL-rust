@@ -184,12 +184,12 @@ pub(crate) fn validate_chain_against_roots_at(
         }
         if let Some(now) = now_unix_secs {
             if let Some(nbf) = claims.nbf
-                && now + JWT_CLOCK_SKEW_SECS < nbf
+                && now.saturating_add(JWT_CLOCK_SKEW_SECS) < nbf
             {
                 return Err(AuthError::InvalidJwt("JWT not yet valid (nbf)"));
             }
             if let Some(exp) = claims.exp
-                && now - JWT_CLOCK_SKEW_SECS >= exp
+                && now.saturating_sub(JWT_CLOCK_SKEW_SECS) >= exp
             {
                 return Err(AuthError::InvalidJwt("JWT expired (exp)"));
             }
@@ -270,5 +270,51 @@ mod tests {
             validate_mojang_chain(&[link0], true),
             Err(AuthError::UntrustedChainRoot)
         );
+    }
+
+    #[test]
+    fn extreme_clock_values_do_not_overflow_claim_checks() {
+        #[derive(Serialize)]
+        struct Claims<'a> {
+            #[serde(rename = "certificateAuthority")]
+            ca: bool,
+            nbf: i64,
+            exp: i64,
+            #[serde(rename = "identityPublicKey")]
+            pk: &'a str,
+            #[serde(rename = "extraData")]
+            extra: Extra<'a>,
+        }
+        #[derive(Serialize)]
+        struct Extra<'a> {
+            #[serde(rename = "displayName")]
+            display_name: &'a str,
+            identity: &'a str,
+            #[serde(rename = "XUID")]
+            xuid: &'a str,
+        }
+        let keypair = SessionKeyPair::generate().unwrap();
+        let spki = keypair.public_key_spki_b64().unwrap();
+        let link = sign_es384_jwt(
+            &keypair,
+            &Claims {
+                ca: true,
+                nbf: i64::MIN,
+                exp: i64::MAX,
+                pk: &spki,
+                extra: Extra {
+                    display_name: "ExtremeClock",
+                    identity: "00000000-0000-0000-0000-000000000001",
+                    xuid: "1",
+                },
+            },
+        )
+        .unwrap();
+        for now in [i64::MIN, i64::MAX] {
+            let identity =
+                validate_chain_against_roots_at(std::slice::from_ref(&link), &[], false, Some(now))
+                    .expect("extreme timestamps must not panic or reject valid window");
+            assert_eq!(identity.display_name, "ExtremeClock");
+        }
     }
 }
