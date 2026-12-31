@@ -1611,6 +1611,9 @@ impl ClientApp {
             ..StepInput::default()
         };
         let mut outgoing = Vec::with_capacity(ticks as usize * 2);
+        // Stage transitions until the complete batch is accepted by the worker.
+        let mut pending_ack = self.pending_teleport_ack;
+        let mut previous_sprint = self.was_sprinting;
         for _ in 0..ticks {
             let Some(visuals) = self.block_visuals.as_ref() else {
                 break;
@@ -1652,7 +1655,7 @@ impl ClientApp {
                 };
                 outgoing.push(action.encode());
             }
-            let was_sprinting = std::mem::replace(&mut self.was_sprinting, input.sprint);
+            let was_sprinting = previous_sprint;
             let frame = AuthInputFrame {
                 sprinting: input.sprint,
                 was_sprinting,
@@ -1671,16 +1674,21 @@ impl ClientApp {
                 sneak,
                 horizontal_collision: state.horizontal_collision,
                 vertical_collision: state.vertical_collision,
-                handled_teleport: std::mem::take(&mut self.pending_teleport_ack),
+                handled_teleport: pending_ack,
                 tick: self.server_tick,
             };
             match build_player_auth_input(&frame).encode() {
-                Ok(bytes) => outgoing.push(bytes),
+                Ok(bytes) => {
+                    outgoing.push(bytes);
+                    previous_sprint = input.sprint;
+                    pending_ack = false;
+                }
                 Err(error) => eprintln!("bol-client: PlayerAuthInput encode failed: {error}"),
             }
         }
-        if !outgoing.is_empty() {
-            let _ = self.send_packets(outgoing, "player simulation");
+        if !outgoing.is_empty() && self.send_packets(outgoing, "player simulation") {
+            self.pending_teleport_ack = pending_ack;
+            self.was_sprinting = previous_sprint;
         }
     }
 
