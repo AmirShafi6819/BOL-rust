@@ -1,5 +1,15 @@
 # Progress Log
 
+## 2026-12-31 — M2-005: sky clear color, directional face shading, and distance fog
+
+- **Renderer:** `SkySettings` (`clear_color`, `fog_color`, `fog_start`, `fog_end`, `fog_enabled`) + `Renderer::sky_settings`/`set_sky_settings`; scene/blit passes use the configured clear color (default black `CLEAR_COLOR` for tests) with clean-room daylight `SKY_CLEAR_COLOR` `(0.47, 0.65, 0.91)`. `CameraUniform` carries world-space eye position + fog color/range (`set_fog` disables non-finite/non-positive spans).
+- **Shader:** decodes face normals for classic directional shading (Up 1.0, horizontal 0.85, Down 0.55) and blends lit color toward fog color by linear distance between `fog_start`/`fog_end`.
+- **Client:** enables daylight sky + fog 48..160 blocks at startup and logs `bol-client: sky: clear=(0.47, 0.65, 0.91) fog=48..160 blocks`.
+- **Tests:** camera uniform eye/fog unit test; real-window `renderer_api` captures for sky clear color, Up-vs-South face shading, and full-strength red fog; client smoke asserts sky log. Full 11-stage `tools/verify.sh` pass on branch (`/tmp/verify-m2-005-round1.log`, 89s, 456 tests).
+- **Docs/evidence:** `EV-064`, task `M2-005` (`READY_FOR_REVIEW`), parity `SYS-08`, HANDOVER/roadmap/PROGRESS; README M2-004 wording corrected to avoid overstating retention/reconnect test coverage.
+- **Next:** merge M2-005 after CI/review, then non-cube block models/states (sub-block vertex precision), biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`).
+
+
 ## 2026-12-31 — M2-004 merged + integration docs sync
 
 - **Merged:** PR #73 (`feat/m2-004-pack-atlas-layering`) merged as `51bd055` after two review rounds: Round 1 fixed retained per-session server pack layers across download batches and session/scene + base atlas resets on error-driven reconnects (including legacy CLI/fallback atlas restore); Round 2 clean. CI green.

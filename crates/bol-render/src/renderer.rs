@@ -50,6 +50,58 @@ pub const CLEAR_COLOR: Color = Color {
     a: 1.0,
 };
 
+/// Clean-room daylight sky color used by the client when it enables sky/fog
+/// rendering (the renderer's default remains [`CLEAR_COLOR`] for tests and
+/// headless capture harnesses).
+pub const SKY_CLEAR_COLOR: Color = Color {
+    r: 0.47,
+    g: 0.65,
+    b: 0.91,
+    a: 1.0,
+};
+
+/// Sky clear color and linear distance-fog configuration for [`Renderer`].
+#[derive(Debug, Clone, Copy)]
+pub struct SkySettings {
+    /// Color cleared behind rendered geometry.
+    pub clear_color: Color,
+    /// Color blended toward with linear distance fog.
+    pub fog_color: Color,
+    /// Distance where fog begins, in blocks.
+    pub fog_start: f32,
+    /// Distance where fog reaches full `fog_color`, in blocks; a non-positive
+    /// or non-finite span disables fog.
+    pub fog_end: f32,
+}
+
+impl SkySettings {
+    /// Creates a sky/fog configuration.
+    #[must_use]
+    pub const fn new(clear_color: Color, fog_color: Color, fog_start: f32, fog_end: f32) -> Self {
+        Self {
+            clear_color,
+            fog_color,
+            fog_start,
+            fog_end,
+        }
+    }
+
+    /// Whether the fog span is finite and positive.
+    #[must_use]
+    pub fn fog_enabled(&self) -> bool {
+        self.fog_start.is_finite()
+            && self.fog_end.is_finite()
+            && self.fog_end > self.fog_start
+            && self.fog_end > 0.0
+    }
+}
+
+impl Default for SkySettings {
+    fn default() -> Self {
+        Self::new(CLEAR_COLOR, CLEAR_COLOR, 0.0, 0.0)
+    }
+}
+
 /// Validates terrain-atlas dimensions, generates the tile-safe mip chain,
 /// and uploads it as a mipmapped RGBA8 texture. Shared by the default
 /// fallback atlas and [`Renderer::upload_terrain_atlas`].
@@ -299,6 +351,7 @@ pub struct Renderer {
     blit_bind_group: wgpu::BindGroup,
     depth_texture: GpuTexture,
     camera: Camera,
+    sky: SkySettings,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     // Kept alive alongside the bind group that references it.
@@ -473,6 +526,7 @@ impl Renderer {
             blit_bind_group,
             depth_texture,
             camera,
+            sky: SkySettings::default(),
             camera_buffer,
             camera_bind_group,
             terrain_texture,
@@ -527,6 +581,18 @@ impl Renderer {
     #[must_use]
     pub fn camera(&self) -> &Camera {
         &self.camera
+    }
+
+    /// Current sky clear color and distance-fog settings.
+    #[must_use]
+    pub fn sky_settings(&self) -> SkySettings {
+        self.sky
+    }
+
+    /// Replaces the sky clear color and distance-fog settings used by
+    /// subsequent frames.
+    pub fn set_sky_settings(&mut self, sky: SkySettings) {
+        self.sky = sky;
     }
 
     /// Replaces the camera state used for the next frame's uniform upload.
@@ -967,6 +1033,16 @@ impl Renderer {
 
         let mut camera_uniform = CameraUniform::identity();
         camera_uniform.update(&self.camera);
+        camera_uniform.set_fog(
+            [
+                self.sky.fog_color.r as f32,
+                self.sky.fog_color.g as f32,
+                self.sky.fog_color.b as f32,
+                self.sky.fog_color.a as f32,
+            ],
+            self.sky.fog_start,
+            self.sky.fog_end,
+        );
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera_uniform));
 
@@ -1003,7 +1079,7 @@ impl Renderer {
                     view: &self.scene_texture.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        load: wgpu::LoadOp::Clear(self.sky.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1097,7 +1173,7 @@ impl Renderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        load: wgpu::LoadOp::Clear(self.sky.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,

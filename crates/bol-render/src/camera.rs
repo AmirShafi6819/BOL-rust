@@ -85,13 +85,20 @@ impl Camera {
     }
 }
 
-/// GPU-uploadable camera uniform: a single `view_proj` matrix, `std140`-safe
-/// (16-byte aligned `[[f32; 4]; 4]`, column-major to match `glam`/`wgpu`).
+/// GPU-uploadable camera uniform: `view_proj`, world-space eye position, and
+/// sky/fog parameters, `std140`-safe (16-byte aligned fields, column-major to
+/// match `glam`/`wgpu`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CameraUniform {
     /// `projection * view`, column-major, ready for `mat4x4<f32>` in WGSL.
     pub view_proj: [[f32; 4]; 4],
+    /// World-space camera eye position (`xyz`) and a `1.0` `w` component.
+    pub camera_position: [f32; 4],
+    /// Fog/sky RGB color (`rgb`) and alpha (`a`).
+    pub fog_color: [f32; 4],
+    /// Fog range: `x = start`, `y = end`; a non-positive span disables fog.
+    pub fog_params: [f32; 4],
 }
 
 impl CameraUniform {
@@ -101,12 +108,27 @@ impl CameraUniform {
     pub const fn identity() -> Self {
         Self {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_position: [0.0; 4],
+            fog_color: [0.0, 0.0, 0.0, 1.0],
+            fog_params: [0.0; 4],
         }
     }
 
-    /// Recomputes `view_proj` from `camera`.
+    /// Recomputes `view_proj` and the eye position from `camera`.
     pub fn update(&mut self, camera: &Camera) {
         self.view_proj = camera.view_projection_matrix().to_cols_array_2d();
+        self.camera_position = [camera.position.x, camera.position.y, camera.position.z, 1.0];
+    }
+
+    /// Configures linear distance fog between `start` and `end` blocks.
+    /// Non-finite or non-positive spans disable fog (`fog_params = 0`).
+    pub fn set_fog(&mut self, color: [f32; 4], start: f32, end: f32) {
+        self.fog_color = color;
+        self.fog_params = if start.is_finite() && end.is_finite() && end > start && end > 0.0 {
+            [start.max(0.0), end, 0.0, 0.0]
+        } else {
+            [0.0; 4]
+        };
     }
 }
 
@@ -168,6 +190,24 @@ mod tests {
         uniform.update(&camera);
         let expected = camera.view_projection_matrix().to_cols_array_2d();
         assert_eq!(uniform.view_proj, expected);
+    }
+
+    #[test]
+    fn camera_uniform_tracks_eye_position_and_fog_settings() {
+        let mut camera = Camera::new(1.0);
+        camera.position = Vec3::new(1.5, 64.0, -3.25);
+        let mut uniform = CameraUniform::identity();
+        uniform.update(&camera);
+        assert_eq!(uniform.camera_position, [1.5, 64.0, -3.25, 1.0]);
+
+        uniform.set_fog([0.5, 0.6, 0.7, 1.0], 16.0, 64.0);
+        assert_eq!(uniform.fog_color, [0.5, 0.6, 0.7, 1.0]);
+        assert_eq!(uniform.fog_params, [16.0, 64.0, 0.0, 0.0]);
+
+        uniform.set_fog([0.5, 0.6, 0.7, 1.0], 64.0, 16.0);
+        assert_eq!(uniform.fog_params, [0.0; 4]);
+        uniform.set_fog([0.5, 0.6, 0.7, 1.0], f32::NAN, 64.0);
+        assert_eq!(uniform.fog_params, [0.0; 4]);
     }
 
     #[test]

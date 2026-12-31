@@ -44,13 +44,18 @@ pub fn compile_wgsl(
 /// `u32` words (see `crates/bol-mesh/src/vertex.rs` for the authoritative bit
 /// layout this must match), adds the per-subchunk world `chunk_origin`
 /// instance attribute (`@location(3)`), applies the camera `view_proj` transform,
-/// per-vertex AO darkening, biome tint, and block/sky light, then samples the
-/// tile selected by `texture_layer_id` from the bound terrain atlas.
+/// per-vertex AO darkening, biome tint, block/sky light, directional face
+/// shading, and linear distance fog, then samples the tile selected by
+/// `texture_layer_id` from the bound terrain atlas.
 ///
 /// Bit layout (must stay in lockstep with `bol-mesh`'s `PackedChunkVertex::pack`):
 /// - `word0`: `x:5 | y:5 | z:5 | normal:3 | ao:2 | uv:2 | block_light:4 | sky_light:4`
 /// - `word1`: `texture_layer_id:16 | flags:16`
 /// - `word2`: `r:8 | g:8 | b:8 | spare:8`
+///
+/// The face normal also selects a classic directional face shade (`Up` 1.0,
+/// horizontal 0.85, `Down` 0.55), and the camera uniform supplies the eye
+/// position plus fog color/range for linear distance fog.
 ///
 /// Atlas contract (must stay in lockstep with [`crate::atlas`]):
 /// - row-major grid of `16x16`-texel tiles (`ATLAS_TILE_SIZE = 16u`);
@@ -91,6 +96,9 @@ const ATLAS_TILE_SIZE: u32 = 16u;
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
+    camera_position: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
@@ -115,6 +123,7 @@ struct VertexOutput {
     @location(1) light: f32,
     @location(2) tile_uv: vec2<f32>,
     @location(3) @interpolate(flat) tile_index: u32,
+    @location(4) fog: f32,
 };
 
 fn ao_factor(ao_level: u32) -> f32 {
@@ -126,6 +135,7 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let x = f32(model.word0 & 0x1Fu);
     let y = f32((model.word0 >> 5u) & 0x1Fu);
     let z = f32((model.word0 >> 10u) & 0x1Fu);
+    let face = (model.word0 >> 15u) & 0x07u;
     let ao = (model.word0 >> 18u) & 0x03u;
     let uv_corner = (model.word0 >> 20u) & 0x03u;
     let block_light = f32((model.word0 >> 22u) & 0x0Fu);
@@ -136,6 +146,15 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     let b = f32((model.word2 >> 16u) & 0xFFu) / 255.0;
 
     let world_pos = vec3<f32>(x, y, z) + model.chunk_origin;
+    // Classic directional face shade: Up 1.0, horizontal 0.85, Down 0.55.
+    let face_shade = select(select(0.85, 0.55, face == 0u), 1.0, face == 1u);
+    let fog_span = camera.fog_params.y - camera.fog_params.x;
+    let fog_distance = distance(world_pos, camera.camera_position.xyz);
+    let fog_amount = clamp(
+        (fog_distance - camera.fog_params.x) / max(fog_span, 0.0001),
+        0.0,
+        1.0,
+    );
     // bol-mesh face corner order: 0=BL, 1=BR, 2=TR, 3=TL.
     let corner_u = select(0.0, 1.0, uv_corner == 1u || uv_corner == 2u);
     // WebGPU samples v=0 from uploaded data row 0 (the image's top row), so
@@ -146,7 +165,8 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = camera.view_proj * vec4<f32>(world_pos, 1.0);
     out.tint = vec3<f32>(r, g, b);
-    out.light = ao_factor(ao) * max(block_light, sky_light) / 15.0;
+    out.light = ao_factor(ao) * max(block_light, sky_light) / 15.0 * face_shade;
+    out.fog = select(0.0, fog_amount, fog_span > 0.0);
     out.tile_uv = vec2<f32>(corner_u, corner_v);
     out.tile_index = model.word1 & 0xFFFFu;
     return out;
@@ -192,7 +212,8 @@ fn sample_terrain(in: VertexOutput) -> vec4<f32> {
 
     let sampled = textureSampleLevel(atlas_texture, atlas_sampler, atlas_uv, f32(level));
     let lit = sampled.rgb * in.tint * max(in.light, 0.05);
-    return vec4<f32>(lit, sampled.a);
+    let fogged = mix(lit, camera.fog_color.rgb, in.fog);
+    return vec4<f32>(fogged, sampled.a);
 }
 
 @fragment

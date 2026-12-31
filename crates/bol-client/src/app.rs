@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use bol_core::{ChunkPos, DimensionId};
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
-use bol_render::renderer::{CapturedFrame, Renderer, RendererError};
+use bol_render::renderer::{CapturedFrame, Renderer, RendererError, SKY_CLEAR_COLOR, SkySettings};
 use bol_session::{
     AuthTitle, ConnectionConfig, ConnectionEvent, DownloadedResourcePack, GameSessionEvent,
     LevelChunk, SUBCHUNK_REQUEST_MODE_LIMITED, SUBCHUNK_REQUEST_MODE_LIMITLESS, StartGame,
@@ -63,6 +63,10 @@ pub const INITIAL_CAMERA_YAW: f32 = 0.0;
 pub const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
 /// Per-frame time budget for incremental server scene meshing.
 const SCENE_MESH_STEP_TIME_BUDGET: Duration = Duration::from_millis(4);
+/// Distance where linear distance fog starts, in blocks.
+const SKY_FOG_START: f32 = 48.0;
+/// Distance where linear distance fog reaches full sky color, in blocks.
+const SKY_FOG_END: f32 = 160.0;
 /// Maximum candidate subchunks meshed per frame during scene rebuilding.
 const SCENE_MESH_STEP_CANDIDATES: usize = 8;
 /// Default offline-mode username used with `--server` when `--username` is absent.
@@ -1261,6 +1265,12 @@ impl ApplicationHandler for ClientApp {
                 return;
             }
         };
+        let sky = SkySettings::new(SKY_CLEAR_COLOR, SKY_CLEAR_COLOR, SKY_FOG_START, SKY_FOG_END);
+        renderer.set_sky_settings(sky);
+        println!(
+            "bol-client: sky: clear=({:.2}, {:.2}, {:.2}) fog={}..{} blocks",
+            sky.clear_color.r, sky.clear_color.g, sky.clear_color.b, sky.fog_start, sky.fog_end,
+        );
 
         let mut camera = *renderer.camera();
         camera.position = INITIAL_CAMERA_POSITION;
