@@ -615,6 +615,19 @@ mod tests {
     }
 
     #[test]
+    fn actors_keep_full_identity_across_repeated_saves() {
+        for id in [i64::MIN, -1, 0, 1, i64::MAX] {
+            let mut record = ActorRecord::new();
+            let key = record.stamp_new_actor(id).unwrap();
+            for _ in 0..3 {
+                record = ActorRecord::decode(&record.encode().unwrap()).unwrap();
+                assert_eq!(record.unique_id(), Some(id));
+                assert_eq!(record.storage_key(), Some(key));
+            }
+        }
+    }
+
+    #[test]
     fn actor_digest_roundtrips_and_rejects_malformed_or_duplicate_values() {
         assert_eq!(decode_actor_digest(&[]), Ok(Vec::new()));
         let keys = vec![key(1), key(2), key(0xFF)];
