@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-31 — M2-012: chunk-biome-driven grass/foliage/water tint (PR #90)
+
+- **Mesher (`bol-mesh`):** added `mesh_subchunk_with_tint(storage, neighbors, resolve, tint_at)`; hook runs once per non-air center block with palette entry, local `[x,y,z]` (`0..16`), and base `BlockRenderInfo`, returning the descriptor used for quads; culling/AO keep `resolve`; `mesh_subchunk` delegates with identity hook. +1 test (26 total).
+- **Biome palette (`bol-client::biome_tint`):** clean-room `BiomeColors { grass, foliage, water }` swatches for common legacy Bedrock biome IDs (`0..=44`, `48..=49`) with `DEFAULT_BIOME_COLORS` = existing `IMPL-037` constants for plains/unknown/absent `Data3D`. +2 tests.
+- **Registry/scene (`bol-client`):** `BlockVisuals` holds parallel `BiomeTintKind`; `apply_biome_tint` retints grass top override, leaves, water only. `server_scene::mesh_scene_candidate` uses `Data3D::biome(local_x, sy*16+local_y, local_z)` -> `biome_colors` -> `apply_biome_tint`. +1 block_registry test, +1 server_scene test (desert/swamp/missing/unknown + section index check).
+- **Verification:** `cargo fmt --all -- --check`, clippy clean, full 11-stage `tools/verify.sh` passed in 187s (`/tmp/opencode/verify-m2-012.log`): 475 workspace tests passed (4 ignored local, 0 failed) + 70 storage tests; `bol-client` lib 108/3 ignored, `bol-mesh` 26; hardware-GL smoke passed. Manual parallel `cargo test --workspace` without `RUST_TEST_THREADS=1` hit the known GPU-contention `server_smoke` scene-log flake; standalone/serial/full verify passed.
+- **Docs/evidence:** `EV-075`, task-registry `M2-012` (`READY_FOR_REVIEW`, PR #90), parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER.
+- **Limitations / next:** clean-room swatches/ID grouping not official tint tables; legacy IDs only with default fallback; no temperature/rainfall blending or foliage-plant/grass-side tint; lighting/fluids pending. Next: merge PR #90 after CI, post-merge verify + docs sync, then lighting/fluids.
+
 ## 2026-12-31 — M2-011: neighbor-aware connected fences, panes, and iron bars (merged PR #88, `e32f750`)
 
 - **Merged/verified:** PR #88 CI all green (build 4m39s + both checks); merged as `e32f750`. Branch full 11-stage `tools/verify.sh` passed in 172s (`/tmp/opencode/verify-m2-011.log`); post-merge full 11-stage verify on `main` passed in 200s (`/tmp/opencode/verify-main-post-88.log`, 470 workspace tests / 4 ignored local + 70 storage tests).

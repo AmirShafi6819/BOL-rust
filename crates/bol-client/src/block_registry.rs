@@ -26,6 +26,7 @@ use bol_render::atlas::{
 use bol_session::{BlockPaletteEntry, StartGame, Tag, canonical_block_state_hash};
 use bol_world::subchunk::PaletteEntry;
 
+use crate::biome_tint::BiomeColors;
 use crate::demo_scene::{GRASS_TINT_RGB, LEAVES_TINT_RGB, WATER_TINT_RGB};
 use crate::vanilla_palette::{parse_state_text, vanilla_palette};
 
@@ -68,10 +69,21 @@ const VARIANT_STATE_VALUES: &[(&str, &[&str])] = &[
     ("dirt_type", &["normal", "coarse"]),
 ];
 
+/// Block classes whose tint is supplied per biome (`M2-012`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BiomeTintKind {
+    #[default]
+    None,
+    Grass,
+    Foliage,
+    Water,
+}
+
 /// Precomputed render descriptors for the merged vanilla + custom palette.
 #[derive(Debug, Clone)]
 pub(crate) struct BlockVisuals {
     entries: Vec<BlockRenderInfo>,
+    tint_kinds: Vec<BiomeTintKind>,
     names: Vec<String>,
     runtime_ids: Vec<i32>,
     by_hash: HashMap<i32, usize>,
@@ -173,8 +185,10 @@ impl BlockVisuals {
                 }
             }
         }
+        let tint_kinds = names.iter().map(|name| biome_tint_kind(name)).collect();
         Self {
             entries,
+            tint_kinds,
             names,
             runtime_ids,
             by_hash,
@@ -206,6 +220,46 @@ impl BlockVisuals {
         } else {
             usize::try_from(runtime_id).ok()
         }
+    }
+
+    /// Applies a biome's grass/foliage/water tint colors to a resolved block
+    /// descriptor (`M2-012`). Grass blocks retint only their top-face
+    /// override; leaves and water retint every face. Other blocks, including
+    /// unknown runtime IDs, are returned unchanged.
+    pub(crate) fn apply_biome_tint(
+        &self,
+        entry: &PaletteEntry,
+        mut info: BlockRenderInfo,
+        colors: BiomeColors,
+    ) -> BlockRenderInfo {
+        let PaletteEntry::Runtime(runtime_id) = entry else {
+            return info;
+        };
+        let kind = self
+            .index_for_runtime(*runtime_id)
+            .and_then(|index| self.tint_kinds.get(index).copied())
+            .unwrap_or_default();
+        match kind {
+            BiomeTintKind::None => {}
+            BiomeTintKind::Grass => {
+                if let Some(top) = info.face_tint_overrides.top.as_mut() {
+                    if top.tinted {
+                        top.tint_rgb = colors.grass;
+                    }
+                }
+            }
+            BiomeTintKind::Foliage => {
+                if info.tinted {
+                    info.tint_rgb = colors.foliage;
+                }
+            }
+            BiomeTintKind::Water => {
+                if info.tinted {
+                    info.tint_rgb = colors.water;
+                }
+            }
+        }
+        info
     }
 
     /// Resolves a storage palette entry to its canonical block identifier
@@ -419,6 +473,19 @@ fn resolve_block_info(
         info.tinted = true;
     }
     (info, from_game_data)
+}
+
+fn biome_tint_kind(name: &str) -> BiomeTintKind {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    if matches!(short, "grass" | "grass_block") {
+        BiomeTintKind::Grass
+    } else if short.contains("leaves") {
+        BiomeTintKind::Foliage
+    } else if matches!(short, "water" | "flowing_water") {
+        BiomeTintKind::Water
+    } else {
+        BiomeTintKind::None
+    }
 }
 
 fn state_text(states: &BTreeMap<String, Tag>, key: &str) -> Option<String> {
@@ -1237,6 +1304,70 @@ mod tests {
                 .resolve(&PaletteEntry::Persistent(BTreeMap::new()))
                 .layer,
             BlockRenderLayer::Air
+        );
+    }
+
+    #[test]
+    fn biome_tint_applies_to_grass_top_leaves_and_water_only() {
+        use crate::biome_tint::biome_colors;
+        use bol_mesh::vertex::Face;
+
+        let visuals = BlockVisuals::from_start_game(&StartGame::default(), None);
+        let colors = biome_colors(6); // swamp: distinct grass, foliage, water
+        assert_ne!(colors.grass, GRASS_TINT_RGB);
+        assert_ne!(colors.water, WATER_TINT_RGB);
+
+        let grass_entry = PaletteEntry::Runtime(VANILLA_GRASS_BLOCK);
+        let grass = visuals.resolve(&grass_entry);
+        let tinted_grass = visuals.apply_biome_tint(&grass_entry, grass, colors);
+        assert_eq!(
+            tinted_grass.face_tint_overrides.top,
+            Some(FaceTintSpec {
+                tint_rgb: colors.grass,
+                tinted: true
+            })
+        );
+        for face in [Face::Down, Face::North, Face::South, Face::West, Face::East] {
+            let tint = tinted_grass.tint_for_face(face);
+            assert_eq!(tint.tint_rgb, [255, 255, 255], "{face:?}");
+            assert!(!tint.tinted, "{face:?}");
+        }
+        assert_eq!(tinted_grass.layer, BlockRenderLayer::Opaque);
+
+        let leaves_entry = PaletteEntry::Runtime(VANILLA_OAK_LEAVES);
+        let leaves = visuals.resolve(&leaves_entry);
+        let tinted_leaves = visuals.apply_biome_tint(&leaves_entry, leaves, colors);
+        for face in Face::ALL {
+            let tint = tinted_leaves.tint_for_face(face);
+            assert_eq!(tint.tint_rgb, colors.foliage, "{face:?}");
+            assert!(tint.tinted, "{face:?}");
+        }
+        assert_eq!(tinted_leaves.layer, BlockRenderLayer::Cutout);
+
+        let water_entry = PaletteEntry::Runtime(VANILLA_WATER);
+        let water = visuals.resolve(&water_entry);
+        let tinted_water = visuals.apply_biome_tint(&water_entry, water, colors);
+        for face in Face::ALL {
+            let tint = tinted_water.tint_for_face(face);
+            assert_eq!(tint.tint_rgb, colors.water, "{face:?}");
+            assert!(tint.tinted, "{face:?}");
+        }
+        assert_eq!(tinted_water.layer, BlockRenderLayer::Translucent);
+
+        let stone_entry = PaletteEntry::Runtime(VANILLA_STONE);
+        let stone = visuals.resolve(&stone_entry);
+        assert_eq!(visuals.apply_biome_tint(&stone_entry, stone, colors), stone);
+        let unknown_entry = PaletteEntry::Runtime(99_999);
+        let unknown = visuals.resolve(&unknown_entry);
+        assert_eq!(
+            visuals.apply_biome_tint(&unknown_entry, unknown, colors),
+            unknown
+        );
+        let persistent_entry = PaletteEntry::Persistent(BTreeMap::new());
+        let persistent = visuals.resolve(&persistent_entry);
+        assert_eq!(
+            visuals.apply_biome_tint(&persistent_entry, persistent, colors),
+            persistent
         );
     }
 

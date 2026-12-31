@@ -21,7 +21,7 @@ pub mod vertex;
 pub use frustum::{Aabb3f, Frustum, Plane};
 pub use mesher::{
     BlockRenderInfo, BlockRenderLayer, BlockShape, BoxModel, MAX_MODEL_BOXES, ModelBox,
-    SubChunkMesh, SubChunkNeighbors, mesh_subchunk,
+    SubChunkMesh, SubChunkNeighbors, mesh_subchunk, mesh_subchunk_with_tint,
 };
 pub use vertex::{
     COORD_UNITS_PER_BLOCK, FLAG_CUTOUT, FLAG_TINTED, FLAG_TRANSLUCENT, Face, MAX_COORD_UNITS,
