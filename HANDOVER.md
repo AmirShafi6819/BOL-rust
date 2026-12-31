@@ -1,9 +1,9 @@
-# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-005` (`M2-001`..`M2-005` merged); `M2-006` in review
+# HANDOVER — M1 complete except live BDS (`M1-006` blocked); M2 integrated through `M2-006` (`M2-001`..`M2-006` merged)
 
 **Date:** 2026-12-31
-**Main verified at:** `d01bbed` (M2-005 merge; 11-stage `tools/verify.sh` passed on merged `main` in 83s, 456 tests; log `/tmp/verify-main-m2-005.log`; docs sync merged as `b000c62`)
+**Main verified at:** `8373271` (M2-006 merge; 11-stage `tools/verify.sh` passed on merged `main` in 97s, 466 tests; log `/tmp/verify-main-m2-006.log`)
 **Working branch convention:** feature branch + PR only; never commit directly to `main`.
-**Active branch:** `feat/m2-006-non-cube-block-models` (M2-006: sub-block vertex precision and non-cube block shapes; in review).
+**Active branch:** none — `main` is green at `8373271`; next feature branch from `main` for biome tint/lighting/fluids and non-cube follow-ups.
 
 ## 1. What is done and verified
 
@@ -117,13 +117,14 @@
 - **Docs/evidence:** `EV-064`, `M2-005` (`INTEGRATED`), parity `SYS-08`, `PROGRESS`.
 - **Limitations:** clean-room daylight sky/fog only (no weather/time-of-day/biome sky blending yet); non-cube block models/states, biome tint/lighting/fluids, and dense-scene upload pacing remain follow-ups.
 
-### M2-006: Sub-block vertex precision and non-cube block shapes (branch `feat/m2-006-non-cube-block-models`, in review)
+### M2-006: Sub-block vertex precision and non-cube block shapes (merged, PR #77)
+- **Merge:** `feat/m2-006-non-cube-block-models` merged as PR #77 (`8373271`) after two review rounds (Round 1 recognized copper double slabs as full cubes and fixed closed-door edges from facing with hinge-driven open rotation; Round 2 clean); CI green; full 11-stage `tools/verify.sh` passed on branch (105s, 466 tests) and merged `main` (97s, 466 tests).
 - **Vertex layout:** `PackedChunkVertex` stays 12 bytes (`3 x u32`) but stores `x:9 | y:9 | z:9 | face:3 | ao:2` in 1/16-block units (`0..=256`), with `uv_corner:2`, `block_light:4`, and `sky_light:4` in the high `flags` word; `pack` remains the block-corner (`0..=16`) wrapper while `pack_units`/`pos_units` expose sub-block precision. The shader divides decoded coordinates by `16.0`; translucent sorting divides `pos_units` by `16.0`.
 - **Mesher:** `BlockShape::{Cube, Cross, Boxes(BoxModel)}` (up to 6 `ModelBox` cuboids in 1/16 units) on `BlockRenderInfo`; emits double-sided crossed planes for plants, closed cuboids for box models, culls box boundary faces only against opaque cubes, preserves full cube faces next to non-cube neighbors, and computes AO only from opaque cubes.
 - **Client shapes:** state-driven resolution for slabs (`minecraft:vertical_half` bottom/top; `*_double_slab` and copper `double_cut_copper_slab` names cube), stairs (`weirdo_direction` 0=East/1=West/2=South/3=North, `upside_down_bit`), cross plants/flowers/saplings/crops, carpets (1/16 high), snow layers (`height` 0..7 -> 2..16/16, 7 cube), doors (`direction` 0=South/1=West/2=North/3=East; closed edge derived from facing, `door_hinge_bit` selects open rotation, `open_bit`) and trapdoors (`direction`/`open_bit`/`upside_down_bit`) as 3/16-thick plates; cutout layer for cross/door/trapdoor; legacy texture alias mapping for modern names.
 - **Review hardening (Round 1):** all `double_cut_copper_slab` variants recognized as full cubes; closed door panels derive their edge from facing while `door_hinge_bit` only selects the open rotation, with tests for every direction and both hinge values.
-- **Tests:** `bol-mesh` 17 (+4: 1/16 roundtrip/clamp, slab box precision, non-cube neighbor culling, cross planes); `bol-client` 67 lib (+6 shape/alias tests) + 6 `run_smoke` + 4 `server_smoke` = 77 (ignored local test resolves 38/38 non-cube tiles from local `1.21.51.1` data; fern/sugar-cane excluded because their aliases reference undecoded TGA files); real-window `renderer_api` adds a bottom-half slab capture (9 frames). Full 11-stage `tools/verify.sh` passed on branch (105s, 466 tests; log `/tmp/verify-m2-006-round1.log`).
-- **Docs/evidence:** `EV-065`, `M2-006`, parity `SYS-08`, `PROGRESS`.
+- **Tests:** `bol-mesh` 17 (+4: 1/16 roundtrip/clamp, slab box precision, non-cube neighbor culling, cross planes); `bol-client` 67 lib (+6 shape/alias tests) + 6 `run_smoke` + 4 `server_smoke` = 77 (ignored local test resolves 38/38 non-cube tiles from local `1.21.51.1` data; fern/sugar-cane excluded because their aliases reference undecoded TGA files); real-window `renderer_api` adds a bottom-half slab capture (9 frames). Full 11-stage `tools/verify.sh` passed on branch (105s, 466 tests; log `/tmp/verify-m2-006-round1.log`) and on merged `main` (97s, 466 tests; log `/tmp/verify-main-m2-006.log`).
+- **Docs/evidence:** `EV-065`, `M2-006` (`INTEGRATED`), parity `SYS-08`, `PROGRESS`.
 - **Limitations:** partial-face UVs stretch the full tile (no UV crop yet); fences/walls/panes/torches/buttons/levers remain cubes; closed door panels derive their edge from facing (hinge selects open rotation) while trapdoor open-edge orientation is a clean-room approximation; TGA terrain textures are not decoded; no official-client visual comparison.
 
 ## 2. Milestone status
@@ -131,7 +132,7 @@
 | Milestone | Status |
 | :--- | :--- |
 | M1 — Official BDS connect/login/encryption/packs/StartGame/persist connection | **In progress (only M1-006 blocked)**: `M1-001` merged; `M1-002` merged; `M1-003` merged (PR #58); `M1-004` merged (PR #60); `M1-007` merged (PR #62); `M1-005` merged (PR #64; live account sign-in pending); `M1-008` merged (PR #67, security cookie + negative GUID); `M1-006` blocked on official BDS |
-| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas merged (PR #73); `M2-005` sky clear color, directional face shading, and linear distance fog merged (PR #75); `M2-006` sub-block vertex precision and non-cube block shapes (slabs/stairs/cross plants/carpets/snow layers/doors/trapdoors) in review; next: biome tint/lighting/fluids and non-cube follow-ups (fences/walls/panes/torches, partial-face UV crop) |
+| M2 — Server chunk streaming/render, block states, models, biome colors, lighting, fluids, sky | **In progress**: `M2-001` server `LevelChunk` streaming, network chunk decode (PMMP `5.24.0` framing), bounded client store merged (PR #53); `M2-002` runtime vanilla game-data loading + dynamic terrain atlas merged (PR #70); `M2-003` streamed server-chunk rendering with built-in verified protocol-766 block registry + active game-data atlas merged (PR #71); `M2-004` CLI/server pack layering into the dynamic game-data atlas merged (PR #73); `M2-005` sky clear color, directional face shading, and linear distance fog merged (PR #75); `M2-006` sub-block vertex precision and non-cube block shapes (slabs/stairs/cross plants/carpets/snow layers/doors/trapdoors) merged (PR #77); next: biome tint/lighting/fluids and non-cube follow-ups (fences/walls/panes/torches, partial-face UV crop) |
 | M3 — Movement/collision/swimming/climbing/camera/server corrections | Not started |
 | M4 — Breaking/placing/interaction/HUD/inventory/containers/crafting/chat/commands/forms | Not started |
 | M5 — Entities/models/animations/combat/effects/vehicles/particles/weather/audio | Not started |
@@ -154,7 +155,7 @@ Parity report: 0 / 17 matrix rows are `Verified` (0%) — no live official-serve
 
 ## 4. Exact next task
 
-1. **Merge `M2-006` then next M2 increment — biome tint/lighting/fluids + non-cube follow-ups**: merge `feat/m2-006-non-cube-block-models` after CI/review, then add biome tint/lighting/fluids plus non-cube follow-ups (fence/wall/pane neighbor connections, torches/buttons/levers, partial-face UV crop, TGA texture decoding) and optional dense-scene upload pacing (`RSK-010`).
+1. **Next M2 increment — biome tint/lighting/fluids + non-cube follow-ups**: add biome tint/lighting/fluids plus non-cube follow-ups (fence/wall/pane neighbor connections, torches/buttons/levers, partial-face UV crop, TGA texture decoding) and optional dense-scene upload pacing (`RSK-010`).
 2. **`M1-006` — Official BDS `1.21.51`/`1.21.50` live acceptance** once a legitimate BDS server is supplied; capture real `LevelChunk` payloads to confirm network framing/heightmap/sentinel semantics plus pack transfer/`StartGame`/persistence evidence (offline and online mode).
 3. **M1-005 live sign-in / `UNK-013`**: ask the user to complete Microsoft device-code sign-in with their legitimate account when needed; retry `play.rlmc.ir:19132` when UDP path is reachable and investigate the third-party pack-chunk stall/auth1 disconnect without bypassing auth.
 4. For every PR: run `cargo fmt --all -- --check`, `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings`, `CARGO_BUILD_JOBS=2 cargo test --workspace`, feature-gated `bol-world` checks, and full `tools/verify.sh` on updated `main` after merge.
