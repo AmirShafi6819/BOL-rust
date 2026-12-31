@@ -11,14 +11,16 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{
+    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bol_session::{
     AuthError, AuthTitle, ClientConnection, ConnectionConfig, ConnectionEvent, DeviceCodePrompt,
-    DownloadedResourcePack, GameSessionEvent, LevelChunk, OnlineAuthMaterial, OnlineAuthenticator,
-    TargetVersion,
+    DownloadedResourcePack, GameSessionEvent, GameSessionPhase, LevelChunk, OnlineAuthMaterial,
+    OnlineAuthenticator, TargetVersion,
 };
 
 /// Initial delay before retrying a failed connection attempt.
@@ -27,6 +29,20 @@ pub const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Maximum time one connected poll may block before checking for shutdown.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Maximum queued outbound commands from the UI thread (bounded memory).
+pub const MAX_PENDING_COMMANDS: usize = 64;
+/// Maximum commands applied in one connected loop iteration before polling.
+pub const MAX_COMMANDS_PER_ITERATION: usize = 16;
+/// Maximum packets accepted in one [`ServerCommand::SendPackets`] batch.
+pub const MAX_PACKETS_PER_COMMAND: usize = 64;
+
+/// Outbound command sent from the UI thread to the connection worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerCommand {
+    /// Wrap and send these serialized protocol packets on the active
+    /// connection (only while the session is in [`GameSessionPhase::Playing`]).
+    SendPackets(Vec<Vec<u8>>),
+}
 
 /// Status message emitted by the background server-connection worker.
 #[derive(Debug, Clone, PartialEq)]
@@ -230,11 +246,102 @@ fn format_connection_event(attempt: u32, event: &ConnectionEvent) -> String {
             GameSessionEvent::PlayerSpawn => {
                 format!("bol-client: server: [attempt {attempt}] player spawned; now playing")
             }
+            GameSessionEvent::UpdateBlock(update) => format!(
+                "bol-client: server: [attempt {attempt}] UpdateBlock ({}, {}, {}) -> runtime_id {}",
+                update.position.x,
+                update.position.y,
+                update.position.z,
+                update.new_block_runtime_id
+            ),
+            GameSessionEvent::SetTime(time) => {
+                format!("bol-client: server: [attempt {attempt}] SetTime {time}")
+            }
+            GameSessionEvent::CorrectPlayerMovePrediction(correction) => format!(
+                "bol-client: server: [attempt {attempt}] move correction to ({:.2}, {:.2}, {:.2}) tick {}",
+                correction.position[0],
+                correction.position[1],
+                correction.position[2],
+                correction.tick
+            ),
+            GameSessionEvent::Text(text) => format!(
+                "bol-client: server: [attempt {attempt}] text ({:?}): {}",
+                text.text_type,
+                log_excerpt(&text.message, 120)
+            ),
+            GameSessionEvent::ContainerOpen(open) => format!(
+                "bol-client: server: [attempt {attempt}] ContainerOpen window={} type={} pos=({}, {}, {})",
+                open.window_id,
+                open.container_type,
+                open.container_position.x,
+                open.container_position.y,
+                open.container_position.z
+            ),
+            GameSessionEvent::ContainerClose(close) => format!(
+                "bol-client: server: [attempt {attempt}] ContainerClose window={} type={}",
+                close.window_id, close.container_type
+            ),
+            GameSessionEvent::SetTitle(title) => format!(
+                "bol-client: server: [attempt {attempt}] SetTitle action={} text={}",
+                title.action_type,
+                log_excerpt(&title.text, 120)
+            ),
+            GameSessionEvent::ModalFormRequest(form) => format!(
+                "bol-client: server: [attempt {attempt}] ModalFormRequest id={} ({} JSON bytes)",
+                form.form_id,
+                form.form_data.len()
+            ),
+            GameSessionEvent::ToastRequest(toast) => format!(
+                "bol-client: server: [attempt {attempt}] ToastRequest title={} message={}",
+                log_excerpt(&toast.title, 60),
+                log_excerpt(&toast.message, 120)
+            ),
+            GameSessionEvent::InventoryContent(content) => format!(
+                "bol-client: server: [attempt {attempt}] InventoryContent window={} slots={}",
+                content.window_id,
+                content.items.len()
+            ),
+            GameSessionEvent::InventorySlot(slot) => format!(
+                "bol-client: server: [attempt {attempt}] InventorySlot window={} slot={}",
+                slot.window_id, slot.inventory_slot
+            ),
+            GameSessionEvent::ContainerSetData(data) => format!(
+                "bol-client: server: [attempt {attempt}] ContainerSetData window={} property={} value={}",
+                data.window_id, data.property, data.value
+            ),
+            GameSessionEvent::CraftingData(recipes) => format!(
+                "bol-client: server: [attempt {attempt}] CraftingData recipes={}",
+                recipes.recipes_with_type_ids.len()
+            ),
+            GameSessionEvent::ItemStackResponse(response) => format!(
+                "bol-client: server: [attempt {attempt}] ItemStackResponse entries={}",
+                response.responses.len()
+            ),
+            GameSessionEvent::CommandOutput(output) => format!(
+                "bol-client: server: [attempt {attempt}] CommandOutput origin={} type={} success={} messages={}",
+                output.origin.origin,
+                output.output_type,
+                output.success_count,
+                output.output_messages.len()
+            ),
         },
         ConnectionEvent::Disconnected { reason } => {
             format!("bol-client: server: [attempt {attempt}] disconnected: {reason}")
         }
     }
+}
+
+fn log_excerpt(text: &str, max_chars: usize) -> String {
+    let mut excerpt: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        excerpt.push_str("...");
+    }
+    excerpt
+}
+
+/// Discards every queued outbound command (used on reconnect attempts and
+/// whenever the active connection is not yet in the playing phase).
+fn discard_pending_commands(commands: &Receiver<ServerCommand>) {
+    while commands.try_recv().is_ok() {}
 }
 
 type OnlineAuthRunner = Box<
@@ -248,6 +355,7 @@ type OnlineAuthRunner = Box<
 /// Handle to a running background server-connection worker.
 pub struct ServerWorker {
     receiver: Receiver<ServerMessage>,
+    commands: SyncSender<ServerCommand>,
     shutdown: Option<Sender<()>>,
     cancel_auth: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -275,13 +383,17 @@ impl ServerWorker {
         wake: Box<dyn Fn() + Send + 'static>,
     ) -> io::Result<Self> {
         let (message_tx, message_rx) = mpsc::channel();
+        let (command_tx, command_rx) = sync_channel(MAX_PENDING_COMMANDS);
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let cancel_auth = Arc::new(AtomicBool::new(false));
         let handle = thread::Builder::new()
             .name("bol-server-connection".to_string())
-            .spawn(move || run_connection_loop(config, message_tx, shutdown_rx, wake))?;
+            .spawn(move || {
+                run_connection_loop(config, message_tx, command_rx, shutdown_rx, wake);
+            })?;
         Ok(Self {
             receiver: message_rx,
+            commands: command_tx,
             shutdown: Some(shutdown_tx),
             cancel_auth,
             handle: Some(handle),
@@ -319,6 +431,7 @@ impl ServerWorker {
         wake: Box<dyn Fn() + Send + 'static>,
     ) -> io::Result<Self> {
         let (message_tx, message_rx) = mpsc::channel();
+        let (command_tx, command_rx) = sync_channel(MAX_PENDING_COMMANDS);
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let cancel_auth = Arc::new(AtomicBool::new(false));
         let cancel_for_worker = cancel_auth.clone();
@@ -330,12 +443,14 @@ impl ServerWorker {
                     authenticate,
                     cancel_for_worker,
                     message_tx,
+                    command_rx,
                     shutdown_rx,
                     wake,
                 );
             })?;
         Ok(Self {
             receiver: message_rx,
+            commands: command_tx,
             shutdown: Some(shutdown_tx),
             cancel_auth,
             handle: Some(handle),
@@ -346,6 +461,21 @@ impl ServerWorker {
     #[must_use]
     pub fn try_recv(&self) -> Option<ServerMessage> {
         self.receiver.try_recv().ok()
+    }
+
+    /// Queues outbound protocol packets for the active connection without
+    /// blocking. Returns `false` when the bounded command queue is full,
+    /// the worker has stopped, the batch is empty/too large, or the session
+    /// is not yet in the playing phase (the worker discards non-playing
+    /// commands as soon as it observes them).
+    pub fn send_packets(&self, packets: Vec<Vec<u8>>) -> bool {
+        if packets.is_empty() || packets.len() > MAX_PACKETS_PER_COMMAND {
+            return false;
+        }
+        match self.commands.try_send(ServerCommand::SendPackets(packets)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
     }
 
     /// Requests shutdown, waits for the worker to disconnect, and joins it.
@@ -373,6 +503,7 @@ fn run_online_worker(
     authenticate: OnlineAuthRunner,
     cancel_auth: Arc<AtomicBool>,
     messages: Sender<ServerMessage>,
+    commands: Receiver<ServerCommand>,
     shutdown: Receiver<()>,
     wake: Box<dyn Fn() + Send + 'static>,
 ) {
@@ -413,7 +544,7 @@ fn run_online_worker(
                     return;
                 }
             };
-            run_connection_loop(config, messages, shutdown, wake);
+            run_connection_loop(config, messages, commands, shutdown, wake);
         }
         Err(AuthError::Cancelled) => finish_auth_shutdown(&messages, &wake),
         Err(error) => {
@@ -452,6 +583,7 @@ fn connecting_message(config: &ConnectionConfig, attempt: u32) -> ServerMessage 
 fn run_connection_loop(
     config: ConnectionConfig,
     messages: Sender<ServerMessage>,
+    commands: Receiver<ServerCommand>,
     shutdown: Receiver<()>,
     wake: Box<dyn Fn() + Send + 'static>,
 ) {
@@ -462,6 +594,9 @@ fn run_connection_loop(
             finish_shutdown(None, &messages, &wake);
             return;
         }
+        // Stale commands queued for a previous attempt must never be sent on
+        // a new connection.
+        discard_pending_commands(&commands);
         attempt = attempt.saturating_add(1);
         if !send_message(&messages, &wake, connecting_message(&config, attempt)) {
             return;
@@ -470,6 +605,7 @@ fn run_connection_loop(
         let mut connection = match ClientConnection::connect(config.clone()) {
             Ok(connection) => connection,
             Err(error) => {
+                discard_pending_commands(&commands);
                 if !send_message(
                     &messages,
                     &wake,
@@ -494,6 +630,28 @@ fn run_connection_loop(
             if shutdown_requested(&shutdown) {
                 finish_shutdown(Some(&mut connection), &messages, &wake);
                 return;
+            }
+            if let Some(error) = apply_connection_commands(&mut connection, &commands) {
+                discard_pending_commands(&commands);
+                connection.disconnect();
+                let delay = retry_delay;
+                retry_delay = next_retry_delay(retry_delay);
+                if !send_message(
+                    &messages,
+                    &wake,
+                    ServerMessage::AttemptFailed {
+                        attempt,
+                        error,
+                        retry_in: delay,
+                    },
+                ) {
+                    return;
+                }
+                if wait_for_shutdown(&shutdown, delay) {
+                    finish_shutdown(None, &messages, &wake);
+                    return;
+                }
+                break;
             }
             match connection.poll(POLL_INTERVAL) {
                 Ok(events) => {
@@ -532,6 +690,7 @@ fn run_connection_loop(
                         return;
                     }
                     if disconnected {
+                        discard_pending_commands(&commands);
                         let delay = retry_delay;
                         retry_delay = next_retry_delay(retry_delay);
                         if !send_message(
@@ -552,6 +711,7 @@ fn run_connection_loop(
                     }
                 }
                 Err(error) => {
+                    discard_pending_commands(&commands);
                     connection.disconnect();
                     let delay = retry_delay;
                     retry_delay = next_retry_delay(retry_delay);
@@ -575,6 +735,35 @@ fn run_connection_loop(
             }
         }
     }
+}
+
+/// Applies at most [`MAX_COMMANDS_PER_ITERATION`] queued outbound commands.
+/// Commands are discarded while the session is not yet in
+/// [`GameSessionPhase::Playing`]. Returns the first send error as a
+/// human-readable string so the caller can reconnect.
+fn apply_connection_commands(
+    connection: &mut ClientConnection,
+    commands: &Receiver<ServerCommand>,
+) -> Option<String> {
+    if connection.game_phase() != GameSessionPhase::Playing {
+        discard_pending_commands(commands);
+        return None;
+    }
+    for _ in 0..MAX_COMMANDS_PER_ITERATION {
+        let command = match commands.try_recv() {
+            Ok(command) => command,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        };
+        match command {
+            ServerCommand::SendPackets(packets) => {
+                let refs: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
+                if let Err(error) = connection.send_packets(&refs) {
+                    return Some(error.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn finish_shutdown(
@@ -623,6 +812,7 @@ fn next_retry_delay(current: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bol_protocol::{TextPacket, TextType, UBlockPos, UpdateBlock};
     use std::time::Instant;
 
     #[test]
@@ -733,6 +923,56 @@ mod tests {
             format_server_message(&ServerMessage::DisconnectedCleanly),
             "bol-client: server: disconnected cleanly"
         );
+    }
+
+    #[test]
+    fn formats_gameplay_events_and_excerpts() {
+        let update = format_server_message(&ServerMessage::Event {
+            attempt: 3,
+            event: ConnectionEvent::Game(GameSessionEvent::UpdateBlock(Box::new(UpdateBlock {
+                position: UBlockPos::new(4, 65, -6),
+                new_block_runtime_id: 17,
+                flags: 0,
+                layer: 0,
+            }))),
+        });
+        assert_eq!(
+            update,
+            "bol-client: server: [attempt 3] UpdateBlock (4, 65, -6) -> runtime_id 17"
+        );
+        let time = format_server_message(&ServerMessage::Event {
+            attempt: 1,
+            event: ConnectionEvent::Game(GameSessionEvent::SetTime(6000)),
+        });
+        assert_eq!(time, "bol-client: server: [attempt 1] SetTime 6000");
+        let text = format_server_message(&ServerMessage::Event {
+            attempt: 1,
+            event: ConnectionEvent::Game(GameSessionEvent::Text(Box::new(TextPacket {
+                text_type: TextType::Raw,
+                needs_translation: false,
+                source_name: String::new(),
+                message: "x".repeat(200),
+                parameters: Vec::new(),
+                xuid: String::new(),
+                platform_chat_id: String::new(),
+                filtered_message: String::new(),
+            }))),
+        });
+        assert!(text.ends_with(&format!("{}...", "x".repeat(120))));
+        assert!(!text.contains(&"x".repeat(121)));
+        assert_eq!(log_excerpt("abc", 3), "abc");
+        assert_eq!(log_excerpt("abcd", 3), "abc...");
+    }
+
+    #[test]
+    fn send_packets_enforces_batch_bounds_and_queue_capacity() {
+        let config = ConnectionConfig::offline("127.0.0.1:notaport", "QueueTester");
+        let worker = ServerWorker::spawn(config, Box::new(|| {})).expect("spawn worker");
+        assert!(!worker.send_packets(Vec::new()));
+        let too_many = vec![vec![0u8; 1]; MAX_PACKETS_PER_COMMAND + 1];
+        assert!(!worker.send_packets(too_many));
+        // A single valid batch is accepted while the worker is running.
+        assert!(worker.send_packets(vec![vec![1, 2, 3]]));
     }
 
     #[test]

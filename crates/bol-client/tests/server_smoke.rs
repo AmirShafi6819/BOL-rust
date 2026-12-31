@@ -648,6 +648,10 @@ stderr={stderr}",
         output.status
     );
     assert!(report.chunk_sent, "fake server must stream a chunk");
+    assert!(
+        report.player_auth_inputs_received > 0,
+        "client must send PlayerAuthInput after spawning into the server world"
+    );
     for expected in [
         "bol-client: block registry: 15162 palette entries (15162 vanilla, 0 custom; hashed_ids=false;",
         "received 1 chunk packet(s)",

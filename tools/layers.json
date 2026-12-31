@@ -101,7 +101,11 @@
         "bol-world",
         "bol-assets",
         "bol-core",
-        "bol-session"
+        "bol-session",
+        "bol-physics",
+        "bol-protocol",
+        "bol-nbt",
+        "serde_json"
       ]
     }
   }

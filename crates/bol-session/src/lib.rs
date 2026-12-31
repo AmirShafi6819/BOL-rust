@@ -31,15 +31,20 @@ use base64::engine::general_purpose::STANDARD;
 use bol_auth::{OfflineLoginRequest, build_offline_login, verify_es384_jwt};
 use bol_codec::{ByteReader, PacketHeader};
 use bol_protocol::{
-    BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, DISCONNECT_ID, Disconnect, LEVEL_CHUNK_ID, Login,
-    MAX_RESOURCE_PACK_CHUNK_BYTES, NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID,
+    BatchCodec, BedrockCipher, CHUNK_RADIUS_UPDATED_ID, COMMAND_OUTPUT_ID, CONTAINER_CLOSE_ID,
+    CONTAINER_OPEN_ID, CONTAINER_SET_DATA_ID, CORRECT_PLAYER_MOVE_PREDICTION_ID, CRAFTING_DATA_ID,
+    ChunkRadiusUpdated, ClientToServerHandshake, CommandOutput, ContainerClose, ContainerOpen,
+    ContainerSetData, CorrectPlayerMovePrediction, CraftingData, DISCONNECT_ID, Disconnect,
+    INVENTORY_CONTENT_ID, INVENTORY_SLOT_ID, ITEM_STACK_RESPONSE_ID, InventoryContent,
+    InventorySlot, ItemStackResponsePacket, LEVEL_CHUNK_ID, Login, MAX_RESOURCE_PACK_CHUNK_BYTES,
+    MODAL_FORM_REQUEST_ID, ModalFormRequest, NETWORK_SETTINGS_ID, NetworkSettings, PLAY_STATUS_ID,
     PlayStatus, ProtocolError, RESOURCE_PACK_CHUNK_DATA_ID, RESOURCE_PACK_DATA_INFO_ID,
     RESOURCE_PACK_STACK_ID, RESOURCE_PACKS_INFO_ID, RequestChunkRadius, RequestNetworkSettings,
     ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
     ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SERVER_TO_CLIENT_HANDSHAKE_ID, START_GAME_ID, ServerToClientHandshake,
-    SetLocalPlayerAsInitialized,
+    SERVER_TO_CLIENT_HANDSHAKE_ID, SET_TIME_ID, SET_TITLE_ID, START_GAME_ID,
+    ServerToClientHandshake, SetLocalPlayerAsInitialized, SetTime, SetTitle, TEXT_ID,
+    TOAST_REQUEST_ID, TextPacket, ToastRequest, UPDATE_BLOCK_ID, UpdateBlock,
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -210,6 +215,36 @@ pub enum GameSessionEvent {
     StartGame(Box<StartGame>),
     /// Server sent `PlayStatus::PlayerSpawn`; the client is now playing.
     PlayerSpawn,
+    /// Server sent a single block update (`0x15`).
+    UpdateBlock(Box<UpdateBlock>),
+    /// Server sent world time (`0x0A`).
+    SetTime(i32),
+    /// Server sent an authoritative movement correction (`0xA1`).
+    CorrectPlayerMovePrediction(Box<CorrectPlayerMovePrediction>),
+    /// Server sent chat, system, or translated text (`0x09`).
+    Text(Box<TextPacket>),
+    /// Server opened a container window (`0x2E`).
+    ContainerOpen(ContainerOpen),
+    /// Server closed a container window (`0x2F`).
+    ContainerClose(ContainerClose),
+    /// Server sent title/subtitle/actionbar text (`0x58`).
+    SetTitle(Box<SetTitle>),
+    /// Server sent a modal/form request (`0x64`).
+    ModalFormRequest(Box<ModalFormRequest>),
+    /// Server sent a toast notification (`0xBA`).
+    ToastRequest(Box<ToastRequest>),
+    /// Server sent full container contents (`0x31`).
+    InventoryContent(Box<InventoryContent>),
+    /// Server updated one inventory slot (`0x32`).
+    InventorySlot(Box<InventorySlot>),
+    /// Server updated container property data (`0x33`).
+    ContainerSetData(ContainerSetData),
+    /// Server sent crafting recipes (`0x34`).
+    CraftingData(Box<CraftingData>),
+    /// Server answered item stack requests (`0x94`).
+    ItemStackResponse(Box<ItemStackResponsePacket>),
+    /// Server sent command output (`0x4F`).
+    CommandOutput(Box<CommandOutput>),
 }
 
 /// Outgoing batches and protocol events produced by one incoming game payload.
@@ -672,6 +707,152 @@ impl GameClientSession {
                     self.chunk_bytes = next_bytes;
                     self.chunks.push(chunk);
                 }
+                UPDATE_BLOCK_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::UpdateBlock(Box::new(
+                        UpdateBlock::decode(&pkt)?,
+                    )));
+                }
+                SET_TIME_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::SetTime(SetTime::decode(&pkt)?.time));
+                }
+                CORRECT_PLAYER_MOVE_PREDICTION_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::CorrectPlayerMovePrediction(Box::new(
+                        CorrectPlayerMovePrediction::decode(&pkt)?,
+                    )));
+                }
+                TEXT_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::Text(Box::new(TextPacket::decode(&pkt)?)));
+                }
+                CONTAINER_OPEN_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::ContainerOpen(ContainerOpen::decode(
+                        &pkt,
+                    )?));
+                }
+                CONTAINER_CLOSE_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::ContainerClose(ContainerClose::decode(
+                        &pkt,
+                    )?));
+                }
+                SET_TITLE_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::SetTitle(Box::new(SetTitle::decode(
+                        &pkt,
+                    )?)));
+                }
+                MODAL_FORM_REQUEST_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::ModalFormRequest(Box::new(
+                        ModalFormRequest::decode(&pkt)?,
+                    )));
+                }
+                TOAST_REQUEST_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::ToastRequest(Box::new(
+                        ToastRequest::decode(&pkt)?,
+                    )));
+                }
+                INVENTORY_CONTENT_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::InventoryContent(Box::new(
+                        InventoryContent::decode(&pkt)?,
+                    )));
+                }
+                INVENTORY_SLOT_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::InventorySlot(Box::new(
+                        InventorySlot::decode(&pkt)?,
+                    )));
+                }
+                CONTAINER_SET_DATA_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::ContainerSetData(
+                        ContainerSetData::decode(&pkt)?,
+                    ));
+                }
+                CRAFTING_DATA_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::CraftingData(Box::new(
+                        CraftingData::decode(&pkt)?,
+                    )));
+                }
+                ITEM_STACK_RESPONSE_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::ItemStackResponse(Box::new(
+                        ItemStackResponsePacket::decode(&pkt)?,
+                    )));
+                }
+                COMMAND_OUTPUT_ID
+                    if matches!(
+                        self.phase,
+                        GameSessionPhase::Spawning | GameSessionPhase::Playing
+                    ) =>
+                {
+                    events.push(GameSessionEvent::CommandOutput(Box::new(
+                        CommandOutput::decode(&pkt)?,
+                    )));
+                }
                 _ => {}
             }
         }
@@ -1014,7 +1195,10 @@ mod tests {
     use super::*;
     use bol_auth::sign_es384_jwt;
     use bol_codec::CompressionAlgorithm;
-    use bol_protocol::{TexturePackInfo, resource_pack_type};
+    use bol_protocol::{
+        CommandOrigin, CommandOutputMessage, ContainerUiId, FullContainerName, ItemStack,
+        ItemStackWrapper, TextType, TexturePackInfo, UBlockPos, resource_pack_type,
+    };
     use serde::Serialize;
 
     fn encrypted_session_before_packs() -> (GameClientSession, BatchCodec) {
@@ -1304,6 +1488,166 @@ mod tests {
         let drained = client.take_chunks();
         assert_eq!(drained.len(), 1);
         assert_eq!(client.pending_chunk_bytes(), 0);
+
+        // 11. Verified M3/M4 server events are decoded in Playing phase.
+        let time = SetTime { time: 4321 };
+        let update = UpdateBlock {
+            position: UBlockPos::new(1, 64, -2),
+            new_block_runtime_id: 99,
+            flags: 3,
+            layer: 0,
+        };
+        let correction = CorrectPlayerMovePrediction {
+            prediction_type: 0,
+            position: [1.0, 65.0, 2.0],
+            delta: [0.0, 0.0, 0.0],
+            vehicle_rotation: None,
+            vehicle_angular_velocity: None,
+            on_ground: true,
+            tick: 7,
+        };
+        let text = TextPacket {
+            text_type: TextType::Raw,
+            needs_translation: false,
+            source_name: String::new(),
+            message: "hello".into(),
+            parameters: Vec::new(),
+            xuid: String::new(),
+            platform_chat_id: String::new(),
+            filtered_message: String::new(),
+        };
+        let container_open = ContainerOpen {
+            window_id: 2,
+            container_type: 0,
+            container_position: UBlockPos::new(1, 64, -2),
+            container_entity_unique_id: -1,
+        };
+        let container_close = ContainerClose {
+            window_id: 2,
+            container_type: 0,
+            server_side: true,
+        };
+        let title = SetTitle {
+            action_type: 2,
+            text: "Title".into(),
+            fade_in_duration: 10,
+            remain_duration: 40,
+            fade_out_duration: 10,
+            xuid: String::new(),
+            platform_online_id: String::new(),
+            filtered_message: String::new(),
+        };
+        let form = ModalFormRequest {
+            form_id: 7,
+            form_data: "{\"type\":\"form\"}".into(),
+        };
+        let toast = ToastRequest {
+            title: "T".into(),
+            message: "M".into(),
+        };
+        let set_data = ContainerSetData {
+            window_id: 2,
+            property: 1,
+            value: 5,
+        };
+        let content = InventoryContent {
+            window_id: 0,
+            items: vec![ItemStackWrapper::new(0, ItemStack::null())],
+            container_name: FullContainerName::new(ContainerUiId::INVENTORY),
+            storage: ItemStackWrapper::new(0, ItemStack::null()),
+        };
+        let output = CommandOutput {
+            origin: CommandOrigin {
+                origin: bol_protocol::command_origin::PLAYER,
+                uuid: [0; 16],
+                request_id: "req".into(),
+                player_unique_id: 0,
+            },
+            output_type: bol_protocol::command_output_type::LAST_OUTPUT,
+            success_count: 1,
+            output_messages: vec![CommandOutputMessage {
+                success: true,
+                message: "ok".into(),
+                parameters: vec![],
+            }],
+            data_set: String::new(),
+        };
+        let batch = server_batch
+            .encode_batch(&[
+                &time.encode(),
+                &update.encode(),
+                &correction.encode(),
+                &text.encode().unwrap(),
+                &container_open.encode(),
+                &container_close.encode(),
+                &title.encode().unwrap(),
+                &form.encode().unwrap(),
+                &toast.encode().unwrap(),
+                &set_data.encode(),
+                &content.encode().unwrap(),
+                &output.encode().unwrap(),
+            ])
+            .unwrap();
+        let outcome = client
+            .handle_game_payload_events(&batch, 1_700_000_009)
+            .unwrap();
+        assert_eq!(outcome.events.len(), 12);
+        assert_eq!(outcome.events[0], GameSessionEvent::SetTime(4321));
+        assert_eq!(
+            outcome.events[1],
+            GameSessionEvent::UpdateBlock(Box::new(update))
+        );
+        assert_eq!(
+            outcome.events[2],
+            GameSessionEvent::CorrectPlayerMovePrediction(Box::new(correction))
+        );
+        assert_eq!(outcome.events[3], GameSessionEvent::Text(Box::new(text)));
+        assert_eq!(
+            outcome.events[4],
+            GameSessionEvent::ContainerOpen(container_open)
+        );
+        assert_eq!(
+            outcome.events[5],
+            GameSessionEvent::ContainerClose(container_close)
+        );
+        assert_eq!(
+            outcome.events[6],
+            GameSessionEvent::SetTitle(Box::new(title))
+        );
+        assert_eq!(
+            outcome.events[7],
+            GameSessionEvent::ModalFormRequest(Box::new(form))
+        );
+        assert_eq!(
+            outcome.events[8],
+            GameSessionEvent::ToastRequest(Box::new(toast))
+        );
+        assert_eq!(
+            outcome.events[9],
+            GameSessionEvent::ContainerSetData(set_data)
+        );
+        assert_eq!(
+            outcome.events[10],
+            GameSessionEvent::InventoryContent(Box::new(content))
+        );
+        assert_eq!(
+            outcome.events[11],
+            GameSessionEvent::CommandOutput(Box::new(output))
+        );
+    }
+
+    #[test]
+    fn gameplay_events_are_ignored_before_spawning_or_playing() {
+        let (mut client, mut server_batch) = encrypted_session_before_packs();
+        assert_eq!(client.phase(), GameSessionPhase::NegotiatingPacks);
+        let batch = server_batch
+            .encode_batch(&[&SetTime { time: 10 }.encode()])
+            .unwrap();
+        let outcome = client
+            .handle_game_payload_events(&batch, 1_700_000_100)
+            .unwrap();
+        assert!(outcome.events.is_empty());
+        assert_eq!(client.phase(), GameSessionPhase::NegotiatingPacks);
     }
 
     #[test]

@@ -72,6 +72,8 @@ const VARIANT_STATE_VALUES: &[(&str, &[&str])] = &[
 #[derive(Debug, Clone)]
 pub(crate) struct BlockVisuals {
     entries: Vec<BlockRenderInfo>,
+    names: Vec<String>,
+    runtime_ids: Vec<i32>,
     by_hash: HashMap<i32, usize>,
     hashed_ids: bool,
     vanilla_entries: usize,
@@ -114,14 +116,24 @@ impl BlockVisuals {
         let custom_entries = custom.len();
         let vanilla_entries = vanilla.entries().len();
         let mut entries = Vec::with_capacity(vanilla_entries + custom_entries);
+        let mut names = Vec::with_capacity(vanilla_entries + custom_entries);
+        let mut runtime_ids = Vec::with_capacity(vanilla_entries + custom_entries);
         let mut by_hash = HashMap::new();
         let mut counters = VisualCounters::default();
+        let hashed_ids = start_game.block_network_ids_are_hashes;
         if custom.is_empty() {
             for (index, record) in vanilla.entries().iter().enumerate() {
                 let states = parse_state_text(record.states);
                 let (info, from_game_data) = resolve_block_info(record.name, &states, assets);
                 record_visual(&mut entries, info, from_game_data, &mut counters);
-                if start_game.block_network_ids_are_hashes {
+                names.push(format!("minecraft:{}", record.name));
+                let runtime_id = if hashed_ids {
+                    record.network_hash
+                } else {
+                    i32::try_from(index).unwrap_or(i32::MAX)
+                };
+                runtime_ids.push(runtime_id);
+                if hashed_ids {
                     by_hash.insert(record.network_hash, index);
                 }
             }
@@ -149,15 +161,24 @@ impl BlockVisuals {
             for (index, (name, states, network_hash, _)) in merged.iter().enumerate() {
                 let (info, from_game_data) = resolve_block_info(name, states, assets);
                 record_visual(&mut entries, info, from_game_data, &mut counters);
-                if start_game.block_network_ids_are_hashes {
+                names.push(name.clone());
+                let runtime_id = if hashed_ids {
+                    *network_hash
+                } else {
+                    i32::try_from(index).unwrap_or(i32::MAX)
+                };
+                runtime_ids.push(runtime_id);
+                if hashed_ids {
                     by_hash.insert(*network_hash, index);
                 }
             }
         }
         Self {
             entries,
+            names,
+            runtime_ids,
             by_hash,
-            hashed_ids: start_game.block_network_ids_are_hashes,
+            hashed_ids,
             vanilla_entries,
             custom_entries,
             game_data_resolved: counters.game_data_resolved,
@@ -173,15 +194,54 @@ impl BlockVisuals {
         let PaletteEntry::Runtime(runtime_id) = entry else {
             return BlockRenderInfo::AIR;
         };
-        let index = if self.hashed_ids {
-            self.by_hash.get(runtime_id).copied()
-        } else {
-            usize::try_from(*runtime_id).ok()
-        };
-        index
+        self.index_for_runtime(*runtime_id)
             .and_then(|index| self.entries.get(index))
             .copied()
             .unwrap_or(BlockRenderInfo::AIR)
+    }
+
+    fn index_for_runtime(&self, runtime_id: i32) -> Option<usize> {
+        if self.hashed_ids {
+            self.by_hash.get(&runtime_id).copied()
+        } else {
+            usize::try_from(runtime_id).ok()
+        }
+    }
+
+    /// Resolves a storage palette entry to its canonical block identifier
+    /// (with `minecraft:` namespace for runtime entries).
+    pub(crate) fn block_name<'a>(&'a self, entry: &'a PaletteEntry) -> Option<&'a str> {
+        match entry {
+            PaletteEntry::Runtime(runtime_id) => self
+                .index_for_runtime(*runtime_id)
+                .and_then(|index| self.names.get(index))
+                .map(String::as_str),
+            PaletteEntry::Persistent(map) => match map.get("name") {
+                Some(Tag::String(name)) => Some(name.as_str()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Returns the runtime block ID used for air in this palette, when known.
+    pub(crate) fn air_runtime_id(&self) -> Option<i32> {
+        let index = self.names.iter().position(|name| {
+            matches!(
+                name.strip_prefix("minecraft:").unwrap_or(name),
+                "air" | "cave_air" | "void_air"
+            )
+        })?;
+        self.runtime_ids.get(index).copied()
+    }
+
+    /// Whether a storage palette entry is an air block.
+    pub(crate) fn is_air(&self, entry: &PaletteEntry) -> bool {
+        self.block_name(entry).is_some_and(|name| {
+            matches!(
+                name.strip_prefix("minecraft:").unwrap_or(name),
+                "air" | "cave_air" | "void_air"
+            )
+        })
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -928,6 +988,44 @@ mod tests {
                 .layer,
             BlockRenderLayer::Air
         );
+    }
+
+    #[test]
+    fn block_names_and_air_ids_follow_active_palette() {
+        let indexed = BlockVisuals::from_start_game(&StartGame::default(), None);
+        assert_eq!(indexed.air_runtime_id(), Some(VANILLA_AIR));
+        assert!(indexed.is_air(&PaletteEntry::Runtime(VANILLA_AIR)));
+        assert_eq!(
+            indexed.block_name(&PaletteEntry::Runtime(VANILLA_STONE)),
+            Some("minecraft:stone")
+        );
+        assert!(!indexed.is_air(&PaletteEntry::Runtime(VANILLA_STONE)));
+        assert_eq!(indexed.block_name(&PaletteEntry::Runtime(99_999)), None);
+
+        let hashed = BlockVisuals::from_start_game(&start_game(Vec::new(), true), None);
+        let air_hash = canonical_block_state_hash("minecraft:air", &BTreeMap::new()).unwrap();
+        assert_ne!(air_hash, VANILLA_AIR);
+        assert_eq!(hashed.air_runtime_id(), Some(air_hash));
+        assert!(hashed.is_air(&PaletteEntry::Runtime(air_hash)));
+        assert_eq!(
+            hashed.block_name(&PaletteEntry::Runtime(air_hash)),
+            Some("minecraft:air")
+        );
+
+        let persistent_stone = PaletteEntry::Persistent(BTreeMap::from([(
+            "name".to_owned(),
+            Tag::String("minecraft:stone".to_owned()),
+        )]));
+        assert_eq!(
+            indexed.block_name(&persistent_stone),
+            Some("minecraft:stone")
+        );
+        assert!(!indexed.is_air(&persistent_stone));
+        let persistent_cave_air = PaletteEntry::Persistent(BTreeMap::from([(
+            "name".to_owned(),
+            Tag::String("minecraft:cave_air".to_owned()),
+        )]));
+        assert!(indexed.is_air(&persistent_cave_air));
     }
 
     #[test]

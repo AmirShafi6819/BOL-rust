@@ -21,11 +21,14 @@
 //!   neighbor-meshes the window through a caller-supplied loader, skips
 //!   rebuilds while the center chunk is unchanged, and replaces the window
 //!   when the camera crosses a subchunk boundary.
+//! - [`gameplay`] — bounded HUD/chat/title/toast/form/inventory/crafting state
+//!   driven by verified protocol packets (`M4-002`, `M4-003`).
 
 pub mod app;
 mod block_registry;
 pub mod camera_controller;
 pub mod demo_scene;
+pub mod gameplay;
 pub mod server_connection;
 mod server_scene;
 pub mod streaming;

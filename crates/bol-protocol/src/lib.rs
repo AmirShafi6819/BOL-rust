@@ -5,12 +5,14 @@
 
 pub mod actor;
 pub mod batch;
+pub mod command;
 pub mod compression;
 pub mod containers;
 pub mod encryption;
 pub mod gameplay_ui;
 pub mod input;
 pub mod inventory;
+pub mod inventory_transaction;
 pub mod packets;
 pub mod post_login;
 pub mod recipes;
@@ -23,6 +25,11 @@ pub use actor::{
 };
 pub use batch::BatchCodec;
 pub use bol_nbt::{Tag, canonical_block_state_hash};
+pub use command::{
+    COMMAND_OUTPUT_ID, COMMAND_REQUEST_ID, CommandOrigin, CommandOutput, CommandOutputMessage,
+    CommandRequest, MAX_COMMAND_OUTPUT_MESSAGES, MAX_COMMAND_OUTPUT_PARAMETERS,
+    MAX_COMMAND_STRING_BYTES, command_origin, command_output_type,
+};
 pub use compression::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, compress_raw_deflate, decompress_raw_deflate,
 };
@@ -53,6 +60,12 @@ pub use inventory::{
     ItemStackResponsePacket, ItemStackResponseSlotInfo, ItemStackWrapper, MAX_ACTIONS_PER_REQUEST,
     MAX_DEPRECATED_RESULTS, MAX_FILTER_STRINGS, MAX_INVENTORY_STACKS, MAX_INVENTORY_STRING_BYTES,
     MAX_ITEM_EXTRA_DATA_BYTES, MAX_ITEM_STACK_REQUESTS, RecipeIngredient,
+};
+pub use inventory_transaction::{
+    INVENTORY_TRANSACTION_ID, InventoryAction, InventoryTransaction, InventoryTransactionData,
+    LegacySetItemSlot, MAX_LEGACY_SET_ITEM_SLOTS, MAX_LEGACY_SLOTS_PER_ENTRY,
+    MAX_TRANSACTION_ACTIONS, inventory_action_source, inventory_transaction_type, item_use_action,
+    predicted_result, release_item_action, trigger_type, use_item_on_entity_action,
 };
 pub use packets::{
     CLIENT_TO_SERVER_HANDSHAKE_ID, ClientToServerHandshake, DISCONNECT_ID, Disconnect, LOGIN_ID,

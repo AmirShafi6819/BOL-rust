@@ -6,6 +6,7 @@
 //! external servers are used; this module is compiled only with the
 //! non-default `test-support` cargo feature.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::thread::JoinHandle;
@@ -17,13 +18,14 @@ use bol_auth::{SessionKeyPair, sign_es384_jwt, verify_es384_jwt};
 use bol_codec::{ByteReader, ByteWriter, CompressionAlgorithm, PacketHeader};
 use bol_protocol::{
     BatchCodec, BedrockCipher, CLIENT_TO_SERVER_HANDSHAKE_ID, ChunkRadiusUpdated,
-    ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings, PlayStatus,
-    REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID, RESOURCE_PACK_CHUNK_REQUEST_ID,
-    RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius, RequestNetworkSettings,
-    ResourcePackChunkData, ResourcePackChunkRequest, ResourcePackClientResponse,
-    ResourcePackDataInfo, ResourcePackResponseStatus, ResourcePackStack, ResourcePacksInfo,
-    SET_LOCAL_PLAYER_AS_INITIALIZED_ID, ServerToClientHandshake, SetLocalPlayerAsInitialized,
-    StartGame, TexturePackInfo, generator_type, resource_pack_type,
+    ClientToServerHandshake, LOGIN_ID, LevelChunk, Login, NetworkSettings, PLAYER_AUTH_INPUT_ID,
+    PlayStatus, PlayerAuthInput, REQUEST_CHUNK_RADIUS_ID, REQUEST_NETWORK_SETTINGS_ID,
+    RESOURCE_PACK_CHUNK_REQUEST_ID, RESOURCE_PACK_CLIENT_RESPONSE_ID, RequestChunkRadius,
+    RequestNetworkSettings, ResourcePackChunkData, ResourcePackChunkRequest,
+    ResourcePackClientResponse, ResourcePackDataInfo, ResourcePackResponseStatus,
+    ResourcePackStack, ResourcePacksInfo, SET_LOCAL_PLAYER_AS_INITIALIZED_ID,
+    ServerToClientHandshake, SetLocalPlayerAsInitialized, StartGame, TexturePackInfo,
+    generator_type, resource_pack_type,
 };
 use bol_raknet::connected::unspecified_v4;
 use bol_raknet::{
@@ -67,6 +69,9 @@ pub struct FakeServerReport {
     pub disconnect_notification_seen: bool,
     /// Whether a streamed `LevelChunk` packet was sent to the client.
     pub chunk_sent: bool,
+    /// Number of valid `PlayerAuthInput` (`0x90`) packets received after play
+    /// started.
+    pub player_auth_inputs_received: usize,
 }
 
 /// Loopback fake Bedrock server running in a background thread.
@@ -201,6 +206,7 @@ struct FakeServer {
     reliable_idx: u32,
     order_idx: u32,
     reassembler: SplitReassembler,
+    seen_reliable: BTreeSet<u32>,
     pack_data: Vec<u8>,
     chunk_payload: Option<Vec<u8>>,
     chunk_sub_chunk_count: u32,
@@ -218,6 +224,7 @@ impl FakeServer {
             reliable_idx: 0,
             order_idx: 0,
             reassembler: SplitReassembler::new(Default::default()),
+            seen_reliable: BTreeSet::new(),
             pack_data,
             chunk_payload,
             chunk_sub_chunk_count,
@@ -567,6 +574,10 @@ impl FakeServer {
                         }
                     }
                 }
+                PLAYER_AUTH_INPUT_ID => {
+                    PlayerAuthInput::decode(&packet).map_err(|e| e.to_string())?;
+                    self.report.player_auth_inputs_received += 1;
+                }
                 other => {
                     return Err(format!("unexpected client packet 0x{other:02X}"));
                 }
@@ -594,6 +605,15 @@ impl FakeServer {
                 let fs = FrameSet::decode(datagram).map_err(|e| e.to_string())?;
                 self.send_ack(socket, source, fs.seq_num)?;
                 for frame in fs.frames {
+                    // Reliable retransmissions must be discarded before game
+                    // batch decryption: the Bedrock CTR stream advances once per
+                    // unique batch, so decrypting a duplicate frame desyncs the
+                    // cipher.
+                    if let Some(reliable_index) = frame.reliable_index
+                        && !self.seen_reliable.insert(reliable_index)
+                    {
+                        continue;
+                    }
                     let payload = if let Some(split) = frame.split {
                         match self
                             .reassembler
