@@ -217,3 +217,17 @@ impl Animate {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actor_rotation_roundtrips_all_byte_values_and_full_turns() {
+        for byte in 0..=u8::MAX {
+            let degrees = MoveActorAbsolute::byte_to_degrees(byte);
+            for turn in [-360., 0., 360.] {
+                assert_eq!(MoveActorAbsolute::degrees_to_byte(degrees + turn), byte);
+            }
+        }
+    }
+}
