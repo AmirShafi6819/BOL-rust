@@ -83,7 +83,8 @@ pub struct PackedChunkVertex {
     /// bits in `0..=2`, `uv_corner` in `3..=4`, `block_light` in `5..=8`, and
     /// `sky_light` in `9..=12`.
     pub word1: u32,
-    /// `r:8 | g:8 | b:8 | spare:8`.
+    /// `r:8 | g:8 | b:8 | u_crop:4 | v_crop:4` (UV sub-rectangle modes for
+    /// partial block faces; `0` = full tile).
     pub word2: u32,
 }
 
@@ -125,7 +126,7 @@ impl PackedChunkVertex {
     }
 
     /// Packs vertex attributes with coordinates in **1/16-block units**
-    /// (`0..=256`, clamped).
+    /// (`0..=256`, clamped) and a full-tile UV rectangle.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub const fn pack_units(
@@ -140,6 +141,43 @@ impl PackedChunkVertex {
         texture_layer_id: u16,
         flags: u16,
         tint_rgb: [u8; 3],
+    ) -> Self {
+        Self::pack_units_with_uv(
+            x,
+            y,
+            z,
+            face,
+            ao_level,
+            uv_corner,
+            block_light,
+            sky_light,
+            texture_layer_id,
+            flags,
+            tint_rgb,
+            0,
+            0,
+        )
+    }
+
+    /// Packs vertex attributes with coordinates in **1/16-block units**
+    /// (`0..=256`, clamped) and explicit `u_crop`/`v_crop` UV sub-rectangle
+    /// modes (`0` = full tile; see `uv_crop_for_axis`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn pack_units_with_uv(
+        x: u16,
+        y: u16,
+        z: u16,
+        face: Face,
+        ao_level: u8,
+        uv_corner: u8,
+        block_light: u8,
+        sky_light: u8,
+        texture_layer_id: u16,
+        flags: u16,
+        tint_rgb: [u8; 3],
+        u_crop: u8,
+        v_crop: u8,
     ) -> Self {
         let cx = if x > MAX_COORD_UNITS {
             MAX_COORD_UNITS
@@ -166,8 +204,11 @@ impl PackedChunkVertex {
             | ((block_light as u16 & 0x0F) << 5)
             | ((sky_light as u16 & 0x0F) << 9);
         let word1 = (texture_layer_id as u32) | ((packed_flags as u32) << 16);
-        let word2 =
-            (tint_rgb[0] as u32) | ((tint_rgb[1] as u32) << 8) | ((tint_rgb[2] as u32) << 16);
+        let word2 = (tint_rgb[0] as u32)
+            | ((tint_rgb[1] as u32) << 8)
+            | ((tint_rgb[2] as u32) << 16)
+            | ((u_crop as u32 & 0x0F) << 24)
+            | ((v_crop as u32 & 0x0F) << 28);
         Self {
             word0,
             word1,
@@ -251,6 +292,18 @@ impl PackedChunkVertex {
             ((self.word2 >> 16) & 0xFF) as u8,
         ]
     }
+
+    /// Unpacks the horizontal UV crop mode (`0` = full tile).
+    #[must_use]
+    pub const fn u_crop(self) -> u8 {
+        ((self.word2 >> 24) & 0x0F) as u8
+    }
+
+    /// Unpacks the vertical UV crop mode (`0` = full tile).
+    #[must_use]
+    pub const fn v_crop(self) -> u8 {
+        ((self.word2 >> 28) & 0x0F) as u8
+    }
 }
 
 /// Computes classic voxel ambient occlusion (`0` = darkest corner, `3` = unoccluded).
@@ -292,6 +345,7 @@ mod tests {
         assert_eq!(v.light(), (12, 15));
         assert_eq!(v.texture_layer(), 512);
         assert_eq!(v.tint_rgb(), [0x5B, 0x9A, 0x3D]);
+        assert_eq!((v.u_crop(), v.v_crop()), (0, 0));
         assert_eq!(compute_vertex_ao(true, true, false), 0);
         assert_eq!(compute_vertex_ao(false, true, false), 2);
         assert_eq!(compute_vertex_ao(false, false, false), 3);
@@ -326,6 +380,29 @@ mod tests {
             PackedChunkVertex::pack_units(999, 999, 999, Face::East, 0, 0, 0, 0, 0, 0, [0, 0, 0]);
         assert_eq!(clamped.pos_units(), [256, 256, 256]);
         assert_eq!(clamped.pos(), [16, 16, 16]);
+    }
+
+    #[test]
+    fn pack_units_with_uv_roundtrips_crop_modes() {
+        let v = PackedChunkVertex::pack_units_with_uv(
+            0,
+            0,
+            0,
+            Face::South,
+            3,
+            0,
+            15,
+            15,
+            1,
+            0,
+            [9, 8, 7],
+            2,
+            4,
+        );
+        assert_eq!(v.u_crop(), 2);
+        assert_eq!(v.v_crop(), 4);
+        assert_eq!(v.tint_rgb(), [9, 8, 7]);
+        assert_eq!(v.pos_units(), [0, 0, 0]);
     }
 
     #[test]

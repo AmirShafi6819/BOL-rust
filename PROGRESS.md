@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-31 — M2-007: partial-face UV cropping for non-cube block models
+
+- **Vertex:** `PackedChunkVertex` word2 bits 24..27/28..31 now carry `u_crop`/`v_crop` modes (0 full, 1 first half, 2 second half, 3 first quarter, 4 last quarter, 5 last three quarters, 6 first three quarters); `pack_units_with_uv` plus `u_crop`/`v_crop` accessors added; `pack`/`pack_units` default to full-tile mode 0.
+- **Mesher/shader:** `box_face_uv_crops`/`uv_crop_for_axis` compute face-oriented UV crops from box extents; WGSL `crop_range` maps corner UV into the selected sub-rectangle before mip/tile sampling; cubes and cross planes remain full tile.
+- **Tests:** `bol-mesh` 19 (+2: crop roundtrip, box-face crop mapping; slab side crop assertions); real-window `renderer_atlas` adds a 4-quadrant tile proving full/u-first/v-first/u+v-first sampling (15 captures). Full 11-stage `tools/verify.sh` pass on branch (`/tmp/verify-m2-007.log`, 168s, 468 tests).
+- **Docs/evidence:** `EV-066`, task `M2-007` (`READY_FOR_REVIEW`), parity `SYS-08`, HANDOVER/roadmap/PROGRESS.
+- **Limitations / next:** crop modes are quarter-step approximations (e.g. 1/16 carpet side uses last-quarter crop), no arbitrary UV rectangles yet, TGA terrain textures remain undecoded. Next: merge M2-007 after CI/review, then TGA decoding, fixture blocks/connected fences/walls/panes, biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`).
+
+
 ## 2026-12-31 — M2-006 merged + integration docs sync
 
 - **Merged:** PR #77 (`feat/m2-006-non-cube-block-models`) merged as `8373271` after two review rounds: Round 1 recognized all `double_cut_copper_slab` variants as full cubes and fixed closed-door edges to derive from facing with hinge-driven open rotation; Round 2 clean. CI green.
