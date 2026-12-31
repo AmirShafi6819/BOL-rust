@@ -1,5 +1,13 @@
 # Progress Log
 
+## 2026-12-31 — M2-007 merged + integration docs sync
+
+- **Merged:** PR #79 (`feat/m2-007-uv-crop`) merged as `9ca401e` with clean Round 1 review (one informational note triaged irrelevant); CI green.
+- **Merged-main verification:** full 11-stage `tools/verify.sh` passed on `9ca401e` in 118s, 468 tests (`/tmp/verify-main-m2-007.log`).
+- **Docs sync (`docs/m2-007-integrated`):** task-registry `M2-007` -> `INTEGRATED` with merged PR #79; HANDOVER rewritten for M2 through `M2-007` (main verified at `9ca401e`); README/roadmap/PROGRESS updated; evidence `EV-066` current; parity `SYS-08` updated for UV cropping.
+- **Next:** M2 TGA terrain texture decoding (fern/reeds), fixture blocks (torches/buttons/levers/ladders/fence gates) and connected fences/walls/panes, biome tint/lighting/fluids, optional dense-scene upload pacing (`RSK-010`); `M1-006` official BDS acceptance remains blocked; live Microsoft sign-in remains user-interactive.
+
+
 ## 2026-12-31 — M2-007: partial-face UV cropping for non-cube block models
 
 - **Vertex:** `PackedChunkVertex` word2 bits 24..27/28..31 now carry `u_crop`/`v_crop` modes (0 full, 1 first half, 2 second half, 3 first quarter, 4 last quarter, 5 last three quarters, 6 first three quarters); `pack_units_with_uv` plus `u_crop`/`v_crop` accessors added; `pack`/`pack_units` default to full-tile mode 0.
