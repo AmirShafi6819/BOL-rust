@@ -555,6 +555,7 @@ mod tests {
                     bottom: None,
                     sides: None,
                 },
+                shape: bol_mesh::mesher::BlockShape::Cube,
             }
         );
         assert_eq!(grass.texture_layer_for_face(Face::Down), TILE_DIRT);

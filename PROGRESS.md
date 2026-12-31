@@ -1,5 +1,15 @@
 # Progress Log
 
+## 2026-12-31 — M2-006: sub-block vertex precision and non-cube block shapes
+
+- **Vertex:** `PackedChunkVertex` stays 12 bytes (`3 x u32`) with `x:9|y:9|z:9|face:3|ao:2` in 1/16-block units (`0..=256`) and `uv_corner`/`block_light`/`sky_light` moved into the high `flags` word (`word1` bits 19..28); `pack` remains the block-corner wrapper, `pack_units`/`pos_units` expose sub-block precision; shader decodes coordinates `/16.0` and translucent centroid uses `pos_units()/16.0`.
+- **Mesher:** `BlockShape::{Cube, Cross, Boxes(BoxModel)}` (up to 6 `ModelBox` cuboids in 1/16 units) on `BlockRenderInfo`; emits double-sided cross planes and closed box cuboids, culls box boundary faces only against opaque cubes, preserves cube faces adjacent to non-cube shapes, and computes AO only from opaque cubes.
+- **Client shapes:** state-driven slabs (`minecraft:vertical_half`), stairs (`weirdo_direction` 0=East/1=West/2=South/3=North, `upside_down_bit`), cross plants/flowers/saplings/crops, carpets (1/16), snow layers (`height` 0..7 -> 2..16/16), doors and trapdoors (3/16 plates with direction/open/hinge states); cutout layers for cross/door/trapdoor; legacy texture alias mapping for modern names (wood slabs/saplings, flowers, short/tall grass, mushrooms, dead bush, sugar cane, carpets, material aliases).
+- **Tests:** `bol-mesh` 17 (+4); `bol-client` 67 lib (+6) + 6 `run_smoke` + 4 `server_smoke` = 77; ignored local test resolves 38/38 non-cube tiles from local `1.21.51.1` data (fern/sugar-cane excluded because their aliases reference undecoded TGA files); real-window `renderer_api` adds a bottom-half slab capture (9 frames). Full 11-stage `tools/verify.sh` pass on branch (`/tmp/verify-m2-006-final.log`, 118s, 466 tests).
+- **Docs/evidence:** `EV-065`, task `M2-006` (`READY_FOR_REVIEW`), parity `SYS-08`, HANDOVER/roadmap/PROGRESS.
+- **Limitations / next:** partial-face UVs stretch the full tile (no UV crop yet); fences/walls/panes/torches/buttons/levers remain cube; door/trapdoor edge/hinge orientation is approximate; TGA terrain textures are not decoded. Next: merge M2-006 after CI/review, then biome tint/lighting/fluids plus non-cube follow-ups and optional dense-scene upload pacing (`RSK-010`).
+
+
 ## 2026-12-31 — M2-005 merged + integration docs sync
 
 - **Merged:** PR #75 (`feat/m2-005-sky-shading-fog`) merged as `d01bbed` after two review rounds: Round 1 normalized BGRA/RGBA capture channels from `CapturedFrame::format` in the `renderer_api` helpers; Round 2 clean. CI green.

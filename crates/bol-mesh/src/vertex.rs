@@ -1,5 +1,10 @@
 //! Compact **12-byte (`3 x u32`)** packed chunk vertex format (`RES-006`).
 
+/// Number of packed coordinate units per block (sub-block precision: 1/16).
+pub const COORD_UNITS_PER_BLOCK: u16 = 16;
+/// Maximum packed coordinate value (16 blocks expressed in 1/16 units).
+pub const MAX_COORD_UNITS: u16 = 256;
+
 /// Face normal identifiers (`0..=5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -65,19 +70,27 @@ pub const FLAG_CUTOUT: u16 = 1 << 1;
 pub const FLAG_TRANSLUCENT: u16 = 1 << 2;
 
 /// Packed 12-byte (`3 x u32`) chunk vertex safe for direct GPU upload.
+///
+/// Coordinates use **1/16-block units** (`0..=256`) so non-cube block models
+/// (slabs, stairs, cross plants, doors, ...) can be expressed in the same
+/// 12-byte layout as full cubes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct PackedChunkVertex {
-    /// `x:5 | y:5 | z:5 | normal:3 | ao:2 | uv:2 | block_light:4 | sky_light:4`
+    /// `x:9 | y:9 | z:9 | normal:3 | ao:2` (coordinates in 1/16-block units).
     pub word0: u32,
-    /// `texture_layer_id:16 | flags:16`
+    /// `texture_layer_id:16 | flags:16`, where `flags` holds the three pass/tint
+    /// bits in `0..=2`, `uv_corner` in `3..=4`, `block_light` in `5..=8`, and
+    /// `sky_light` in `9..=12`.
     pub word1: u32,
-    /// `r:8 | g:8 | b:8 | spare:8`
+    /// `r:8 | g:8 | b:8 | spare:8`.
     pub word2: u32,
 }
 
 impl PackedChunkVertex {
-    /// Packs vertex attributes into 12 bytes (coordinates clamped to `0..=16`).
+    /// Packs vertex attributes from **block-corner coordinates** (`0..=16`,
+    /// clamped) into 12 bytes. Prefer [`Self::pack_units`] when emitting
+    /// sub-block geometry.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub const fn pack(
@@ -96,15 +109,63 @@ impl PackedChunkVertex {
         let cx = if x > 16 { 16 } else { x };
         let cy = if y > 16 { 16 } else { y };
         let cz = if z > 16 { 16 } else { z };
+        Self::pack_units(
+            cx as u16 * COORD_UNITS_PER_BLOCK,
+            cy as u16 * COORD_UNITS_PER_BLOCK,
+            cz as u16 * COORD_UNITS_PER_BLOCK,
+            face,
+            ao_level,
+            uv_corner,
+            block_light,
+            sky_light,
+            texture_layer_id,
+            flags,
+            tint_rgb,
+        )
+    }
+
+    /// Packs vertex attributes with coordinates in **1/16-block units**
+    /// (`0..=256`, clamped).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn pack_units(
+        x: u16,
+        y: u16,
+        z: u16,
+        face: Face,
+        ao_level: u8,
+        uv_corner: u8,
+        block_light: u8,
+        sky_light: u8,
+        texture_layer_id: u16,
+        flags: u16,
+        tint_rgb: [u8; 3],
+    ) -> Self {
+        let cx = if x > MAX_COORD_UNITS {
+            MAX_COORD_UNITS
+        } else {
+            x
+        };
+        let cy = if y > MAX_COORD_UNITS {
+            MAX_COORD_UNITS
+        } else {
+            y
+        };
+        let cz = if z > MAX_COORD_UNITS {
+            MAX_COORD_UNITS
+        } else {
+            z
+        };
         let word0 = (cx as u32)
-            | ((cy as u32) << 5)
-            | ((cz as u32) << 10)
-            | ((face as u32 & 0x07) << 15)
-            | ((ao_level as u32 & 0x03) << 18)
-            | ((uv_corner as u32 & 0x03) << 20)
-            | ((block_light as u32 & 0x0F) << 22)
-            | ((sky_light as u32 & 0x0F) << 26);
-        let word1 = (texture_layer_id as u32) | ((flags as u32) << 16);
+            | ((cy as u32) << 9)
+            | ((cz as u32) << 18)
+            | ((face as u32 & 0x07) << 27)
+            | ((ao_level as u32 & 0x03) << 30);
+        let packed_flags = (flags & 0x0007)
+            | ((uv_corner as u16 & 0x03) << 3)
+            | ((block_light as u16 & 0x0F) << 5)
+            | ((sky_light as u16 & 0x0F) << 9);
+        let word1 = (texture_layer_id as u32) | ((packed_flags as u32) << 16);
         let word2 =
             (tint_rgb[0] as u32) | ((tint_rgb[1] as u32) << 8) | ((tint_rgb[2] as u32) << 16);
         Self {
@@ -114,20 +175,32 @@ impl PackedChunkVertex {
         }
     }
 
-    /// Unpacks local `(x, y, z)` coordinates (`0..=16`).
+    /// Unpacks local `(x, y, z)` coordinates in 1/16-block units (`0..=256`).
+    #[must_use]
+    pub const fn pos_units(self) -> [u16; 3] {
+        [
+            (self.word0 & 0x1FF) as u16,
+            ((self.word0 >> 9) & 0x1FF) as u16,
+            ((self.word0 >> 18) & 0x1FF) as u16,
+        ]
+    }
+
+    /// Unpacks local `(x, y, z)` in whole-block units (`0..=16`), truncating
+    /// any sub-block fraction. Use [`Self::pos_units`] for model geometry.
     #[must_use]
     pub const fn pos(self) -> [u8; 3] {
+        let units = self.pos_units();
         [
-            (self.word0 & 0x1F) as u8,
-            ((self.word0 >> 5) & 0x1F) as u8,
-            ((self.word0 >> 10) & 0x1F) as u8,
+            (units[0] / COORD_UNITS_PER_BLOCK) as u8,
+            (units[1] / COORD_UNITS_PER_BLOCK) as u8,
+            (units[2] / COORD_UNITS_PER_BLOCK) as u8,
         ]
     }
 
     /// Unpacks the face normal this vertex belongs to.
     #[must_use]
     pub const fn face(self) -> Face {
-        match (self.word0 >> 15) & 0x07 {
+        match (self.word0 >> 27) & 0x07 {
             0 => Face::Down,
             1 => Face::Up,
             2 => Face::North,
@@ -140,16 +213,27 @@ impl PackedChunkVertex {
     /// Unpacks ambient occlusion level (`0..=3`).
     #[must_use]
     pub const fn ao(self) -> u8 {
-        ((self.word0 >> 18) & 0x03) as u8
+        ((self.word0 >> 30) & 0x03) as u8
+    }
+
+    /// Unpacks the pass/tint flag bits (`FLAG_TINTED`, `FLAG_CUTOUT`,
+    /// `FLAG_TRANSLUCENT`).
+    #[must_use]
+    pub const fn flags(self) -> u16 {
+        ((self.word1 >> 16) & 0x0007) as u16
+    }
+
+    /// Unpacks the face-corner UV selector (`0..=3`).
+    #[must_use]
+    pub const fn uv_corner(self) -> u8 {
+        (((self.word1 >> 16) >> 3) & 0x03) as u8
     }
 
     /// Unpacks `(block_light, sky_light)`.
     #[must_use]
     pub const fn light(self) -> (u8, u8) {
-        (
-            ((self.word0 >> 22) & 0x0F) as u8,
-            ((self.word0 >> 26) & 0x0F) as u8,
-        )
+        let flags = (self.word1 >> 16) & 0xFFFF;
+        (((flags >> 5) & 0x0F) as u8, ((flags >> 9) & 0x0F) as u8)
     }
 
     /// Unpacks texture layer ID.
@@ -200,14 +284,48 @@ mod tests {
             [0x5B, 0x9A, 0x3D],
         );
         assert_eq!(v.pos(), [16, 9, 3]);
+        assert_eq!(v.pos_units(), [256, 144, 48]);
         assert_eq!(v.face(), Face::Up);
         assert_eq!(v.ao(), 2);
+        assert_eq!(v.uv_corner(), 3);
+        assert_eq!(v.flags(), FLAG_TINTED);
         assert_eq!(v.light(), (12, 15));
         assert_eq!(v.texture_layer(), 512);
         assert_eq!(v.tint_rgb(), [0x5B, 0x9A, 0x3D]);
         assert_eq!(compute_vertex_ao(true, true, false), 0);
         assert_eq!(compute_vertex_ao(false, true, false), 2);
         assert_eq!(compute_vertex_ao(false, false, false), 3);
+    }
+
+    #[test]
+    fn pack_units_keeps_sub_block_precision_and_clamps() {
+        let v = PackedChunkVertex::pack_units(
+            8,
+            24,
+            248,
+            Face::North,
+            3,
+            2,
+            4,
+            11,
+            17,
+            FLAG_CUTOUT | FLAG_TINTED,
+            [1, 2, 3],
+        );
+        assert_eq!(v.pos_units(), [8, 24, 248]);
+        assert_eq!(v.pos(), [0, 1, 15]);
+        assert_eq!(v.face(), Face::North);
+        assert_eq!(v.ao(), 3);
+        assert_eq!(v.uv_corner(), 2);
+        assert_eq!(v.flags(), FLAG_CUTOUT | FLAG_TINTED);
+        assert_eq!(v.light(), (4, 11));
+        assert_eq!(v.texture_layer(), 17);
+        assert_eq!(v.tint_rgb(), [1, 2, 3]);
+
+        let clamped =
+            PackedChunkVertex::pack_units(999, 999, 999, Face::East, 0, 0, 0, 0, 0, 0, [0, 0, 0]);
+        assert_eq!(clamped.pos_units(), [256, 256, 256]);
+        assert_eq!(clamped.pos(), [16, 16, 16]);
     }
 
     #[test]
