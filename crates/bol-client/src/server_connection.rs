@@ -469,12 +469,22 @@ impl ServerWorker {
 
     /// Queues outbound protocol packets for the active connection without
     /// blocking. Returns `false` when the bounded command queue is full,
-    /// the worker has stopped, the batch is empty/too large, or the session
-    /// is not yet in the playing phase (the worker discards non-playing
-    /// commands as soon as it observes them).
+    /// the worker has stopped, or the packet list violates framing limits.
+    /// Queued commands observed outside the playing phase are discarded.
     pub fn send_packets(&self, packets: Vec<Vec<u8>>) -> bool {
         if packets.is_empty() || packets.len() > MAX_PACKETS_PER_COMMAND {
             return false;
+        }
+        let mut remaining = bol_protocol::compression::DEFAULT_MAX_DECOMPRESSED_BYTES;
+        for packet in &packets {
+            if packet.is_empty() || packet.len() > bol_protocol::batch::DEFAULT_MAX_PACKET_BYTES {
+                return false;
+            }
+            let prefix = (usize::BITS - packet.len().leading_zeros()).div_ceil(7) as usize;
+            let Some(left) = remaining.checked_sub(packet.len() + prefix) else {
+                return false;
+            };
+            remaining = left;
         }
         match self.commands.try_send(ServerCommand::SendPackets(packets)) {
             Ok(()) => true,
@@ -973,6 +983,11 @@ mod tests {
         let config = ConnectionConfig::offline("127.0.0.1:notaport", "QueueTester");
         let worker = ServerWorker::spawn(config, Box::new(|| {})).expect("spawn worker");
         assert!(!worker.send_packets(Vec::new()));
+        assert!(!worker.send_packets(vec![vec![]]));
+        assert!(!worker.send_packets(vec![vec![
+            0;
+            bol_protocol::batch::DEFAULT_MAX_PACKET_BYTES + 1
+        ]]));
         let too_many = vec![vec![0u8; 1]; MAX_PACKETS_PER_COMMAND + 1];
         assert!(!worker.send_packets(too_many));
         // A single valid batch is accepted while the worker is running.
