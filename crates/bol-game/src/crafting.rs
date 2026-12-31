@@ -811,7 +811,14 @@ fn shapeless_recipe_matches(ingredients: &[Ingredient], grid: &CraftingGrid) -> 
     if occupied.len() != ingredients.len() {
         return false;
     }
-    for ingredient in ingredients {
+    // Exact sets are subsets of the corresponding metadata wildcard.
+    let exact = ingredients
+        .iter()
+        .filter(|i| matches!(i, Ingredient::Exact { .. }));
+    let wildcard = ingredients
+        .iter()
+        .filter(|i| matches!(i, Ingredient::WildcardMeta { .. }));
+    for ingredient in exact.chain(wildcard) {
         let Some(index) = occupied.iter().position(|stack| ingredient.accepts(stack)) else {
             return false;
         };
@@ -956,6 +963,23 @@ mod tests {
             unlocking_requirement: RecipeUnlockingRequirement::none(),
             recipe_net_id: id,
         })
+    }
+
+    #[test]
+    fn wildcard_first_is_independent_of_grid_order() {
+        let recipe = [
+            Ingredient::WildcardMeta { item_id: 5 },
+            Ingredient::Exact {
+                item_id: 5,
+                meta: 1,
+            },
+        ];
+        for (a, b) in [(1, 2), (2, 1)] {
+            let grid = CraftingGrid::new([Some(stack(5, a, 1)), Some(stack(5, b, 1)), None, None]);
+            assert!(shapeless_recipe_matches(&recipe, &grid));
+        }
+        let wrong = CraftingGrid::new([Some(stack(5, 2, 1)), Some(stack(5, 2, 1)), None, None]);
+        assert!(!shapeless_recipe_matches(&recipe, &wrong));
     }
 
     #[test]
