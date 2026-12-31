@@ -365,3 +365,36 @@ fn review_hardening_and_golden_wire_bytes() {
         Err(ProtocolError::InvalidPacketPayload(_))
     ));
 }
+
+#[test]
+fn sound_rejects_nonfinite_playback_values() {
+    let mut sound = PlaySound {
+        sound_name: "example".into(),
+        scaled_position: UBlockPos::new(0, 0, 0),
+        volume: 1.,
+        pitch: f32::INFINITY,
+    };
+    assert!(sound.encode().is_err());
+    sound.pitch = 1.;
+    sound.volume = f32::NAN;
+    assert!(sound.encode().is_err());
+}
+
+#[test]
+fn particles_reject_nonfinite_coordinates_in_each_dimension() {
+    for dimension in 0..=2 {
+        let mut event = SpawnParticleEffect {
+            dimension,
+            entity_unique_id: -1,
+            position: [0.; 3],
+            particle_name: "example".into(),
+            molang_variables_json: None,
+        };
+        assert_eq!(
+            SpawnParticleEffect::decode(&event.encode().unwrap()).unwrap(),
+            event
+        );
+        event.position[usize::from(dimension)] = f32::NEG_INFINITY;
+        assert!(event.encode().is_err());
+    }
+}

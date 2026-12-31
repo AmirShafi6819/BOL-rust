@@ -21,6 +21,39 @@ pub struct BatchCodec {
     cipher: Option<BedrockCipher>,
 }
 
+/// Checks per-packet and combined wire lengths before queueing or encoding.
+pub fn validate_batch_limits(packets: &[impl AsRef<[u8]>]) -> Result<()> {
+    if packets.len() > DEFAULT_MAX_BATCH_PACKETS {
+        return Err(bol_codec::CodecError::LengthLimitExceeded {
+            actual: packets.len(),
+            limit: DEFAULT_MAX_BATCH_PACKETS,
+        }
+        .into());
+    }
+    let mut total = 0usize;
+    for packet in packets {
+        let packet = packet.as_ref();
+        if packet.len() > DEFAULT_MAX_PACKET_BYTES {
+            return Err(bol_codec::CodecError::LengthLimitExceeded {
+                actual: packet.len(),
+                limit: DEFAULT_MAX_PACKET_BYTES,
+            }
+            .into());
+        }
+        let bits = usize::BITS - packet.len().leading_zeros();
+        let prefix = bits.max(1).div_ceil(7) as usize;
+        total = total.saturating_add(prefix + packet.len());
+        if total > DEFAULT_MAX_DECOMPRESSED_BYTES {
+            return Err(bol_codec::CodecError::LengthLimitExceeded {
+                actual: total,
+                limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 impl Default for BatchCodec {
     fn default() -> Self {
         Self::new()
@@ -68,6 +101,7 @@ impl BatchCodec {
 
     /// Encodes one or more serialized packets into a RakNet game payload (`0xFE...`).
     pub fn encode_batch(&mut self, packets: &[&[u8]]) -> Result<Vec<u8>> {
+        validate_batch_limits(packets)?;
         let raw_batch = encode_raw_batch(packets);
         let payload = if let Some((alg, threshold)) = self.compression {
             let (chosen, bytes) = compress_batch(alg, threshold, &raw_batch)?;
@@ -107,18 +141,27 @@ impl BatchCodec {
             body
         };
 
+        let decompressed;
         let raw_batch = if self.compression.is_some() {
             let (&alg_byte, compressed) = inner
                 .split_first()
                 .ok_or(ProtocolError::InvalidEncryptedFrame)?;
             let alg = CompressionAlgorithm::from_byte(alg_byte)?;
-            decompress_batch(alg, compressed, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+            decompressed = decompress_batch(alg, compressed, DEFAULT_MAX_DECOMPRESSED_BYTES)?;
+            decompressed.as_slice()
         } else {
-            inner.to_vec()
+            if inner.len() > DEFAULT_MAX_DECOMPRESSED_BYTES {
+                return Err(bol_codec::CodecError::LengthLimitExceeded {
+                    actual: inner.len(),
+                    limit: DEFAULT_MAX_DECOMPRESSED_BYTES,
+                }
+                .into());
+            }
+            inner
         };
 
         let slices = decode_raw_batch(
-            &raw_batch,
+            raw_batch,
             DEFAULT_MAX_BATCH_PACKETS,
             DEFAULT_MAX_PACKET_BYTES,
         )?;
@@ -131,6 +174,39 @@ mod tests {
     use super::*;
     use crate::packets::{ClientToServerHandshake, Login, NetworkSettings, RequestNetworkSettings};
     use zeroize::Zeroizing;
+
+    #[test]
+    fn plaintext_budget_precedes_packet_parsing() {
+        let mut frame = vec![0; DEFAULT_MAX_DECOMPRESSED_BYTES + 2];
+        frame[0] = GAME_PACKET_WRAPPER;
+        let err = BatchCodec::new().decode_batch(&frame).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&DEFAULT_MAX_DECOMPRESSED_BYTES.to_string())
+        );
+    }
+
+    #[test]
+    fn aggregate_limit_includes_framing() {
+        let packet = vec![1; DEFAULT_MAX_DECOMPRESSED_BYTES / 2];
+        assert!(BatchCodec::new().encode_batch(&[&packet, &packet]).is_err());
+    }
+
+    #[test]
+    fn sender_and_receiver_share_packet_limits() {
+        let mut c = BatchCodec::new();
+        let packets = vec![&[1][..]; DEFAULT_MAX_BATCH_PACKETS + 1];
+        assert!(c.encode_batch(&packets).is_err());
+        let valid = c.encode_batch(&packets[1..]).unwrap();
+        assert_eq!(
+            c.decode_batch(&valid).unwrap().len(),
+            DEFAULT_MAX_BATCH_PACKETS
+        );
+        assert!(
+            c.encode_batch(&[&vec![0; DEFAULT_MAX_PACKET_BYTES + 1]])
+                .is_err()
+        );
+    }
 
     #[test]
     fn full_protocol_state_transition_pipeline() {

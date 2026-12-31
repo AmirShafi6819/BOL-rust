@@ -108,20 +108,29 @@ impl ChatLog {
     }
 }
 
+const MAX_TRANSLATED_BYTES: usize = 32 * 1024;
+fn append_bounded(out: &mut String, text: &str) {
+    let available = MAX_TRANSLATED_BYTES.saturating_sub(out.len());
+    let mut n = available.min(text.len());
+    while !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    out.push_str(&text[..n]);
+}
 /// Replaces Bedrock translation placeholders (`%1`..`%N`, `%s`, `%%`) with
 /// `parameters`. When the template has no placeholders but parameters are
 /// present, they are appended separated by spaces (legacy command output
 /// behavior). Placeholders without a matching parameter are left untouched.
 #[must_use]
 pub fn format_translation(template: &str, parameters: &[String]) -> String {
-    if parameters.is_empty() {
-        return template.replace("%%", "%");
-    }
-    let mut out = String::with_capacity(template.len());
+    let mut out = String::with_capacity(template.len().min(MAX_TRANSLATED_BYTES));
     let mut chars = template.chars().peekable();
     let mut next_sequential = 0usize;
     let mut replaced = false;
     while let Some(ch) = chars.next() {
+        if out.len() >= MAX_TRANSLATED_BYTES {
+            break;
+        }
         if ch != '%' {
             out.push(ch);
             continue;
@@ -134,7 +143,7 @@ pub fn format_translation(template: &str, parameters: &[String]) -> String {
             Some('s') => {
                 chars.next();
                 if let Some(parameter) = parameters.get(next_sequential) {
-                    out.push_str(parameter);
+                    append_bounded(&mut out, parameter);
                     next_sequential += 1;
                     replaced = true;
                 } else {
@@ -154,12 +163,12 @@ pub fn format_translation(template: &str, parameters: &[String]) -> String {
                 let index = digits.parse::<usize>().ok().filter(|index| *index >= 1);
                 match index.and_then(|index| parameters.get(index - 1)) {
                     Some(parameter) => {
-                        out.push_str(parameter);
+                        append_bounded(&mut out, parameter);
                         replaced = true;
                     }
                     None => {
                         out.push('%');
-                        out.push_str(&digits);
+                        append_bounded(&mut out, &digits);
                     }
                 }
             }
@@ -167,10 +176,15 @@ pub fn format_translation(template: &str, parameters: &[String]) -> String {
         }
     }
     if !replaced {
-        if !out.is_empty() {
-            out.push(' ');
+        for param in parameters {
+            if !out.is_empty() {
+                append_bounded(&mut out, " ");
+            }
+            append_bounded(&mut out, param);
         }
-        out.push_str(&parameters.join(" "));
+    }
+    if out.len() > MAX_TRANSLATED_BYTES {
+        out.pop();
     }
     out
 }
@@ -291,6 +305,25 @@ pub struct FormQueue {
     forms: Vec<PendingForm>,
 }
 
+fn valid_answer(control: &serde_json::Value, answer: &serde_json::Value) -> bool {
+    match control["type"].as_str() {
+        Some("label" | "header" | "divider") => answer.is_null(),
+        Some("input") => answer.is_string(),
+        Some("toggle") => answer.is_boolean(),
+        Some("dropdown" | "step_slider") => {
+            let key = if control["type"] == "dropdown" {
+                "options"
+            } else {
+                "steps"
+            };
+            matches!((control[key].as_array(),answer.as_u64()),(Some(options),Some(index)) if index<options.len() as u64)
+        }
+        Some("slider") => {
+            matches!((control["min"].as_f64(),control["max"].as_f64(),answer.as_f64()),(Some(min),Some(max),Some(value)) if (min..=max).contains(&value))
+        }
+        _ => false,
+    }
+}
 impl FormQueue {
     /// Classifies and queues a `ModalFormRequest`, replacing any older pending
     /// form with the same ID and evicting the oldest entry past the cap.
@@ -347,6 +380,18 @@ impl FormQueue {
                 if values.len() != element_count {
                     return Err("custom form response length mismatch");
                 }
+                let form: serde_json::Value = serde_json::from_str(&self.forms[index].form_data)
+                    .map_err(|_| "invalid custom form")?;
+                let controls = form["content"]
+                    .as_array()
+                    .ok_or("missing custom controls")?;
+                if !controls
+                    .iter()
+                    .zip(&values)
+                    .all(|(control, answer)| valid_answer(control, answer))
+                {
+                    return Err("invalid control value");
+                }
                 let encoded =
                     serde_json::to_string(&values).map_err(|_| "invalid form response")?;
                 ModalFormResponse {
@@ -362,6 +407,9 @@ impl FormQueue {
             },
             _ => return Err("form response does not match form kind"),
         };
+        packet
+            .encode()
+            .map_err(|_| "form response exceeds wire limit")?;
         self.forms.remove(index);
         Ok(packet)
     }
@@ -397,10 +445,16 @@ pub fn classify_form_json(json: &str) -> FormKind {
             }
         }
         Some("form") => match value.get("buttons").and_then(serde_json::Value::as_array) {
-            Some(buttons) => FormKind::Menu {
-                button_count: buttons.len(),
-            },
-            None => FormKind::Unknown,
+            Some(buttons)
+                if buttons
+                    .iter()
+                    .all(|b| b.get("text").is_some_and(serde_json::Value::is_string)) =>
+            {
+                FormKind::Menu {
+                    button_count: buttons.len(),
+                }
+            }
+            _ => FormKind::Unknown,
         },
         Some("custom_form") => match value.get("content").and_then(serde_json::Value::as_array) {
             Some(content) => FormKind::Custom {
@@ -421,6 +475,8 @@ pub struct WindowState {
     pub container: FullContainerName,
     /// Slots (bounded to [`MAX_WINDOW_SLOTS`]).
     pub slots: Vec<Option<ItemStack>>,
+    /// Server stack IDs aligned with slots, zero for empty slots.
+    pub stack_ids: Vec<i32>,
     /// Container integer properties (furnace/brewing stand).
     pub properties: BTreeMap<i32, i32>,
     /// Container type when opened via `ContainerOpen`.
@@ -438,6 +494,7 @@ impl WindowState {
             window_id,
             container,
             slots: Vec::new(),
+            stack_ids: Vec::new(),
             properties: BTreeMap::new(),
             container_type: None,
         }
@@ -458,6 +515,7 @@ impl Default for InventoryState {
         let mut windows = BTreeMap::new();
         let mut main = WindowState::new(WINDOW_ID_INVENTORY);
         main.slots = vec![None; MAIN_INVENTORY_SLOTS];
+        main.stack_ids = vec![0; MAIN_INVENTORY_SLOTS];
         windows.insert(WINDOW_ID_INVENTORY, main);
         Self {
             windows,
@@ -491,9 +549,27 @@ impl InventoryState {
             .filter(|item| !item.is_null())
     }
 
+    /// Returns the item with its network identity, or a canonical empty hand.
+    #[must_use]
+    pub fn held_item(&self) -> bol_protocol::ItemStackWrapper {
+        let slot = usize::from(self.hotbar_slot());
+        let Some(item) = self.slot(WINDOW_ID_INVENTORY, slot) else {
+            return bol_protocol::ItemStackWrapper::new(0, ItemStack::null());
+        };
+        let id = self.windows[&WINDOW_ID_INVENTORY].stack_ids[slot];
+        bol_protocol::ItemStackWrapper::new(id, item.clone())
+    }
     /// Applies `ContainerOpen`.
     pub fn apply_open(&mut self, packet: &ContainerOpen) {
         let window_id = u32::from(packet.window_id);
+        if window_id != WINDOW_ID_INVENTORY
+            && self
+                .windows
+                .get(&window_id)
+                .is_some_and(|w| w.container_type.is_some())
+        {
+            self.windows.remove(&window_id);
+        }
         let window = self
             .windows
             .entry(window_id)
@@ -509,16 +585,28 @@ impl InventoryState {
         }
     }
 
+    fn packet_window(&mut self, id: u32) -> Result<&mut WindowState, &'static str> {
+        // Open and close use byte IDs, while slot/content carry a VarUInt.
+        if self.windows.len() >= 256 && !self.windows.contains_key(&id) {
+            return Err("too many inventory windows");
+        }
+        Ok(self
+            .windows
+            .entry(id)
+            .or_insert_with(|| WindowState::new(id)))
+    }
     /// Applies `InventoryContent`, replacing the full slot array.
     pub fn apply_content(&mut self, packet: &InventoryContent) -> Result<(), &'static str> {
         if packet.items.len() > MAX_WINDOW_SLOTS {
             return Err("inventory content exceeds slot limit");
         }
-        let window = self
-            .windows
-            .entry(packet.window_id)
-            .or_insert_with(|| WindowState::new(packet.window_id));
+        let window = self.packet_window(packet.window_id)?;
         window.container = packet.container_name;
+        window.stack_ids = packet
+            .items
+            .iter()
+            .map(|w| if w.stack.is_null() { 0 } else { w.stack_id })
+            .collect();
         window.slots = packet
             .items
             .iter()
@@ -533,14 +621,17 @@ impl InventoryState {
         if slot >= MAX_WINDOW_SLOTS {
             return Err("slot index exceeds limit");
         }
-        let window = self
-            .windows
-            .entry(packet.window_id)
-            .or_insert_with(|| WindowState::new(packet.window_id));
+        let window = self.packet_window(packet.window_id)?;
         window.container = packet.container_name;
         if window.slots.len() <= slot {
             window.slots.resize(slot + 1, None);
+            window.stack_ids.resize(slot + 1, 0);
         }
+        window.stack_ids[slot] = if packet.item.stack.is_null() {
+            0
+        } else {
+            packet.item.stack_id
+        };
         window.slots[slot] = (!packet.item.stack.is_null()).then(|| packet.item.stack.clone());
         Ok(())
     }
@@ -602,7 +693,7 @@ impl InventoryState {
 pub struct CraftRecipe {
     /// Recipe network ID.
     pub network_id: u32,
-    /// Ingredient `(item id, meta)` keys.
+    /// Ingredient `(item id, meta)` keys. Shaped holes are `(0, 0)`.
     pub ingredients: Vec<(i32, i32)>,
     /// Output item `(id, meta, count)`.
     pub output: (i32, u32, u8),
@@ -641,15 +732,28 @@ impl CraftingBook {
     /// Finds a recipe matching an unordered ingredient list (shapeless).
     #[must_use]
     pub fn match_shapeless(&self, items: &[(i32, i32)]) -> Option<&CraftRecipe> {
-        let mut wanted: Vec<(i32, i32)> = items.to_vec();
-        wanted.sort_unstable();
+        let mut remaining = Vec::new();
         self.recipes.iter().find(|recipe| {
-            if recipe.grid.is_some() {
+            if recipe.grid.is_some() || recipe.ingredients.len() != items.len() {
                 return false;
             }
-            let mut have = recipe.ingredients.clone();
-            have.sort_unstable();
-            have == wanted
+            remaining.clear();
+            remaining.extend_from_slice(items);
+            for wildcard in [false, true] {
+                for &(id, meta) in &recipe.ingredients {
+                    if (meta == 0x7fff) != wildcard {
+                        continue;
+                    }
+                    let Some(index) = remaining
+                        .iter()
+                        .position(|&(actual, value)| id == actual && (wildcard || meta == value))
+                    else {
+                        return false;
+                    };
+                    remaining.swap_remove(index);
+                }
+            }
+            true
         })
     }
 
@@ -663,7 +767,14 @@ impl CraftingBook {
             if rw != width || usize::from(rw) * usize::from(rh) != items.len() {
                 return false;
             }
-            recipe.ingredients.as_slice() == items
+            recipe.ingredients.len() == items.len()
+                && recipe
+                    .ingredients
+                    .iter()
+                    .zip(items)
+                    .all(|(&(id, meta), &(actual, value))| {
+                        id == actual && (meta == value || meta == 0x7fff)
+                    })
         })
     }
 
@@ -673,6 +784,9 @@ impl CraftingBook {
         recipe_id: u32,
         request_id: i32,
     ) -> Result<ItemStackRequestPacket, &'static str> {
+        if request_id >= 0 || request_id & 1 == 0 {
+            return Err("craft request ID must be negative and odd");
+        }
         if !self.recipes.iter().any(|r| r.network_id == recipe_id) {
             return Err("unknown recipe network id");
         }
@@ -810,7 +924,7 @@ impl BlockBreakState {
         }
         let target = self.target?;
         if let Some(last) = self.last_continue_tick
-            && tick.saturating_sub(last) < BREAK_CONTINUE_INTERVAL_TICKS
+            && tick.wrapping_sub(last) < BREAK_CONTINUE_INTERVAL_TICKS
         {
             return None;
         }
@@ -863,7 +977,7 @@ fn descriptor_key(descriptor: Option<&ItemDescriptor>) -> Option<(i32, i32)> {
 }
 
 fn recipe_output(stack: &ItemStack) -> Option<(i32, u32, u8)> {
-    (!stack.is_null()).then_some((stack.id, stack.meta, stack.count))
+    (!stack.is_null() && stack.count > 0).then_some((stack.id, stack.meta, stack.count))
 }
 
 /// Aggregated client HUD/gameplay state.
@@ -966,9 +1080,27 @@ impl GameplayState {
                     let Some(output) = recipe.output.first().and_then(recipe_output) else {
                         continue;
                     };
+                    if !(1..=3).contains(&width)
+                        || !(1..=3).contains(&height)
+                        || recipe.input.len() != usize::from(height)
+                        || recipe
+                            .input
+                            .iter()
+                            .any(|row| row.len() != usize::from(width))
+                    {
+                        continue;
+                    }
                     let mut ingredients = Vec::new();
                     let mut supported = true;
                     for ingredient in recipe.input.iter().flatten() {
+                        if ingredient.descriptor.is_some() && ingredient.count != 1 {
+                            supported = false;
+                            break;
+                        }
+                        if ingredient.descriptor.is_none() && ingredient.count == 0 {
+                            ingredients.push((0, 0));
+                            continue;
+                        }
                         match descriptor_key(ingredient.descriptor.as_ref()) {
                             Some(key) => ingredients.push(key),
                             None => {
@@ -977,7 +1109,7 @@ impl GameplayState {
                             }
                         }
                     }
-                    if !supported {
+                    if !supported || ingredients.iter().all(|&(id, _)| id == 0) {
                         continue;
                     }
                     self.crafting.insert(CraftRecipe {
@@ -991,6 +1123,9 @@ impl GameplayState {
                     let Some(output) = recipe.output.first().and_then(recipe_output) else {
                         continue;
                     };
+                    if recipe.input.is_empty() || recipe.input.iter().any(|i| i.count != 1) {
+                        continue;
+                    }
                     let mut ingredients = Vec::with_capacity(recipe.input.len());
                     let mut supported = true;
                     for ingredient in &recipe.input {
@@ -1072,6 +1207,135 @@ mod tests {
             descriptor: Some(ItemDescriptor::IntIdMeta { id, meta }),
             count: 1,
         }
+    }
+
+    #[test]
+    fn translation_expansion_respects_utf8_budget() {
+        let output = format_translation(&"%1".repeat(1024), &["星".repeat(10000)]);
+        assert!(output.len() <= MAX_TRANSLATED_BYTES);
+        assert!(output.len() >= MAX_TRANSLATED_BYTES - 3);
+        assert_eq!(format_translation("%% %s %1", &[]), "% %s %1");
+    }
+
+    #[test]
+    fn continue_break_wraps_at_tick_boundary() {
+        let mut state = BlockBreakState::default();
+        state.start(UBlockPos::new(0, 0, 0), 1, 2);
+        assert!(state.continue_if_due(u32::MAX - 1).is_some());
+        assert!(state.continue_if_due(0).is_none());
+        assert!(state.continue_if_due(2).is_some());
+    }
+
+    #[test]
+    fn custom_controls_validate_types_and_indices() {
+        use serde_json::json;
+        let mut forms = FormQueue::default();
+        forms.apply_request(&ModalFormRequest{form_id:10,form_data:json!({"type":"custom_form","content":[{"type":"toggle"},{"type":"dropdown","options":["A"]},{"type":"slider","min":1,"max":5},{"type":"label"}]}).to_string()});
+        for (a, b, c) in [(json!(1), 0, 1), (json!(true), 1, 2), (json!(true), 0, 6)] {
+            assert!(
+                forms
+                    .respond(
+                        10,
+                        FormResponse::Custom(vec![a, json!(b), json!(c), json!(null)])
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            forms
+                .respond(
+                    10,
+                    FormResponse::Custom(vec![json!(true), json!(0), json!(5), json!(null)])
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn oversized_response_can_be_retried() {
+        let mut q = FormQueue::default();
+        q.apply_request(&ModalFormRequest {
+            form_id: 7,
+            form_data: r#"{"type":"custom_form","content":[{"type":"input"}]}"#.into(),
+        });
+        assert!(
+            q.respond(7, FormResponse::Custom(vec!["x".repeat(1_048_576).into()]))
+                .is_err()
+        );
+        assert!(
+            q.respond(7, FormResponse::Custom(vec!["ok".into()]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn malformed_menu_entries_are_not_selectable() {
+        assert_eq!(
+            classify_form_json(r#"{"type":"form","buttons":[{"text":1}]}"#),
+            FormKind::Unknown
+        );
+    }
+
+    #[test]
+    fn window_budget_preserves_updates_to_existing_windows() {
+        let mut state = InventoryState::default();
+        for id in 1..256 {
+            state.packet_window(id).unwrap();
+        }
+        assert!(state.packet_window(u32::MAX).is_err());
+        assert!(state.packet_window(0).is_ok());
+        assert_eq!(state.windows().len(), 256);
+    }
+
+    #[test]
+    fn reopening_window_drops_old_properties() {
+        let mut inventory = InventoryState::default();
+        let open = ContainerOpen {
+            window_id: 3,
+            container_type: 0,
+            container_position: UBlockPos::new(0, 0, 0),
+            container_entity_unique_id: -1,
+        };
+        inventory.apply_open(&open);
+        inventory
+            .apply_set_data(&ContainerSetData {
+                window_id: 3,
+                property: 1,
+                value: 8,
+            })
+            .unwrap();
+        inventory.apply_open(&open);
+        assert!(inventory.window(3).unwrap().properties.is_empty());
+        assert_eq!(
+            inventory.window(0).unwrap().slots.len(),
+            MAIN_INVENTORY_SLOTS
+        );
+    }
+
+    #[test]
+    fn shapeless_wildcards_consume_only_unreserved_items() {
+        let mut book = CraftingBook::default();
+        book.insert(CraftRecipe {
+            network_id: 4,
+            ingredients: vec![(5, 0x7fff), (5, 1)],
+            output: (8, 0, 1),
+            grid: None,
+        });
+        assert!(book.match_shapeless(&[(5, 1), (5, 2)]).is_some());
+        assert!(book.match_shapeless(&[(5, 2), (5, 2)]).is_none());
+    }
+
+    #[test]
+    fn shaped_metadata_wildcard_still_checks_item_identity() {
+        let mut book = CraftingBook::default();
+        book.insert(CraftRecipe {
+            network_id: 3,
+            ingredients: vec![(5, 0x7fff)],
+            output: (8, 0, 1),
+            grid: Some((1, 1)),
+        });
+        assert!(book.match_shaped(1, &[(5, 4)]).is_some());
+        assert!(book.match_shaped(1, &[(4, 4)]).is_none());
     }
 
     #[test]
@@ -1254,6 +1518,7 @@ mod tests {
         };
         state.on_inventory_content(&content).unwrap();
         assert_eq!(state.inventory.slot(0, 0).unwrap().count, 4);
+        assert_eq!(state.inventory.held_item(), content.items[0]);
         assert!(state.inventory.slot(0, 1).is_none());
 
         let slot = InventorySlot {
@@ -1265,6 +1530,19 @@ mod tests {
         };
         state.on_inventory_slot(&slot).unwrap();
         assert_eq!(state.inventory.slot(0, 1).unwrap().id, 11);
+        let mut selection = state.clone();
+        selection.set_inventory_hotbar_slot(1);
+        assert_eq!(selection.inventory.held_item(), slot.item);
+        selection
+            .on_inventory_slot(&InventorySlot {
+                item: ItemStackWrapper::new(0, ItemStack::null()),
+                ..slot.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            selection.inventory.held_item(),
+            ItemStackWrapper::new(0, ItemStack::null())
+        );
 
         state.on_container_open(&ContainerOpen {
             window_id: 3,
@@ -1353,7 +1631,10 @@ mod tests {
                 repetitions: 1,
             }]
         );
-        assert!(book.craft_request(99, 1).is_err());
+        assert!(book.craft_request(99, -1).is_err());
+        for invalid in [0, 1, -2, i32::MIN] {
+            assert!(book.craft_request(8, invalid).is_err());
+        }
         let encoded = packet.encode().unwrap();
         assert_eq!(ItemStackRequestPacket::decode(&encoded).unwrap(), packet);
     }
@@ -1413,11 +1694,29 @@ mod tests {
             recipe_net_id: 13,
         });
         state.on_crafting_data(&CraftingData {
-            recipes_with_type_ids: vec![shaped, shapeless, skipped],
+            recipes_with_type_ids: vec![shaped.clone(), shapeless, skipped],
             clean_recipes: true,
             ..CraftingData::default()
         });
         assert_eq!(state.crafting.recipes().len(), 2);
+        let RecipeWithTypeId::Shaped(mut sparse) = shaped else {
+            unreachable!()
+        };
+        sparse.input[0][1] = RecipeIngredient {
+            descriptor: None,
+            count: 0,
+        };
+        let mut other = GameplayState::default();
+        other.on_crafting_data(&CraftingData {
+            recipes_with_type_ids: vec![RecipeWithTypeId::Shaped(sparse)],
+            ..Default::default()
+        });
+        assert!(
+            other
+                .crafting
+                .match_shaped(2, &[(5, -1), (0, 0), (6, 0), (5, -1)])
+                .is_some()
+        );
         let flattened = state
             .crafting
             .match_shaped(2, &[(5, -1), (6, 0), (6, 0), (5, -1)])
@@ -1440,11 +1739,22 @@ mod tests {
             recipe_net_id: 14,
         });
         state.on_crafting_data(&CraftingData {
-            recipes_with_type_ids: vec![extra],
+            recipes_with_type_ids: vec![extra.clone()],
             clean_recipes: false,
             ..CraftingData::default()
         });
         assert_eq!(state.crafting.recipes().len(), 3);
+        let RecipeWithTypeId::Shapeless(mut invalid) = extra else {
+            unreachable!()
+        };
+        invalid.input[0].count = 2;
+        state.on_crafting_data(&CraftingData {
+            recipes_with_type_ids: vec![RecipeWithTypeId::Shapeless(invalid)],
+            clean_recipes: true,
+            ..Default::default()
+        });
+        assert!(state.crafting.recipes().is_empty());
+        assert!(recipe_output(&item(3, 0)).is_none());
     }
 
     #[test]

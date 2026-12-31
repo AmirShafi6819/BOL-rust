@@ -110,8 +110,15 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
         };
     }
 
-    let mut strafe = input.strafe.clamp(-1.0, 1.0) * 0.98;
-    let mut forward = input.forward.clamp(-1.0, 1.0) * 0.98;
+    let axis = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1.0, 1.0) * 0.98
+        } else {
+            0.0
+        }
+    };
+    let mut strafe = axis(input.strafe);
+    let mut forward = axis(input.forward);
     if input.sneak {
         strafe *= SNEAK_INPUT_MULTIPLIER;
         forward *= SNEAK_INPUT_MULTIPLIER;
@@ -149,7 +156,7 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
         let norm = mag_sq.sqrt().max(1.0);
         let sx = strafe / norm * accel;
         let fz = forward / norm * accel;
-        let rad = input.yaw_deg.to_radians();
+        let rad = state.yaw_deg.to_radians();
         let sin_y = rad.sin();
         let cos_y = rad.cos();
         state.vel.x += sx * cos_y - fz * sin_y;
@@ -193,6 +200,45 @@ pub fn step_player(mut state: PlayerState, input: StepInput, colliders: &[Aabb])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_strafe_does_not_cancel_forward() {
+        let s = PlayerState::default();
+        let i = StepInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        for strafe in [f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                step_player(s, StepInput { strafe, ..i }, &[]),
+                step_player(s, i, &[])
+            );
+        }
+    }
+
+    #[test]
+    fn bad_yaw_preserves_last_direction() {
+        let s = PlayerState {
+            yaw_deg: 90.0,
+            ..Default::default()
+        };
+        let input = StepInput {
+            forward: 1.0,
+            yaw_deg: f32::NAN,
+            ..Default::default()
+        };
+        assert_eq!(
+            step_player(s, input, &[]),
+            step_player(
+                s,
+                StepInput {
+                    yaw_deg: 90.0,
+                    ..input
+                },
+                &[]
+            )
+        );
+    }
 
     #[test]
     fn standing_player_jumps_and_lands_on_floor() {

@@ -335,8 +335,13 @@ fn format_connection_event(attempt: u32, event: &ConnectionEvent) -> String {
 }
 
 fn log_excerpt(text: &str, max_chars: usize) -> String {
-    let mut excerpt: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
+    let mut chars = text.chars();
+    let mut excerpt: String = chars
+        .by_ref()
+        .take(max_chars)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if chars.next().is_some() {
         excerpt.push_str("...");
     }
     excerpt
@@ -469,11 +474,15 @@ impl ServerWorker {
 
     /// Queues outbound protocol packets for the active connection without
     /// blocking. Returns `false` when the bounded command queue is full,
-    /// the worker has stopped, the batch is empty/too large, or the session
-    /// is not yet in the playing phase (the worker discards non-playing
-    /// commands as soon as it observes them).
+    /// the worker has stopped, or the packet list violates framing limits.
+    /// Queued commands observed outside the playing phase are discarded.
     pub fn send_packets(&self, packets: Vec<Vec<u8>>) -> bool {
         if packets.is_empty() || packets.len() > MAX_PACKETS_PER_COMMAND {
+            return false;
+        }
+        if packets.iter().any(Vec::is_empty)
+            || bol_protocol::batch::validate_batch_limits(&packets).is_err()
+        {
             return false;
         }
         match self.commands.try_send(ServerCommand::SendPackets(packets)) {
@@ -965,6 +974,7 @@ mod tests {
         assert!(text.ends_with(&format!("{}...", "x".repeat(120))));
         assert!(!text.contains(&"x".repeat(121)));
         assert_eq!(log_excerpt("abc", 3), "abc");
+        assert_eq!(log_excerpt("星\n星x", 3), "星 星...");
         assert_eq!(log_excerpt("abcd", 3), "abc...");
     }
 
@@ -973,6 +983,11 @@ mod tests {
         let config = ConnectionConfig::offline("127.0.0.1:notaport", "QueueTester");
         let worker = ServerWorker::spawn(config, Box::new(|| {})).expect("spawn worker");
         assert!(!worker.send_packets(Vec::new()));
+        assert!(!worker.send_packets(vec![vec![]]));
+        assert!(!worker.send_packets(vec![vec![
+            0;
+            bol_protocol::batch::DEFAULT_MAX_PACKET_BYTES + 1
+        ]]));
         let too_many = vec![vec![0u8; 1]; MAX_PACKETS_PER_COMMAND + 1];
         assert!(!worker.send_packets(too_many));
         // A single valid batch is accepted while the worker is running.

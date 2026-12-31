@@ -95,6 +95,8 @@ impl PlayerController {
     /// Replaces the predicted state directly (for example after a teleport).
     pub fn set_state(&mut self, state: PlayerState) {
         self.state = state;
+        self.in_water = false;
+        self.climbing = false;
     }
 
     /// Whether the last tick touched a climbable block.
@@ -136,9 +138,6 @@ impl PlayerController {
         }
         if !input.forward.is_finite() {
             input.forward = 0.0;
-        }
-        if !input.yaw_deg.is_finite() {
-            input.yaw_deg = 0.0;
         }
         if !input.ground_slipperiness.is_finite() {
             input.ground_slipperiness = 0.6;
@@ -199,15 +198,14 @@ impl PlayerController {
         self.state = step_player(self.state, effective, &colliders);
 
         if let Some(target) = controlled_vertical {
+            // Gravity already changed the velocity after collision resolution.
+            // Use the contact flag, independent of the direction of gravity.
+            self.state.vel.y = if self.state.vertical_collision {
+                0.0
+            } else {
+                target
+            };
             if self.climbing {
-                // Climbable contact overrides gravity and horizontal pose
-                // switching; retain the commanded climb speed unless blocked.
-                self.state.vel.y =
-                    if self.state.vertical_collision && target * self.state.vel.y <= 0.0 {
-                        0.0
-                    } else {
-                        target
-                    };
                 self.state.pose = if input.sneak {
                     PlayerPose::Sneaking
                 } else {
@@ -217,12 +215,6 @@ impl PlayerController {
                 // `step_player` already applied horizontal drag once; only
                 // restore the controlled vertical velocity (avoid double drag).
                 self.state.pose = PlayerPose::Swimming;
-                self.state.vel.y =
-                    if self.state.vertical_collision && target * self.state.vel.y <= 0.0 {
-                        0.0
-                    } else {
-                        target
-                    };
             }
         }
 
@@ -252,6 +244,8 @@ impl PlayerController {
         if !position_valid || !velocity_valid {
             return false;
         }
+        self.in_water = false;
+        self.climbing = false;
         self.state.pos = Vec3f::new(position[0], position[1], position[2]);
         self.state.vel = Vec3f::new(velocity[0], velocity[1], velocity[2]);
         self.state.on_ground = on_ground;
@@ -262,8 +256,14 @@ impl PlayerController {
     }
 
     /// Resets the prediction to a spawn position/orientation, clearing
-    /// velocity and cached liquid/climb state.
+    /// velocity and cached liquid/climb state. Invalid positions leave prediction intact.
     pub fn reset_to_spawn(&mut self, position: [f32; 3], yaw_deg: f32, pitch_deg: f32) {
+        if !position
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= MAX_CORRECTION_COORDINATE)
+        {
+            return;
+        }
         let yaw_deg = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
         let pitch_deg = if pitch_deg.is_finite() {
             pitch_deg
@@ -317,6 +317,79 @@ mod tests {
 
         fn is_climbable(&self, _position: Vec3f) -> bool {
             self.climbable
+        }
+    }
+
+    #[test]
+    fn controller_and_replay_agree_on_invalid_look() {
+        let world = TestWorld {
+            water: false,
+            floor: false,
+            climbable: false,
+        };
+        let state = PlayerState {
+            yaw_deg: 90.0,
+            ..Default::default()
+        };
+        let input = StepInput {
+            forward: 1.0,
+            yaw_deg: f32::NAN,
+            ..Default::default()
+        };
+        let mut player = PlayerController::new(state);
+        assert_eq!(
+            player.step(input, &world).state,
+            step_player(state, input, &[])
+        );
+    }
+
+    #[test]
+    fn invalid_spawn_position_does_not_replace_a_valid_player() {
+        let mut c = PlayerController::new(PlayerState::default());
+        c.reset_to_spawn([2., 64., 4.], 30., 25.);
+        let before = c.clone();
+        for v in [f32::NAN, f32::INFINITY, MAX_CORRECTION_COORDINATE * 2.] {
+            c.reset_to_spawn([v, 0., 0.], 0., 0.);
+            assert_eq!(c, before);
+        }
+    }
+
+    #[test]
+    fn relocation_invalidates_only_accepted_environment_samples() {
+        let mut c = PlayerController::new(PlayerState::default());
+        let w = TestWorld {
+            water: true,
+            climbable: true,
+            floor: false,
+        };
+        c.step(StepInput::default(), &w);
+        assert!(!c.apply_server_correction([f32::NAN; 3], [0.; 3], false));
+        assert!(c.is_in_water() && c.is_climbing());
+        assert!(c.apply_server_correction([1.; 3], [0.; 3], false));
+        assert!(!c.is_in_water() && !c.is_climbing());
+        c.step(StepInput::default(), &w);
+        c.set_state(PlayerState::default());
+        assert!(!c.is_in_water() && !c.is_climbing());
+    }
+
+    #[test]
+    fn controlled_descent_does_not_build_velocity_into_floor() {
+        for water in [true, false] {
+            let world = TestWorld {
+                water,
+                climbable: !water,
+                floor: true,
+            };
+            let mut c = PlayerController::new(PlayerState::default());
+            let step = c.step(
+                StepInput {
+                    sneak: true,
+                    ..Default::default()
+                },
+                &world,
+            );
+            assert!(step.state.vertical_collision);
+            assert_eq!(step.state.vel.y, 0.0);
         }
     }
 

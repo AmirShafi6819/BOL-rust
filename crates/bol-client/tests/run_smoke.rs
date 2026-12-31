@@ -219,8 +219,8 @@ fn client_binary_capture_proves_visible_geometry_in_the_final_frame() {
     }
     // Small window keeps the readback cheap; --frames bounds the run;
     // --capture reads the final frame back so the test can assert the demo
-    // scene is *visibly* rendered (frame center brighter than the cleared
-    // corner) rather than only that the loop spun N times.
+    // scene contains geometry with color variation beyond a uniform
+    // clear color.
     let output = Command::new(env!("CARGO_BIN_EXE_bol-client"))
         .args([
             "--frames",
@@ -258,6 +258,13 @@ fn client_binary_capture_proves_visible_geometry_in_the_final_frame() {
     let [.., center, corner] = numbers[..] else {
         unreachable!("already asserted four numbers");
     };
+    let varied = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("bol-client: pixels differing from corner="))
+        .expect("RGB variation diagnostic")
+        .parse::<usize>()
+        .unwrap();
+    assert!(varied > 0, "uniform color in captured demo frame: {stdout}");
     // The current 3x1x3 world-placed demo scene fills the viewport at this
     // framing, so both probes are lit rather than a black cleared corner;
     // non-black samples still fail if rendering produces a blank frame.

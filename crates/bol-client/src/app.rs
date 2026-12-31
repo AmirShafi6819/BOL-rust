@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use bol_core::{ChunkPos, DimensionId};
 use bol_physics::{PlayerController, PlayerState, StepInput};
 use bol_protocol::{
-    InputFlags65, InventoryTransaction, InventoryTransactionData, ItemStack, ItemStackWrapper,
-    MovePlayer, MovePlayerMode, PlayerAction, PlayerAuthInput, UBlockPos, input_flag,
-    item_use_action, player_action, predicted_result, trigger_type,
+    InputFlags65, InventoryTransaction, InventoryTransactionData, MovePlayer, MovePlayerMode,
+    PlayerAction, PlayerAuthInput, UBlockPos, input_flag, item_use_action, player_action,
+    predicted_result, trigger_type,
 };
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
@@ -51,9 +51,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 use crate::block_registry::BlockVisuals;
 use crate::camera_controller::CameraController;
 use crate::demo_scene;
-use crate::gameplay::{
-    BlockBreakReconciliation, ChatInput, GameplayState, WINDOW_ID_INVENTORY, parse_chat_input,
-};
+use crate::gameplay::{BlockBreakReconciliation, ChatInput, GameplayState, parse_chat_input};
 use crate::server_connection::{ServerMessage, ServerWorker, format_server_message};
 use crate::server_scene::{SceneMeshJob, SceneMeshLimits, ServerChunkStore, ServerWorldView};
 use crate::streaming::{ChunkStreamer, DEFAULT_STREAM_RADIUS, StreamUpdate};
@@ -395,7 +393,12 @@ fn validate_server_address(server: &str) -> Result<(), String> {
             "invalid --server value '{server}': expected host:port\n{USAGE}"
         ));
     };
-    if host.is_empty() || host == "[]" {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+        || (host.contains([':', '[', ']']) && server.parse::<std::net::SocketAddrV6>().is_err())
+    {
         return Err(format!(
             "invalid --server value '{server}': expected host:port\n{USAGE}"
         ));
@@ -689,7 +692,7 @@ impl ClientApp {
                 match self.received_chunks.apply_update_block(&packet) {
                     Ok(true) => {
                         self.server_scene_dirty = true;
-                        let actionbar = if packet.layer == 0 {
+                        if packet.layer == 0 {
                             let is_air = self.block_visuals.as_ref().is_some_and(|visuals| {
                                 ServerWorldView::new(&self.received_chunks, visuals).is_air(
                                     packet.position.x,
@@ -697,7 +700,7 @@ impl ClientApp {
                                     packet.position.z,
                                 )
                             });
-                            match self.gameplay.block_break.reconcile(
+                            let actionbar = match self.gameplay.block_break.reconcile(
                                 packet.position,
                                 packet.new_block_runtime_id,
                                 is_air,
@@ -708,21 +711,10 @@ impl ClientApp {
                                     packet.position.x, packet.position.y, packet.position.z
                                 ),
                                 BlockBreakReconciliation::Unchanged
-                                | BlockBreakReconciliation::Unrelated => format!(
-                                    "Block updated at {}, {}, {}",
-                                    packet.position.x, packet.position.y, packet.position.z
-                                ),
-                            }
-                        } else {
-                            format!(
-                                "Block layer {} updated at {}, {}, {}",
-                                packet.layer,
-                                packet.position.x,
-                                packet.position.y,
-                                packet.position.z
-                            )
-                        };
-                        self.gameplay.title.actionbar = Some(actionbar);
+                                | BlockBreakReconciliation::Unrelated => return,
+                            };
+                            self.gameplay.title.actionbar = Some(actionbar);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => eprintln!("bol-client: update block rejected: {error}"),
@@ -930,6 +922,9 @@ impl ClientApp {
         self.player_runtime_id = 0;
         self.session_playing = false;
         self.server_tick = 0;
+        self.pending_teleport_ack = false;
+        self.was_sprinting = false;
+        self.controller.clear_keys();
         self.tick_accumulator = 0.0;
         self.chat_open = false;
         self.chat_input.clear();
@@ -1334,6 +1329,9 @@ impl ClientApp {
     }
 
     fn open_chat(&mut self) {
+        if self.gameplay.block_break.held {
+            self.stop_break_block();
+        }
         self.chat_open = true;
         self.chat_input.clear();
         self.controller.clear_keys();
@@ -1488,12 +1486,7 @@ impl ClientApp {
         };
         let place_at = adjacent_position(hit, face);
         let hotbar_slot = self.gameplay.inventory_hotbar_slot();
-        let item = self
-            .gameplay
-            .inventory
-            .slot(WINDOW_ID_INVENTORY, usize::from(hotbar_slot))
-            .cloned()
-            .unwrap_or_else(ItemStack::null);
+        let item = self.gameplay.inventory.held_item();
         let packet = InventoryTransaction {
             legacy_request_id: 0,
             legacy_set_item_slots: Vec::new(),
@@ -1504,7 +1497,7 @@ impl ClientApp {
                 block_position: hit,
                 block_face: face,
                 hotbar_slot: i32::from(hotbar_slot),
-                item_in_hand: ItemStackWrapper::new(0, item),
+                item_in_hand: item,
                 player_position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
                 clicked_position: [0.5, 0.5, 0.5],
                 block_runtime_id: runtime_id,
@@ -1618,6 +1611,9 @@ impl ClientApp {
             ..StepInput::default()
         };
         let mut outgoing = Vec::with_capacity(ticks as usize * 2);
+        // Stage transitions until the complete batch is accepted by the worker.
+        let mut pending_ack = self.pending_teleport_ack;
+        let mut previous_sprint = self.was_sprinting;
         for _ in 0..ticks {
             let Some(visuals) = self.block_visuals.as_ref() else {
                 break;
@@ -1659,7 +1655,7 @@ impl ClientApp {
                 };
                 outgoing.push(action.encode());
             }
-            let was_sprinting = std::mem::replace(&mut self.was_sprinting, input.sprint);
+            let was_sprinting = previous_sprint;
             let frame = AuthInputFrame {
                 sprinting: input.sprint,
                 was_sprinting,
@@ -1678,16 +1674,21 @@ impl ClientApp {
                 sneak,
                 horizontal_collision: state.horizontal_collision,
                 vertical_collision: state.vertical_collision,
-                handled_teleport: std::mem::take(&mut self.pending_teleport_ack),
+                handled_teleport: pending_ack,
                 tick: self.server_tick,
             };
             match build_player_auth_input(&frame).encode() {
-                Ok(bytes) => outgoing.push(bytes),
+                Ok(bytes) => {
+                    outgoing.push(bytes);
+                    previous_sprint = input.sprint;
+                    pending_ack = false;
+                }
                 Err(error) => eprintln!("bol-client: PlayerAuthInput encode failed: {error}"),
             }
         }
-        if !outgoing.is_empty() {
-            let _ = self.send_packets(outgoing, "player simulation");
+        if !outgoing.is_empty() && self.send_packets(outgoing, "player simulation") {
+            self.pending_teleport_ack = pending_ack;
+            self.was_sprinting = previous_sprint;
         }
     }
 
@@ -2354,7 +2355,7 @@ fn adjacent_position(block: UBlockPos, face: i32) -> UBlockPos {
 /// Cycles the hotbar selection in `0..=8`; positive wheel steps move the
 /// selection down (the common scroll convention), wrapping around.
 fn cycle_hotbar_slot(current: u8, steps: i32) -> u8 {
-    (i32::from(current) - steps).rem_euclid(9) as u8
+    (i32::from(current) - steps.rem_euclid(9)).rem_euclid(9) as u8
 }
 
 /// Derives a stable per-username command-origin UUID for offline sessions.
@@ -2482,6 +2483,32 @@ fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_endpoints_require_bracketed_ipv6_and_plain_hostnames() {
+        for addr in ["[::1]:19132", "[2001:db8::1]:19132", "example.org:19132"] {
+            assert!(validate_server_address(addr).is_ok());
+        }
+        for addr in [
+            "::1:19132",
+            "[::1:19132",
+            "[invalid]:19132",
+            "https://host:19132",
+            "host/path:19132",
+        ] {
+            assert!(validate_server_address(addr).is_err());
+        }
+    }
+
+    #[test]
+    fn wheel_stays_in_range_for_large_signed_deltas() {
+        for steps in [i32::MIN, i32::MAX] {
+            assert_eq!(
+                cycle_hotbar_slot(8, steps),
+                (8 - i64::from(steps)).rem_euclid(9) as u8
+            );
+        }
+    }
 
     #[test]
     fn spawn_view_converts_bedrock_degrees_to_radians() {

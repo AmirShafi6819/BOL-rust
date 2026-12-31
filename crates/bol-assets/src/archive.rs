@@ -66,10 +66,6 @@ impl PackArchive {
         let entries_total = u16_le(bytes, eocd + 10)?;
         let cd_size = u32_le(bytes, eocd + 12)?;
         let cd_offset = u32_le(bytes, eocd + 16)?;
-        let comment_len = u16_le(bytes, eocd + 20)?;
-        if eocd + EOCD_MIN_LEN + usize::from(comment_len) > bytes.len() {
-            return Err(archive_err("truncated end of central directory comment"));
-        }
         if disk_number != 0 || cd_start_disk != 0 || entries_on_disk != entries_total {
             return Err(archive_err("multi-disk archives are not supported"));
         }
@@ -89,8 +85,8 @@ impl PackArchive {
         let cd_end = cd_start
             .checked_add(cd_len)
             .ok_or_else(|| archive_err("central directory range overflow"))?;
-        if cd_end > bytes.len() {
-            return Err(archive_err("central directory extends past archive end"));
+        if cd_end > eocd {
+            return Err(archive_err("central directory overlaps end record"));
         }
 
         let mut entries = BTreeMap::new();
@@ -164,9 +160,10 @@ impl PackArchive {
             let is_directory = name.ends_with('/');
             let normalized = if is_directory {
                 let trimmed = name.trim_end_matches('/');
-                if !trimmed.is_empty() {
-                    normalize_relative_asset_path(trimmed)?;
+                if trimmed.is_empty() {
+                    return Err(archive_err("absolute archive directory"));
                 }
+                normalize_relative_asset_path(trimmed)?;
                 None
             } else {
                 Some(normalize_relative_asset_path(name)?)
@@ -187,7 +184,7 @@ impl PackArchive {
             let local_end = local
                 .checked_add(LOCAL_HEADER_LEN)
                 .ok_or_else(|| archive_err("local header offset overflow"))?;
-            if local_end > bytes.len() {
+            if local_end > cd_start {
                 return Err(archive_err(format!(
                     "truncated local header for entry {name}"
                 )));
@@ -201,9 +198,21 @@ impl PackArchive {
             let local_method = u16_le(bytes, local + 8)?;
             let local_name_len = usize::from(u16_le(bytes, local + 26)?);
             let local_extra_len = usize::from(u16_le(bytes, local + 28)?);
-            if local_flags & 0x0001 != 0 {
+            if local_flags & (0x0001 | 0x0040 | 0x2000) != 0 {
                 return Err(archive_err(format!(
                     "encrypted archive entry not supported: {name}"
+                )));
+            }
+            if (flags ^ local_flags) & 0x0008 != 0 {
+                return Err(archive_err("inconsistent data descriptor flag"));
+            }
+            if flags & 0x0008 == 0
+                && (u32_le(bytes, local + 14)? != crc_expected
+                    || u32_le(bytes, local + 18)? != compressed_size
+                    || u32_le(bytes, local + 22)? != uncompressed_size)
+            {
+                return Err(archive_err(format!(
+                    "conflicting local size or CRC for {name}"
                 )));
             }
             if local_method != method {
@@ -229,7 +238,7 @@ impl PackArchive {
             let data_end = data_start
                 .checked_add(compressed_len)
                 .ok_or_else(|| archive_err("compressed data range overflow"))?;
-            if data_end > bytes.len() {
+            if data_end > cd_start {
                 return Err(archive_err(format!("truncated data for entry {name}")));
             }
             let compressed = &bytes[data_start..data_end];
@@ -262,6 +271,9 @@ impl PackArchive {
             entries.insert(normalized, data);
         }
 
+        if cursor != cd_end {
+            return Err(archive_err("central directory count and size disagree"));
+        }
         Ok(Self { entries })
     }
 
@@ -376,9 +388,11 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
     }
     let earliest = bytes.len().saturating_sub(EOCD_MIN_LEN + 0xFFFF);
     let latest = bytes.len() - EOCD_MIN_LEN;
-    (earliest..=latest)
-        .rev()
-        .find(|&pos| bytes.get(pos..pos + 4) == Some(EOCD_SIGNATURE))
+    (earliest..=latest).rev().find(|&pos| {
+        bytes.get(pos..pos + 4) == Some(EOCD_SIGNATURE)
+            && u16_le(bytes, pos + 20)
+                .is_ok_and(|n| pos + EOCD_MIN_LEN + usize::from(n) == bytes.len())
+    })
 }
 
 fn u16_le(bytes: &[u8], offset: usize) -> Result<u16> {
@@ -470,6 +484,70 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
         out
+    }
+
+    #[test]
+    fn directory_entries_must_be_relative() {
+        for name in ["/", "///"] {
+            assert!(PackArchive::parse(&build_zip(&[(name, b"", false)])).is_err());
+        }
+        assert!(
+            PackArchive::parse(&build_zip(&[("textures/", b"", false)]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn local_sizes_must_match_unless_a_descriptor_is_declared() {
+        let valid = build_zip(&[("a", b"data", true)]);
+        for offset in [6, 14, 18, 22] {
+            let mut bytes = valid.clone();
+            bytes[offset] ^= if offset == 6 { 8 } else { 1 };
+            assert!(PackArchive::parse(&bytes).is_err());
+        }
+        let mut bytes = valid;
+        let e = find_eocd(&bytes).unwrap();
+        let cd = u32_le(&bytes, e + 16).unwrap() as usize;
+        bytes[6] |= 8;
+        bytes[cd + 8] |= 8;
+        let descriptor = bytes[14..26].to_vec();
+        bytes[14..26].fill(0);
+        bytes[e + 16..e + 20].copy_from_slice(&((cd + 12) as u32).to_le_bytes());
+        bytes.splice(cd..cd, descriptor);
+        assert_eq!(PackArchive::parse(&bytes).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn entry_cannot_read_the_central_header_as_data() {
+        let mut bytes = build_zip(&[("a", b"1", false)]);
+        let e = find_eocd(&bytes).unwrap();
+        let cd = u32_le(&bytes, e + 16).unwrap() as usize;
+        bytes[28..30].copy_from_slice(&1u16.to_le_bytes());
+        let hash = crc32(&bytes[cd..cd + 1]);
+        bytes[14..18].copy_from_slice(&hash.to_le_bytes());
+        bytes[cd + 16..cd + 20].copy_from_slice(&hash.to_le_bytes());
+        assert!(PackArchive::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn directory_records_cannot_be_hidden_by_a_short_count() {
+        let mut bytes = build_zip(&[("a", b"a", false), ("b", b"b", false)]);
+        let e = find_eocd(&bytes).unwrap();
+        bytes[e + 8..e + 12].copy_from_slice(&[1, 0, 1, 0]);
+        assert!(PackArchive::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn signature_inside_zip_comment_preserves_files() {
+        let mut bytes = build_zip(&[("a", b"data", false)]);
+        let n = bytes.len();
+        bytes[n - 2..].copy_from_slice(&24u16.to_le_bytes());
+        bytes.extend_from_slice(EOCD_SIGNATURE);
+        bytes.extend([0; 20]);
+        assert_eq!(PackArchive::parse(&bytes).unwrap().len(), 1);
+        bytes.pop();
+        assert!(PackArchive::parse(&bytes).is_err());
     }
 
     #[test]
@@ -617,6 +695,7 @@ mod tests {
         let eocd = find_eocd(&lie).unwrap();
         let cd_offset = u32_le(&lie, eocd + 16).unwrap() as usize;
         lie[cd_offset + 24..cd_offset + 28].copy_from_slice(&8u32.to_le_bytes());
+        lie[22..26].copy_from_slice(&8u32.to_le_bytes());
         let err = PackArchive::parse(&lie).unwrap_err();
         assert!(matches!(err, AssetError::Archive(_)), "got {err:?}");
     }

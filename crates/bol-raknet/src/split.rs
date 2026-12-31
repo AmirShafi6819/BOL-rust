@@ -130,6 +130,9 @@ impl SplitReassembler {
             .checked_add(data.len())
             .ok_or(RakNetError::InvalidSplit("total byte overflow"))?;
         if next_total_bytes > self.limits.max_total_bytes {
+            if group.received == 0 {
+                self.groups.remove(&info.id);
+            }
             return Err(RakNetError::InvalidSplit(
                 "total buffered byte limit exceeded",
             ));
@@ -161,6 +164,25 @@ impl SplitReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_fragment_does_not_consume_a_group() {
+        let mut splits = SplitReassembler::new(SplitLimits {
+            max_concurrent_splits: 1,
+            max_total_bytes: 1,
+            ..Default::default()
+        });
+        let a = SplitInfo {
+            count: 1,
+            index: 0,
+            id: 1,
+        };
+        assert!(splits.push(a, vec![1, 2]).is_err());
+        assert_eq!(
+            splits.push(SplitInfo { id: 2, ..a }, vec![9]).unwrap(),
+            Some(vec![9])
+        );
+    }
 
     #[test]
     fn reassembles_out_of_order_and_rejects_abuse() {

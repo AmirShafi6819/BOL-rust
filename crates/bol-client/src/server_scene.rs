@@ -170,6 +170,9 @@ impl ServerChunkStore {
 
     pub(crate) fn insert(&mut self, position: [i32; 2], column: ChunkColumn) {
         let column_bytes = column.estimated_bytes();
+        if self.max_columns == 0 || column_bytes > self.max_bytes {
+            return;
+        }
         if let Some(previous) = self.columns.remove(&position) {
             self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
             self.order.retain(|entry| *entry != position);
@@ -272,6 +275,7 @@ impl ServerChunkStore {
         let Some(storage) = subchunk.layers.get_mut(layer) else {
             return Ok(false);
         };
+        let old_len = storage.palette.len();
         set_storage_runtime_block(
             storage,
             world_x.rem_euclid(16) as usize,
@@ -279,6 +283,17 @@ impl ServerChunkStore {
             world_z.rem_euclid(16) as usize,
             runtime_id,
         )?;
+        let growth =
+            storage.palette.len().saturating_sub(old_len) * std::mem::size_of::<PaletteEntry>();
+        self.bytes = self.bytes.saturating_add(growth);
+        while self.bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.columns.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(previous.estimated_bytes());
+            }
+        }
         Ok(true)
     }
 
@@ -507,7 +522,8 @@ fn is_passable(name: &str) -> bool {
     ) || short == "torch"
         || short.ends_with("_torch")
         || short.starts_with("colored_torch_")
-        || short.ends_with("rail")
+        || short == "rail"
+        || short.ends_with("_rail")
         || short.ends_with("_button")
         || short.ends_with("_sign")
         || short.ends_with("_vines")
@@ -604,7 +620,9 @@ impl<'a> ServerWorldView<'a> {
             return false;
         };
         let short = name.strip_prefix("minecraft:").unwrap_or(name);
-        short == "ladder" || short == "vine" || short == "scaffolding" || short.ends_with("_vine")
+        matches!(short, "ladder" | "vine" | "scaffolding")
+            || short.ends_with("_vine")
+            || short.ends_with("_vines")
     }
 
     /// Returns shape-accurate collision AABBs intersecting the broadphase box.
@@ -665,6 +683,9 @@ impl<'a> ServerWorldView<'a> {
             || !pitch_deg.is_finite()
             || !max_distance.is_finite()
             || max_distance < 0.0
+            || origin
+                .iter()
+                .any(|v| v.abs() > bol_physics::MAX_CORRECTION_COORDINATE)
         {
             return None;
         }
@@ -672,7 +693,9 @@ impl<'a> ServerWorldView<'a> {
         let pitch = pitch_deg.to_radians();
         let (sin_yaw, cos_yaw) = yaw.sin_cos();
         let (sin_pitch, cos_pitch) = pitch.sin_cos();
-        let dir = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch];
+        // Snap trigonometric roundoff before computing both the first and later crossings.
+        let dir = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch]
+            .map(|v| if v.abs() < f32::EPSILON { 0.0 } else { v });
         if dir.iter().all(|value| value.abs() < f32::EPSILON) {
             return None;
         }
@@ -766,11 +789,24 @@ impl bol_physics::BlockWorld for ServerWorldView<'_> {
     }
 
     fn is_in_water(&self, position: bol_physics::Vec3f) -> bool {
-        self.is_water_at(
+        let (x, y, z) = (
             position.x.floor() as i32,
             position.y.floor() as i32,
             position.z.floor() as i32,
-        )
+        );
+        if !self.is_water_at(x, y, z) {
+            return false;
+        }
+        let Some(entry) = self.store.block_entry(x, y, z) else {
+            return false;
+        };
+        match self.visuals.resolve(entry).shape {
+            BlockShape::Boxes(model) => model
+                .boxes()
+                .iter()
+                .any(|b| (position.y - y as f32) * 16.0 < f32::from(b.max[1])),
+            _ => true,
+        }
     }
 
     fn is_climbable(&self, position: bol_physics::Vec3f) -> bool {
@@ -809,7 +845,20 @@ pub(crate) fn set_storage_runtime_block(
         Some(index) => index,
         None => {
             if storage.palette.len() >= SUBCHUNK_VOLUME {
-                return Err("palette is full");
+                // Exclude the replaced cell so even 4096 unique cells can change.
+                let mut used = [false; SUBCHUNK_VOLUME];
+                let target = yzx_index(x, y, z);
+                for (cell, &index) in storage.indices.iter().enumerate() {
+                    if cell != target {
+                        *used
+                            .get_mut(usize::from(index))
+                            .ok_or("invalid palette index")? = true;
+                    }
+                }
+                let free = used.iter().position(|v| !*v).ok_or("palette is full")?;
+                storage.palette[free] = PaletteEntry::Runtime(runtime_id);
+                storage.indices[target] = free as u16;
+                return Ok(());
             }
             storage.palette.push(PaletteEntry::Runtime(runtime_id));
             storage.palette.len() - 1
@@ -902,6 +951,83 @@ mod tests {
             )
             .unwrap();
         column
+    }
+
+    #[test]
+    fn shallow_water_does_not_submerge_entire_block() {
+        use bol_physics::{BlockWorld as _, Vec3f};
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, -1, storage_with_block(0, 15, 0, VANILLA_WATER + 7)),
+        );
+        let view = ServerWorldView::new(&store, &visuals);
+        assert!(view.is_in_water(Vec3f::new(0.5, -0.99, 0.5)));
+        assert!(!view.is_in_water(Vec3f::new(0.5, -0.1, 0.5)));
+    }
+
+    #[test]
+    fn vertical_ray_on_integer_boundary_does_not_step_sideways() {
+        let visuals = visuals();
+        let mut store = ServerChunkStore::new();
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(1, 0, 1, VANILLA_STONE)),
+        );
+        let view = ServerWorldView::new(&store, &visuals);
+        assert!(view.raycast_block([1.5, 2., 1.], 0., 90., 5.).is_some());
+        assert!(
+            view.raycast_block([f32::MAX, 0., 0.], -90., 0., 5.)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn palette_growth_is_accounted_and_evicts_oldest() {
+        let column = column_with_storage(1, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE));
+        let size = column.estimated_bytes();
+        let mut store = ServerChunkStore::with_limits(3, size * 2);
+        store.insert(
+            [0, 0],
+            column_with_storage(0, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE)),
+        );
+        store.insert([1, 0], column);
+        assert!(store.set_block(16, 0, 0, 0, VANILLA_WATER).unwrap());
+        assert!(!store.has_column_at(0, 0));
+        assert_eq!(store.bytes(), store.columns[&[1, 0]].estimated_bytes());
+        store.set_block(16, 0, 0, 0, VANILLA_STONE).unwrap();
+        assert_eq!(store.bytes(), size + std::mem::size_of::<PaletteEntry>());
+    }
+
+    #[test]
+    fn full_palette_can_replace_one_unique_cell() {
+        let mut s = PalettedStorage {
+            bits_per_block: 16,
+            is_runtime: true,
+            palette: (0..4096).map(PaletteEntry::Runtime).collect(),
+            indices: (0..4096).collect(),
+        };
+        set_storage_runtime_block(&mut s, 1, 2, 3, 9999).unwrap();
+        assert_eq!(s.get(1, 2, 3), Some(&PaletteEntry::Runtime(9999)));
+        assert_eq!(s.palette.len(), 4096);
+        assert_eq!(s.get(0, 0, 0), Some(&PaletteEntry::Runtime(0)));
+    }
+
+    #[test]
+    fn unstoreable_columns_do_not_evict_loaded_terrain() {
+        let size = test_column(0, 0).estimated_bytes();
+        let mut store = ServerChunkStore::with_limits(1, size);
+        store.insert([0, 0], test_column(0, 0));
+        store.insert(
+            [1, 0],
+            column_with_storage(1, 0, 0, storage_with_block(0, 0, 0, VANILLA_STONE)),
+        );
+        assert!(store.has_column_at(0, 0));
+        assert_eq!(store.bytes(), size);
+        let mut disabled = ServerChunkStore::with_limits(0, size);
+        disabled.insert([0, 0], test_column(0, 0));
+        assert!(disabled.is_empty());
     }
 
     #[test]
@@ -1446,6 +1572,8 @@ mod tests {
             "minecraft:water",
             "minecraft:oak_button",
             "minecraft:ladder",
+            "minecraft:twisting_vines",
+            "minecraft:rail",
             "minecraft:lever",
         ] {
             assert!(is_passable(name), "{name}");
@@ -1455,6 +1583,7 @@ mod tests {
             "minecraft:glass",
             "minecraft:ice",
             "minecraft:trapdoor",
+            "custom:trail",
             "minecraft:oak_fence_gate",
             "minecraft:cobblestone_wall",
             "minecraft:oak_fence",

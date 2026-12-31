@@ -217,3 +217,57 @@ impl Animate {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rowing_requires_finite_time_and_combat_actions_omit_it() {
+        for action_type in [animate_action::ROW_LEFT, animate_action::ROW_RIGHT] {
+            let row = Animate {
+                action_type,
+                entity_runtime_id: u64::MAX,
+                boat_rowing_time: Some(1.25),
+            };
+            let bytes = row.encode();
+            assert_eq!(Animate::decode(&bytes).unwrap(), row);
+            for length in 0..bytes.len() {
+                assert!(Animate::decode(&bytes[..length]).is_err());
+            }
+            assert!(
+                Animate::decode(
+                    &Animate {
+                        boat_rowing_time: Some(f32::NAN),
+                        ..row
+                    }
+                    .encode()
+                )
+                .is_err()
+            );
+        }
+        for action_type in [
+            animate_action::CRITICAL_HIT,
+            animate_action::MAGIC_CRITICAL_HIT,
+        ] {
+            let event = Animate {
+                action_type,
+                entity_runtime_id: 9,
+                boat_rowing_time: None,
+            };
+            let mut bytes = event.encode();
+            assert_eq!(Animate::decode(&bytes).unwrap(), event);
+            bytes.extend([0; 4]);
+            assert!(Animate::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn actor_rotation_roundtrips_all_byte_values_and_full_turns() {
+        for byte in 0..=u8::MAX {
+            let degrees = MoveActorAbsolute::byte_to_degrees(byte);
+            for turn in [-360., 0., 360.] {
+                assert_eq!(MoveActorAbsolute::degrees_to_byte(degrees + turn), byte);
+            }
+        }
+    }
+}

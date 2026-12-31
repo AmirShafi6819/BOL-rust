@@ -7,7 +7,7 @@ use bol_client::app::{AppConfig, USAGE, run};
 /// Sum of the first three channel bytes of one RGBA pixel; channel order
 /// (RGB vs BGR) does not matter for a brightness comparison.
 fn pixel_brightness(frame: &bol_render::renderer::CapturedFrame, x: u32, y: u32) -> u32 {
-    let index = ((y * frame.width + x) * 4) as usize;
+    let index = (y as usize * frame.width as usize + x as usize) * 4;
     let px = &frame.pixels[index..index + 4];
     u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2])
 }
@@ -47,6 +47,14 @@ fn main() -> ExitCode {
             if let Some(frame) = &summary.last_frame {
                 let center = pixel_brightness(frame, frame.width / 2, frame.height / 2);
                 let corner = pixel_brightness(frame, 0, 0);
+                // A clear-only render may be bright. Count RGB differences independently
+                // of channel order and ignore the surface alpha channel.
+                let varied = frame
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[..3] != frame.pixels[..3])
+                    .count();
+                println!("bol-client: pixels differing from corner={varied}");
                 println!(
                     "bol-client: captured frame {}x{}: center_brightness={center} corner_brightness={corner}",
                     frame.width, frame.height

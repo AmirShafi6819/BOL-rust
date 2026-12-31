@@ -159,6 +159,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn section_keys_never_alias_between_dimensions() {
+        let mut seen = std::collections::BTreeSet::new();
+        for dimension in [
+            DimensionId::Overworld,
+            DimensionId::Nether,
+            DimensionId::End,
+        ] {
+            let chunk = ChunkPos::new(-1, i32::MIN);
+            assert!(seen.insert(encode_digp_key(chunk, dimension)));
+            for y in dimension.min_y() / 16..dimension.max_y_exclusive() / 16 {
+                let key = LevelDbKey {
+                    chunk,
+                    dimension,
+                    tag: ChunkKeyTag::SubChunkPrefix as u8,
+                    subchunk_y: Some(y as i8),
+                };
+                let raw = encode_chunk_key(key);
+                assert_eq!(decode_chunk_key(&raw), Some(key));
+                assert!(seen.insert(raw));
+            }
+        }
+    }
+
+    #[test]
     fn chunk_key_lengths_and_negative_subchunk_y() {
         let ow = LevelDbKey {
             chunk: ChunkPos::new(-3, 12),

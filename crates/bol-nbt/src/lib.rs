@@ -292,11 +292,13 @@ pub fn write_disk_compound(
 /// and the global [`DEFAULT_MAX_NODES`] budget. Duplicate names within a
 /// compound are rejected before reading the second value. Separate compounds
 /// may use the same field names.
+/// The requested recursion limit is capped at [`DEFAULT_MAX_DEPTH`].
 pub fn read_named_root(
     r: &mut ByteReader<'_>,
     enc: NbtEncoding,
     max_depth: usize,
 ) -> Result<(String, Tag)> {
+    let max_depth = max_depth.min(DEFAULT_MAX_DEPTH);
     let tag_id = r.read_u8()?;
     if tag_id == 0 {
         return Err(NbtError::ExpectedCompoundRoot(0));
@@ -566,6 +568,39 @@ mod tests {
         m.insert("ia".into(), Tag::IntArray(vec![-5, 0, 5]));
         m.insert("la".into(), Tag::LongArray(vec![-9, 9]));
         Tag::Compound(m)
+    }
+
+    #[test]
+    fn truncated_roots_never_decode_as_complete() {
+        for enc in [NbtEncoding::LittleEndian, NbtEncoding::NetworkLittleEndian] {
+            let mut w = ByteWriter::new();
+            write_named_root(&mut w, "world", &sample_compound(), enc).unwrap();
+            for n in 0..w.len() {
+                assert!(
+                    read_named_root(
+                        &mut ByteReader::new(&w.as_bytes()[..n]),
+                        enc,
+                        DEFAULT_MAX_DEPTH
+                    )
+                    .is_err(),
+                    "{enc:?} at {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn caller_cannot_disable_the_depth_budget() {
+        let mut data = [10, 0, 0].repeat(DEFAULT_MAX_DEPTH + 1);
+        data.extend(vec![0; DEFAULT_MAX_DEPTH + 1]);
+        assert!(matches!(
+            read_named_root(
+                &mut ByteReader::new(&data),
+                NbtEncoding::LittleEndian,
+                usize::MAX
+            ),
+            Err(NbtError::MaxDepthExceeded(DEFAULT_MAX_DEPTH))
+        ));
     }
 
     #[test]
