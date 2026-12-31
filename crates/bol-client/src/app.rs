@@ -2354,7 +2354,7 @@ fn adjacent_position(block: UBlockPos, face: i32) -> UBlockPos {
 /// Cycles the hotbar selection in `0..=8`; positive wheel steps move the
 /// selection down (the common scroll convention), wrapping around.
 fn cycle_hotbar_slot(current: u8, steps: i32) -> u8 {
-    (i32::from(current) - steps).rem_euclid(9) as u8
+    (i32::from(current) - steps.rem_euclid(9)).rem_euclid(9) as u8
 }
 
 /// Derives a stable per-username command-origin UUID for offline sessions.
@@ -2482,6 +2482,16 @@ fn format_layer_manifest(manifest: &bol_assets::PackManifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_stays_in_range_for_large_signed_deltas() {
+        for steps in [i32::MIN, i32::MAX] {
+            assert_eq!(
+                cycle_hotbar_slot(8, steps),
+                (8 - i64::from(steps)).rem_euclid(9) as u8
+            );
+        }
+    }
 
     #[test]
     fn spawn_view_converts_bedrock_degrees_to_radians() {
