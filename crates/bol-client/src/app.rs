@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use bol_core::{ChunkPos, DimensionId};
 use bol_physics::{PlayerController, PlayerState, StepInput};
 use bol_protocol::{
-    InputFlags65, InventoryTransaction, InventoryTransactionData, ItemStack, ItemStackWrapper,
-    MovePlayer, MovePlayerMode, PlayerAction, PlayerAuthInput, UBlockPos, input_flag,
-    item_use_action, player_action, predicted_result, trigger_type,
+    InputFlags65, InventoryTransaction, InventoryTransactionData, MovePlayer, MovePlayerMode,
+    PlayerAction, PlayerAuthInput, UBlockPos, input_flag, item_use_action, player_action,
+    predicted_result, trigger_type,
 };
 use bol_render::AdapterSummary;
 use bol_render::pipeline::MaterialPass;
@@ -1483,12 +1483,7 @@ impl ClientApp {
         };
         let place_at = adjacent_position(hit, face);
         let hotbar_slot = self.gameplay.inventory_hotbar_slot();
-        let item = self
-            .gameplay
-            .inventory
-            .slot(WINDOW_ID_INVENTORY, usize::from(hotbar_slot))
-            .cloned()
-            .unwrap_or_else(ItemStack::null);
+        let item = self.gameplay.inventory.held_item();
         let packet = InventoryTransaction {
             legacy_request_id: 0,
             legacy_set_item_slots: Vec::new(),
@@ -1499,7 +1494,7 @@ impl ClientApp {
                 block_position: hit,
                 block_face: face,
                 hotbar_slot: i32::from(hotbar_slot),
-                item_in_hand: ItemStackWrapper::new(0, item),
+                item_in_hand: item,
                 player_position: network_from_feet([state.pos.x, state.pos.y, state.pos.z]),
                 clicked_position: [0.5, 0.5, 0.5],
                 block_runtime_id: runtime_id,
