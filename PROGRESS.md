@@ -1,12 +1,13 @@
 # Progress Log
 
-## 2026-12-31 — M2-011: neighbor-aware connected fences, panes, and iron bars (PR #88)
+## 2026-12-31 — M2-011: neighbor-aware connected fences, panes, and iron bars (merged PR #88, `e32f750`)
 
+- **Merged/verified:** PR #88 CI all green (build 4m39s + both checks); merged as `e32f750`. Branch full 11-stage `tools/verify.sh` passed in 172s (`/tmp/opencode/verify-m2-011.log`); post-merge full 11-stage verify on `main` passed in 200s (`/tmp/opencode/verify-main-post-88.log`, 470 workspace tests / 4 ignored local + 70 storage tests).
 - **Mesher (`bol-mesh`):** added non-cube `BlockShape::Fence` and `BlockShape::Pane` and raised `MAX_MODEL_BOXES` to 12. `emit_box_model` shares box emission with a boundary-skip mask; `connected_box_model` samples four horizontal neighbors via `sample_entry` (cross-subchunk supported) and connects to same-family shapes or opaque cubes. Fences: post `[6,0,6]-[10,16,10]` + two rails per connected direction (y 6..9 / 12..15, thickness 2); panes: post `[7,0,7]-[9,16,9]` + full-height 2-thick arm per connected direction. Same-family seams and opaque-cube-facing boundary faces are culled; fence/pane boxes use full-tile UV crop `(0, 0)`.
 - **Registry (`bol-client`):** `fence`/`*_fence` -> Opaque `Fence`; `*_pane` -> Translucent `Pane`; `iron_bars` -> Cutout `Pane`. Candidate aliases add wood `fence` variants, color-indexed `stained_glass_pane`, and `hard_*_pane` fallbacks. `server_scene::block_boxes` keeps full-cube collision for connected shapes.
 - **Tests:** +5 `bol-mesh` connection/UV tests (25 total), +2 `block_registry` unit tests, +1 ignored local test resolving all 48 connected fence/pane/iron-bar blocks (existing local non-cube 40/40 and fixture 63 blocks/4,648 states still pass). Full 11-stage `tools/verify.sh` passed in 172s (`/tmp/opencode/verify-m2-011.log`): 470 workspace tests passed (4 ignored local, 0 failed) + 70 storage tests; `bol-client` lib 104/3 ignored; hardware-GL smoke passed. First verify attempt flaked in stage 7 (`server_smoke` fake-server timeout); standalone rerun and full rerun passed.
-- **Docs/evidence:** `EV-074`, task-registry `M2-011` (`READY_FOR_REVIEW`, PR #88), parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER.
-- **Limitations / next:** no fence-gate/wall/glass-cube connections; full-cube collision instead of 1.5-block fence height; clean-room boxes without official-client visual comparison; interior post/rail faces remain. Next: merge PR #88 after CI, post-merge verify + docs sync, then biome tint/lighting/fluids.
+- **Docs/evidence:** `EV-074`, task-registry `M2-011` (`INTEGRATED`, PR #88), parity `SYS-08`/`SYS-09`, roadmap/README/HANDOVER; docs sync PR opened.
+- **Limitations / next:** no fence-gate/wall/glass-cube connections; full-cube collision instead of 1.5-block fence height; clean-room boxes without official-client visual comparison; interior post/rail faces remain. Next: biome tint/lighting/fluids on a new feature branch.
 
 ## 2026-12-31 — M2-010: state-driven fixture block geometry + glyph UV crop (merged PR #86, `e66033c`)
 
